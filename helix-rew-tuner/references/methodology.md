@@ -74,6 +74,7 @@ before correcting, and prefer doing less.**
 - [Finishing touches after the curve](#finishing-touches-after-the-curve)
   - [Reading a listening sheet](#reading-a-listening-sheet-against-the-measurements)
 - [Refine the tune you have](#refine-the-tune-you-have-before-adding-to-it)
+  - [Two lenses, 16 kHz and a cut-depth ceiling](#two-lenses-16-khz-and-a-cut-depth-ceiling)
 - [Matched-loudness blind A/B](#judge-by-ear-only-at-matched-loudness-blind)
 - [Crossover what-ifs](#crossover-what-ifs-modelled-never-written)
 - [Bass is a level decision first](#bass-is-a-level-decision-before-it-is-an-eq-decision)
@@ -2438,6 +2439,51 @@ left/right pair measured together); unequal banks need their own solo
 measurements. Its `plan_edits` address existing slots (`G: 0` for a removal),
 `comparison` gives the loudness change for the listening test, and
 `verify_with` is what `predicted_vs_measured` needs after the re-measure.
+
+## Two lenses, 16 kHz and a cut-depth ceiling
+
+A full-range audit of one real car found three ways the judge itself hid
+fixable error. Each is now a rule in `propose` and `refine`.
+
+**ERB alone is too coarse below about 3 kHz.** One ERB is ~0.75 octave wide
+at 50 Hz and ~1/3 octave at 300 Hz. That is the right width for broadband
+timbre, but music below ~3 kHz is mostly tonal notes, and a note's level is
+set by the response at its own frequency. The car carried a 4 dB peak-dip
+pair at 56/71 Hz — the same sign in four sittings and in noise-free sweeps —
+that ERB smoothing reported as flat (0.6 dB rms over 25–300 Hz against
+1.0 dB at 1/6 octave), so no correction could ever score. The *resolution
+lens* (`tunelib.resolution_smooth`) averages over the finer of one ERB and
+1/6 octave: 1/6 octave below ~3 kHz, ERB above, where ERB is already finer.
+Both commands now fit and judge on it by default (`--lens erb` restores the
+pre-1.27 judge).
+
+**Two lenses must agree.** A finer lens sees more, including more
+position-specific structure, so it may find a fix but not buy it with
+timbre. `refine` refuses a move that raises the mean ERB score by more than
+0.01 dB; `propose` drops, worst first, any band whose removal improves the
+ERB score. Vetoes are reported as such, never as "smaller than the repeat
+variation". On the car the corrected bass moves improved both lenses in all
+four sittings; sweeps were the third witness below 120 Hz (they are not one
+at 150–250 Hz, where three fixed head positions sat in a null that a moving
+mic averages out). When MMM and sweeps disagree below 120 Hz, separate
+*shape* from *level*: compare with each trace's median removed. The car's
+disagreement at 56 Hz was level (sweeps read the whole 40–63 Hz region
+2.5 dB lower), and bass level is a channel-level decision, not EQ.
+
+**Score to 16 kHz, not 12 kHz.** The default fit band was 60–12000 Hz. Over a
+day of tweeter edits chosen on L/R balance — a difference that cannot see
+absolute level — the car's 12.5–14 kHz drifted to +1.7 to +2.6 dB in every
+sitting, and nothing scored it. The default top edge is now 16 kHz, the
+skill's moving-mic ceiling elsewhere (`finish`, the EMMA treble band). Any
+L/R-led move must also be judged on each side's absolute deviation, as
+`stereo-refine` already does.
+
+**Net cut depth has a ceiling.** A greedy search on the same car stacked cuts
+on one 615 Hz peak to −18 dB, every step passing held-out validation. Deep,
+narrow cuts are almost always chasing a reflection comb that moves.
+`refine` now vetoes any move that takes the bank's NET cut past −15 dB below
+300 Hz, −12 dB from 300 Hz to 1 kHz or −10 dB above (`tunelib.cut_ceiling_db`)
+where it deepens it; depth a tune already has is tolerated, not removed.
 
 ## Held-out by sitting, not by position
 
