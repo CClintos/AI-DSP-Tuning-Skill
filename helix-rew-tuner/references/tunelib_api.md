@@ -39,6 +39,8 @@ time in a session.
 | `mmm_overrides_fixed_point` | forbidden-inference guard (fixed-point can't beat MMM) | §Measurement method selection |
 | `detect_duplicate_traces` | catch a re-exported file double-counted as a session | §Analysis traps |
 | `historical_repeatability` | stable-near-zero ≠ unreliable, across sessions (NOT a universal SD floor — see its docstring) | §Analysis traps |
+| `resolution_smooth`, `masked_resolution_smooth`, `lens_smooth` (+`lens=` on `audibility_score`, `fit_peq`, `fit_peq_robust`, `refine_bank`) | judge at the finer of ERB and 1/6 octave; ERB alone hides bass/low-mid notes | §Two lenses, 16 kHz and a cut-depth ceiling |
+| `cut_ceiling_db`, `deepens_past_ceiling` | net PEQ cut ceiling (-15/-12/-10 dB below 300 / to 1k / above); `refine_bank(cut_ceiling=True)` vetoes moves past it | §Two lenses, 16 kHz and a cut-depth ceiling |
 | `models_discriminable` | don't prefer the smaller residual unless the gap beats the data's own uncertainty | §Model-discrimination gate |
 | *(decay/ringing + distortion axes — when EQ isn't the right tool)* | waterfall/spectrogram, THD | §Beyond magnitude |
 | `tune_scorecard` (`_abs_rms_db` fields catch what a signed median can hide), `headroom_report` (clip_risk is PEQ-only — check the real output level, it's often a false alarm), `compression_check` | scoring, clip risk, level sanity | — |

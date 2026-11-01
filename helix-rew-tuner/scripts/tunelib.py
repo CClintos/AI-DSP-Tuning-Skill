@@ -437,8 +437,52 @@ def _uniform_log_step(freqs):
 def erb_smooth(freqs, y):
     """Average over one ERB centred on each bin (the ear's integration width)."""
     f = np.asarray(freqs, dtype=float)
+    return _box_smooth(f, y, 1 + 0.5 * erb_hz(f) / f)
+
+
+# The finest structure a decision is judged at. ERB is the right width for broadband
+# timbre, but it is ~0.75 octave wide at 50 Hz and ~1/3 octave at 300 Hz, while
+# music below ~3 kHz is mostly tonal notes whose level is set bin by bin. A real
+# car carried a 4 dB 56/71 Hz peak-dip pair, the same in four sittings and in
+# noise-free sweeps, that ERB smoothing reported as flat (0.6 dB rms over
+# 25-300 Hz; 1.0 dB at 1/6 octave), so no fix could ever score.
+RESOLUTION_OCT = 1.0 / 6.0
+
+
+def resolution_smooth(freqs, y):
+    """Average over the FINER of one ERB and RESOLUTION_OCT (1/6 octave): 1/6
+    octave below ~3 kHz, where ERB is coarser, and ERB above, where it is finer."""
+    f = np.asarray(freqs, dtype=float)
+    ratio = np.minimum(1 + 0.5 * erb_hz(f) / f, 2.0 ** (RESOLUTION_OCT / 2.0))
+    return _box_smooth(f, y, ratio)
+
+
+def masked_resolution_smooth(freqs, y, mask=None):
+    """resolution_smooth that ignores mask=False bins (see masked_erb_smooth)."""
     y = np.asarray(y, dtype=float)
-    ratio = 1 + 0.5 * erb_hz(f) / f
+    if mask is None:
+        return resolution_smooth(freqs, y)
+    m = np.asarray(mask, dtype=float)
+    num = resolution_smooth(freqs, np.where(m > 0, y, 0.0))
+    den = resolution_smooth(freqs, m)
+    return np.where(den > 1e-9, num / np.maximum(den, 1e-9), y)
+
+
+LENSES = ('erb', 'resolution')
+
+
+def lens_smooth(freqs, y, lens='erb', mask=None):
+    """Smooth with the named lens: 'erb' (perceptual timbre) or 'resolution'."""
+    if lens == 'erb':
+        return erb_smooth(freqs, y) if mask is None else masked_erb_smooth(freqs, y, mask)
+    if lens == 'resolution':
+        return masked_resolution_smooth(freqs, y, mask)
+    raise ValueError('lens must be one of %s' % (LENSES,))
+
+
+def _box_smooth(f, y, ratio):
+    """Box average over [f/ratio, f*ratio] around each bin (ratio per bin)."""
+    y = np.asarray(y, dtype=float)
     dlog = _uniform_log_step(f)
     if dlog is not None:
         half = np.maximum(1, np.round(np.log(ratio) / dlog).astype(int))
@@ -463,6 +507,24 @@ def masked_erb_smooth(freqs, y, mask=None):
     den = erb_smooth(freqs, m)
     return np.where(den > 1e-9, num / np.maximum(den, 1e-9), y)
 
+def cut_ceiling_db(freqs):
+    """Deepest NET cut a channel's PEQ bank may be taken to by a new move:
+    -15 dB below 300 Hz, -12 dB 300-1000 Hz, -10 dB above (deep narrow cuts up
+    top are almost always reflection combs that move). Depth a tune already has
+    is tolerated; a move may not deepen past the ceiling. On a real car a greedy
+    search stacked cuts on one 615 Hz peak to -18 dB, each step 'validated'."""
+    f = np.asarray(freqs, dtype=float)
+    return np.where(f < 300.0, -15.0, np.where(f < 1000.0, -12.0, -10.0))
+
+
+def deepens_past_ceiling(freqs, old_net_db, new_net_db, tol_db=0.05):
+    """True when new_net_db goes below cut_ceiling_db anywhere it is also
+    deeper than old_net_db (by more than tol_db)."""
+    new = np.asarray(new_net_db, dtype=float)
+    return bool(np.any((new < cut_ceiling_db(freqs))
+                       & (new < np.asarray(old_net_db, dtype=float) - tol_db)))
+
+
 def audibility_weight(freqs):
     """Simple sensitivity weighting, PROVISIONAL (Toole/Olive tables still not
     primary-sourced): full weight 200 Hz-6 kHz (vocals/timbre/imaging band the
@@ -476,13 +538,14 @@ def audibility_weight(freqs):
     return np.clip(w, 0.3, 1.0)
 
 def audibility_score(freqs, dev_db, band=(60.0, 16000.0), mask=None, conf=None,
-                     dip_weight=1.0):
+                     dip_weight=1.0, lens='erb'):
     """One number for 'how audibly wrong is this curve' (lower = better).
     ERB-smooth first (what the ear integrates), weight by sensitivity, RMS.
     `conf` is an optional 0..1 per-bin confidence array. Use it for spatial
     consistency / phase-validity weighting so uncertain bins cannot dominate
-    the score or the parsimony gate."""
-    sm = erb_smooth(freqs, dev_db)
+    the score or the parsimony gate. lens='resolution' judges at the finer of
+    ERB and 1/6 octave (see resolution_smooth)."""
+    sm = lens_smooth(freqs, dev_db, lens)
     sel = (freqs >= band[0]) & (freqs <= band[1])
     if mask is not None:
         sel &= mask
@@ -576,7 +639,8 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
             null_boost_penalty=0.8, partner_target_db=None, partner_weight=0.0,
             partner_band=(700.0, 5000.0), partner_conf=None, dip_weight=1.0,
             fit_smoothed=False, seed_retries=0, objective='symmetric',
-            boost_mode='allowed', cut_seed_retry=False, verbose=False, boost_ceiling_db=None, fs=FS):
+            boost_mode='allowed', cut_seed_retry=False, verbose=False, boost_ceiling_db=None, fs=FS,
+            lens='erb'):
     """Jointly fit up to n_bands_max peaking bands so that dev+EQ -> 0 over
     fit_band, minimizing the ERB/audibility-weighted residual.
 
@@ -637,6 +701,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
       - fit_smoothed=True fits the masked ERB-smoothed deviation (what the
         ear integrates) instead of raw bins. Held-out synthetic-car test:
         better or equal on every car; pipeline.py propose uses it.
+        lens='resolution' smooths at the finer of ERB and 1/6 octave instead.
       - dip_weight < 1 discounts below-target error. TESTED AND REJECTED as
         a default: the fitter over-cuts peaks because landing below target
         becomes cheap, and real-fault error got worse. "Peaks cost more than
@@ -686,7 +751,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
         raise ValueError("boost_mode must be 'allowed', 'refill' or 'off'")
     if boost_mode == 'off':
         g_lim = (g_lim[0], 0.0)
-    fit_dev = (masked_erb_smooth(freqs, dev_db, mask) if fit_smoothed
+    fit_dev = (lens_smooth(freqs, dev_db, lens, mask) if fit_smoothed
                else np.asarray(dev_db, dtype=float))
     # A deficit a boost may FILL: boosts allowed, and the bin is trusted.
     fill_sel = None
@@ -913,8 +978,11 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
                    null_boost_penalty=0.8, tail_weight=0.75,
                    max_worst_loss_db=0.25, fit_smoothed=False, dig_weight=1.0,
                    max_dig_db=6.0, cut_seed_retry=True, verbose=False, boost_ceiling_db=None,
-                   partner_target_db=None, partner_weight=0.0, fs=FS):
+                   partner_target_db=None, partner_weight=0.0, fs=FS, lens='erb'):
     """Fit one quantized PEQ cascade across multiple measured positions.
+
+    ``lens`` ('erb' or 'resolution') is the smoothing the fit, its seeds and
+    its per-position scores use (see resolution_smooth).
 
     ``fs`` is the confirmed DSP processing rate (default: P SIX MK2, 96 kHz).
 
@@ -997,7 +1065,7 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
         else:
             sanitized[position] = 0.0
     deviations = sanitized
-    fit_deviations = (np.vstack([masked_erb_smooth(freqs, deviations[i], masks[i])
+    fit_deviations = (np.vstack([lens_smooth(freqs, deviations[i], lens, masks[i])
                                  for i in range(shape[0])])
                       if fit_smoothed else deviations)
     inband = (freqs >= fit_band[0]) & (freqs <= fit_band[1])
@@ -1030,7 +1098,7 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
         correction = cascade_db(freqs, bands, fs=fs)
         return np.asarray([
             audibility_score(freqs, deviations[i] + correction, band=fit_band,
-                              mask=masks[i], conf=confidence[i])
+                              mask=masks[i], conf=confidence[i], lens=lens)
             for i in range(shape[0])
         ])
 
@@ -1136,7 +1204,7 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
     while len(accepted) < n_bands_max and attempts < n_bands_max + 3:
         attempts += 1
         current_error = deviations + cascade_db(freqs, accepted, fs=fs)[None, :]
-        median_error = erb_smooth(freqs, authoritative_median(current_error))
+        median_error = lens_smooth(freqs, authoritative_median(current_error), lens)
         seed_weight = np.median(weights, axis=0)
         seed_basis = np.where(blocked, 0.0, np.abs(median_error) * seed_weight)
         if cuts_only:
@@ -1297,7 +1365,7 @@ def held_out_band_validation(freqs, deviations_db, fit_band, mask=None, conf=Non
     final, _report = fit_peq_robust(freqs, devs, fit_band, mask=mask, conf=conf, **kw)
 
     def score(d):
-        return audibility_score(freqs, d, band=fit_band)
+        return audibility_score(freqs, d, band=fit_band, lens=kw.get('lens', 'erb'))
 
     def group_score(rows, eq):
         return float(np.mean([score(devs[j] + eq) for j in rows]))
@@ -4350,7 +4418,8 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
                 remove_tolerance_db=0.02, worst_tolerance_db=0.05, min_add_gain=1.0,
                 removal_credit_db=0.05, local_check=None,
                 boost_check=None, fixed_anchor=False, boost_ceiling_db=None,
-                partner_target_db=None, partner_weight=0.0):
+                partner_target_db=None, partner_weight=0.0, lens='erb',
+                erb_tolerance_db=0.01, cut_ceiling=True):
     """Greedy, deterministic refinement of an existing PEQ bank.
 
     deviations: list of per-position deviation-from-target arrays measured
@@ -4384,6 +4453,13 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
 
     fixed_anchor=True preserves the supplied baseline deviations through every
     candidate; the pipeline uses this so its fitter and judge share one reference.
+
+    lens='resolution' scores (and fits adds) at the finer of ERB and 1/6 octave,
+    so bass and low-mid structure narrower than an ERB is visible. Two lenses
+    must then agree: a move must also not raise the mean ERB score by more than
+    erb_tolerance_db, so timbre is never bought with resolution. cut_ceiling
+    vetoes any move that takes the bank's net cut past cut_ceiling_db where it
+    is deepening it (depth the tune already has is tolerated).
     boost_ceiling_db constrains additional transfer, including removed cuts.
 
     Returns {'baseline': {...}, 'final': {...}, 'edits': [...], 'bank': [...],
@@ -4411,7 +4487,8 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
     if not fixed_anchor:
         devs = [d - level(d) for d in devs]
 
-    def scores(bank):
+    def scores(bank, which=None):
+        which = lens if which is None else which
         # Overall level is not the bank's job: each candidate is re-anchored
         # the way the session anchors the measurement, so removing a cut that
         # sat in the anchor band is not mistaken for a broadband error that
@@ -4422,7 +4499,7 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             dd = d + T
             if not fixed_anchor:
                 dd = dd - level(dd)
-            cost = audibility_score(f, dd, band=band, mask=mask, conf=conf)
+            cost = audibility_score(f, dd, band=band, mask=mask, conf=conf, lens=which)
             if boost_ceiling_db is not None:
                 cost += 20.0 * float(np.max(np.maximum(T - boost_ceiling_db, 0.0)))
             if partner_target_db is not None and partner_weight > 0:
@@ -4434,10 +4511,15 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             out.append(cost)
         return out
 
-    def summary(s):
-        return {'mean_score_db': round(float(np.mean(s)), 3),
-                'worst_score_db': round(float(np.max(s)), 3),
-                'position_scores_db': [round(float(v), 3) for v in s]}
+    two_lens = lens != 'erb'
+
+    def summary(s, se=None):
+        out = {'mean_score_db': round(float(np.mean(s)), 3),
+               'worst_score_db': round(float(np.max(s)), 3),
+               'position_scores_db': [round(float(v), 3) for v in s], 'lens': lens}
+        if se is not None:
+            out['erb_mean_score_db'] = round(float(np.mean(se)), 3)
+        return out
 
     def snap(F, Q, G):
         return (round(float(F), 1), round(float(np.clip(Q, *q_lim)), 2),
@@ -4446,7 +4528,8 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
     bank = list(old)               # None marks a removed filter
     vetoed = []
     current = scores(bank)
-    baseline = summary(current)
+    current_erb = scores(bank, 'erb') if two_lens else None
+    baseline = summary(current, current_erb)
     edits, edited = [], set()
     in_band = [i for i, (F, _Q, _G) in enumerate(old) if band[0] <= F <= band[1]]
     adds_left = int(free_slots)
@@ -4488,14 +4571,16 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             mean_dev = np.mean(devs, axis=0) + T
             added, _rep = fit_peq(f, mean_dev, band, n_bands_max=1, mask=mask, conf=conf,
                                   g_lim=g_lim, q_lim=q_lim, min_gain=min_add_gain,
-                                  fit_smoothed=True, fs=fs)
+                                  fit_smoothed=True, fs=fs, lens=lens)
             for F, Q, G in added:
                 new = snap(F, Q, G)
                 moves.append(('add', None, new, list(bank) + [new]))
 
         best = None
+        net_now = cascade_db(f, [b for b in bank if b is not None], fs=fs)
         for action, i, new, trial in moves:
-            transfer = cascade_db(f, [b for b in trial if b is not None], fs=fs) - old_db
+            net = cascade_db(f, [b for b in trial if b is not None], fs=fs)
+            transfer = net - old_db
             if boost_ceiling_db is not None and np.any(transfer > boost_ceiling_db + 0.1):
                 continue
             s = scores(trial)
@@ -4506,6 +4591,21 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             else:
                 ok = d_mean <= -need and d_worst <= worst_tolerance_db
             if not ok:
+                continue
+            se = None
+            if two_lens:
+                se = scores(trial, 'erb')
+                d_erb = float(np.mean(se)) - float(np.mean(current_erb))
+                if d_erb > (remove_tolerance_db if action == 'remove' else erb_tolerance_db):
+                    vetoed.append({'action': action, 'old': None if i is None else list(bank[i]),
+                                   'new': None if new is None else list(new),
+                                   'reason': 'lenses disagree: ERB score %+.3f dB' % d_erb})
+                    continue
+            if cut_ceiling and deepens_past_ceiling(f, net_now, net):
+                vetoed.append({'action': action, 'old': None if i is None else list(bank[i]),
+                               'new': None if new is None else list(new),
+                               'reason': 'cut-depth ceiling: the bank would be cut past %s'
+                                         % '-15/-12/-10 dB (<300 / 300-1k / >1k Hz)'})
                 continue
             if local_check is not None:
                 why = local_check(action, None if i is None else bank[i], new)
@@ -4525,15 +4625,17 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             # (removing an over-cut and adding it back elsewhere is churn).
             key = d_mean - (removal_credit_db if action == 'remove' else 0.0)
             if best is None or key < best[0]:
-                best = (key, action, i, new, trial, s, d_mean, gate)
+                best = (key, action, i, new, trial, s, d_mean, gate, se)
         if best is None:
             break
-        _key, action, i, new, trial, s, d_mean, gate = best
+        _key, action, i, new, trial, s, d_mean, gate, se = best
         edits.append({'action': action, 'index': i,
                       'old': None if i is None else list(bank[i]),
                       'new': None if new is None else list(new),
                       'score_change_db': round(d_mean, 3), 'boost_gate': gate})
         bank, current = trial, s
+        if two_lens:
+            current_erb = se
         if i is None:
             adds_left -= 1
             edited.add(len(bank) - 1)
@@ -4541,7 +4643,7 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             edited.add(i)
 
     final_bank = [b for b in bank if b is not None]
-    return {'baseline': baseline, 'final': summary(current), 'edits': edits,
+    return {'baseline': baseline, 'final': summary(current, current_erb), 'edits': edits,
             'bank': [list(b) for b in final_bank], 'old_bank': [list(b) for b in old],
             'unchanged': not edits, 'vetoed': vetoed}
 

@@ -1344,7 +1344,32 @@ def _sitting_groups(args, sess, notes):
     return groups
 
 
-PROPOSE_FIT_BAND = (60.0, 12000.0)
+# Top edge = the skill's moving-mic ceiling (finish.IMAGE_TOP_HZ, EMMA treble band). At
+# 12 kHz a real car's 12.5-14 kHz drifted to +2.6 dB over a day of L/R-led edits and
+# nothing scored it.
+PROPOSE_FIT_BAND = (60.0, 16000.0)
+
+
+def _lenses_agree(freqs, bands, dev_db, band, mask, fs, notes, tol_db=0.01):
+    """Two-lens agreement for a proposal fitted at the 1/6-octave resolution
+    lens: drop, worst first, any band whose removal improves the ERB (timbre)
+    score by more than tol_db. Resolution may find structure ERB hides; it may
+    not buy it with an audible timbre loss."""
+    bands = list(bands)
+
+    def erb(bb):
+        return tunelib.audibility_score(freqs, dev_db + tunelib.cascade_db(freqs, bb, fs=fs),
+                                        band=band, mask=mask)
+    while len(bands) > 0:
+        now = erb(bands)
+        gains = [now - erb(bands[:i] + bands[i + 1:]) for i in range(len(bands))]
+        worst = int(np.argmax(gains))
+        if gains[worst] <= tol_db:
+            break
+        F, Q, G = bands.pop(worst)
+        notes.append('dropped %.0f Hz Q%.2f %+.2f dB: it helped the 1/6-octave view but cost '
+                     '%.3f dB on the ERB (timbre) view' % (F, Q, G, gains[worst]))
+    return bands
 
 
 def propose(args):
@@ -1398,7 +1423,8 @@ def propose(args):
                          solo=bool(args.fit_band) and _narrow_band(band))
     mmm = sess['capture'] == 'mmm'
     unit = 'run' if mmm else 'position'
-    qkw = {}
+    lens = getattr(args, 'lens', 'resolution')
+    qkw = {'lens': lens}
     if mmm and sess['repeatability'] is None:
         qkw = {'q_lim': (0.5, MMM_SINGLE_RUN_Q_MAX)}
         notes.append('one MMM run: filters are kept broad (Q <= %g) -- a narrower feature '
@@ -1452,6 +1478,8 @@ def propose(args):
                          'positions -- capture them (or MMM) before trusting narrow bands')
     bands, stacked = tunelib.limit_stacked_boosts(freqs, bands, band=band, dev_db=dev_db)
     bands, limited = audible.enforce_ceiling(freqs, bands, evidence_kw.get('boost_ceiling_db'))
+    if lens == 'resolution':
+        bands = _lenses_agree(freqs, bands, dev_db, band, mask, fs, notes)
 
     gate = {}
     has_boost = any(g > 0 for _f, _q, g in bands)
@@ -2013,9 +2041,19 @@ def refine(args):
         freqs, devs, old_bank, band, mask=sess['mask'], conf=sess['conf'], fs=fs,
         max_edits=args.max_edits, free_slots=min(len(v) for v in free.values()),
         boost_check=boost_check, local_check=local_check, fixed_anchor=True, **evidence_kw,
+        lens=getattr(args, 'lens', 'resolution'),
         q_lim=((0.5, MMM_SINGLE_RUN_Q_MAX) if mmm and sess['repeatability'] is None
                else (0.5, 8.0)))
-    small = [v for v in result['vetoed'] if not v['reason'].startswith('vehicle guard:')]
+    small = [v for v in result['vetoed'] if not v['reason'].startswith(
+        ('vehicle guard:', 'lenses disagree', 'cut-depth ceiling'))]
+    for tag, msg in (('lenses disagree', 'improved the 1/6-octave view but worsened the ERB (timbre) '
+                                         'view and were not proposed'),
+                     ('cut-depth ceiling', 'would have cut the bank past -15/-12/-10 dB '
+                                           '(<300 / 300-1k / >1 kHz) and were not proposed')):
+        hit = {(v['action'], str(v['old']), str(v['new'])) for v in result['vetoed']
+               if v['reason'].startswith(tag)}
+        if hit:
+            notes.append('%d candidate edit(s) %s' % (len(hit), msg))
     if small:
         notes.append('%d candidate edit(s) were smaller than the repeat-capture variation where '
                      'they act and were not proposed' % len(small))
@@ -2355,7 +2393,7 @@ def verify(args):
     target_path = ASSETS_DEFAULT_TARGET if args.target == 'default' else args.target
     target = measure.load_target(target_path, freqs)
     covered = freqs[live]
-    band = (max(60.0, float(covered[0])), min(12000.0, float(covered[-1])))
+    band = (max(60.0, float(covered[0])), min(PROPOSE_FIT_BAND[1], float(covered[-1])))
 
     def target_error(x):
         anchor = tunelib.target_anchor_offset(freqs, x, target, confidence=live.astype(float))
@@ -2922,7 +2960,8 @@ def _capture_args(parser):
                              'weights bass below 250 Hz by how much it moves')
 
 
-def main():
+def build_parser():
+    """The full CLI parser (separate from main so tests can check defaults)."""
     ap = argparse.ArgumentParser(description='Deterministic analysis report for a tuning session.')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
@@ -3028,6 +3067,9 @@ def main():
     pr.add_argument('--fit-band', nargs=2, type=float, metavar=('LO_HZ', 'HI_HZ'),
                     help='band to correct (default %g-%g Hz)' % PROPOSE_FIT_BAND)
     pr.add_argument('--max-bands', type=int, default=5)
+    pr.add_argument('--lens', choices=('resolution', 'erb'), default='resolution',
+                    help='resolution (default): fit at the finer of 1/6 octave and ERB, then drop '
+                         'any band that worsens the ERB score; erb: the pre-1.27 fit')
     pr.add_argument('--trust-band', nargs=2, type=float, metavar=('LO_HZ', 'HI_HZ'))
     pr.add_argument('--gate-ms', type=float,
                     help='the capture was time-gated: never fit below its trust floor')
@@ -3054,6 +3096,9 @@ def main():
     rf.add_argument('--trust-band', nargs=2, type=float, metavar=('LO_HZ', 'HI_HZ'))
     rf.add_argument('--gate-ms', type=float)
     rf.add_argument('--max-edits', type=int, default=4)
+    rf.add_argument('--lens', choices=('resolution', 'erb'), default='resolution',
+                    help='resolution (default): judge at the finer of 1/6 octave and ERB, '
+                         'and a move must not worsen the ERB score; erb: the pre-1.27 judge')
     rf.add_argument('--out')
     rf.add_argument('--junction-spec', help='timed neighbour probe spec plus apply_to; veto tonal edits that worsen a supplied junction')
     rf.add_argument('--partner', help='other side capture on the SAME level scale; constrain target-supported L/R matching')
@@ -3384,8 +3429,11 @@ def main():
     se_save.add_argument('--tune', required=True)
     se_save.add_argument('--answers', required=True,
                          help='JSON object with any of: ' + ', '.join(SESSION_FIELDS))
+    return ap
 
-    args = ap.parse_args()
+
+def main():
+    args = build_parser().parse_args()
     try:
         _dispatch(args)
     except (ValueError, OSError) as exc:

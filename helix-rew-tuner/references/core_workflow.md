@@ -439,6 +439,10 @@ twice,).
   refine` instead** — it keeps, relaxes, re-fits or removes the existing
   filters and only adds where a residual is real, predicting new minus old
   (§Refine the tune you have,). Use `propose` for a channel with no PEQ yet.
+  Both judge to 16 kHz at the finer of 1/6 octave and ERB, and a move must not
+  worsen the ERB (timbre) score; `refine` also never deepens a bank past the
+  -15/-12/-10 dB cut ceiling (§Two lenses, 16 kHz and a cut-depth ceiling).
+  `--lens erb` restores the pre-1.27 judge.
 - **Start from `python scripts/pipeline.py propose`** with the same inputs you
   gave `analyze` (`--measurement` and/or `--positions`, `--target`, `--voice`,
   optionally `--fit-band LO HI` per channel, `--max-bands N` and `--dsp-rate`

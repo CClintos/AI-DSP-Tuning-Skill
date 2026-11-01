@@ -2,6 +2,27 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.27.0
+
+Lessons from a full-range audit of one real car, where the judge itself hid
+fixable error.
+
+- **Resolution lens.** `propose` and `refine` fit and judge at the finer of
+  1/6 octave and ERB (`tunelib.resolution_smooth`). ERB alone is ~0.75 octave
+  wide at 50 Hz and reported a 4 dB 56/71 Hz peak-dip pair, consistent across
+  four sittings and noise-free sweeps, as flat. `--lens erb` keeps the old judge.
+- **Two lenses must agree.** `refine` refuses a move that worsens the mean ERB
+  score by more than 0.01 dB; `propose` drops any band whose removal improves
+  the ERB score. These vetoes are reported separately from repeatability vetoes.
+- **Scored to 16 kHz.** The default fit/judge band is 60-16000 Hz (was
+  60-12000). The car's 12.5-14 kHz drifted to +2.6 dB under L/R-led edits
+  with nothing scoring it. `verify`'s target error uses the same top edge.
+- **Net cut-depth ceiling.** `refine_bank(cut_ceiling=True)` vetoes moves that
+  deepen a bank past -15 / -12 / -10 dB (below 300 Hz / 300 Hz-1 kHz / above);
+  existing depth is tolerated. A greedy search had stacked a 615 Hz resonance
+  to -18 dB with every step validated.
+- `pipeline.build_parser()` exposes the CLI parser; `tests/test_resolution_lens.py`.
+
 ## 1.26.0
 
 - Audit corrections: common-support verification, nuisance-level-consistent
