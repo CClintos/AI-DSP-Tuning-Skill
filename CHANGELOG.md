@@ -2,6 +2,45 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.28.0
+
+Fixes from an outside review that reproduced each case against 1.27.0
+(`docs/audits/2026-11-12-external-review.md`).
+
+- **The resolution lens now reaches a single moving-mic run.** `propose`
+  replaced the fitter options that carried the lens when it applied the
+  one-run Q limit, so the main path still fitted at ERB: a +5 dB peak at
+  63 Hz came back as two cuts either side of it. `fit_peq` also seeds, gates
+  and reports at the lens it fits on (it fitted at 1/6 octave but seeded and
+  gated at ERB, and returned nothing for a 56/71 Hz pair).
+- **What is written is judged as a set.** The lens check ran before boosts
+  without evidence were parked for a trial, so a cut could be proposed alone
+  while the report's own prediction got worse. Kept cuts are now re-sized
+  when the boost they were fitted with is parked (never deeper;
+  `fitted_gain_db` keeps the fitted depth), and the kept bands are scored
+  together against writing nothing, on both lenses, with the band that costs
+  most dropped until they agree. `prediction` reports both lens scores. A
+  cut below 200 Hz is exempt from the ERB veto and its cost stated
+  (`tunelib.ERB_VETO_MIN_HZ`): a judgment to confirm by ear.
+- **A clear peak is no longer lost on a response that is far from target.**
+  The 6% whole-band gate rejected a cut at 622 Hz (+7 dB) on a real capture,
+  and a rejected cut ended the fit; `refine` stopped the same way. On
+  moving-mic captures a cut also passes when it lowers what sits above target
+  around it by 1 dB (`tunelib.local_cut_gain`), and a rejected cut blocks its
+  region instead. That capture went from 1 proposed band (ERB score
+  3.80 to 2.62) to 6 (3.80 to 1.39). Fixed-sweep fitting is unchanged.
+- **`coherence` no longer calls a 90-degree handover un-alignable.** rho is
+  only the in-phase part; rows at 250 Hz and below that read near zero carry
+  `check: quadrature_possible` and point to `mmm-align`.
+- **`imaging` sees a phase offset between the sides.** An inverted left/right
+  pair read `stable`; bands now report `phase_offset_deg`, and the verdict is
+  `phase_split`.
+- **Level first, at the top too.** `analyze` and `propose` report
+  `treble_balance` and say when 3-16 kHz as a whole is a tweeter level
+  question; `tilt.vs_target` says when the full-band slope is steered by the
+  bass (the real capture read "darker" while sitting +1.7 dB/oct brighter
+  than the target above 1 kHz).
+
 ## 1.27.0
 
 Lessons from a full-range audit of one real car, where the judge itself hid

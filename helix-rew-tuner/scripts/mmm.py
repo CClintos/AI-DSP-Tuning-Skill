@@ -138,15 +138,27 @@ def summation_coherence(freqs, pa_db, pb_db, pab_db, floor_db=None, centres=None
                               'coherent' if rho >= 0.7 else
                               'cancelling' if rho <= -0.3 else
                               'power_sum' if abs(rho) < 0.3 else 'partial')
+            if row['verdict'] == 'power_sum' and c <= QUADRATURE_HZ:
+                row['check'] = 'quadrature_possible'
         rows.append(row)
     return rows
 
 
+# rho measures only the IN-PHASE part of the cross-spectrum. Two parts 90 degrees
+# apart read rho = 0 exactly like two incoherent ones, and at a sub/midbass
+# handover that is the common case. Below this the head-area field is coherent
+# (wavelength over 1.3 m), so rho near 0 means quadrature, not incoherence.
+QUADRATURE_HZ = 250.0
+
 COHERENCE_MEANING = {
     'coherent': 'adds coherently across the head area: delay and polarity change the tone here',
     'partial': 'partly coherent: alignment has some tonal effect',
-    'power_sum': 'adds as a power sum: alignment cannot change the tone here (it can still '
-                 'change imaging); fix tone with EQ or level',
+    'power_sum': 'the in-phase part of the sum is near zero. Either the parts are incoherent '
+                 'across the head area (alignment cannot change the tone; fix it with EQ or '
+                 'level), or they are coherent but about 90 degrees apart (alignment can add up '
+                 'to 3 dB). The triple cannot tell these apart. Rows marked quadrature_possible '
+                 '(%d Hz and below, where the field stays coherent across the head) need mmm-align '
+                 '-- one more capture with a known delay -- before any EQ or level fix' % 250,
     'cancelling': 'cancels on average across the head area: a dip here is summation, not a '
                   'driver fault -- try polarity/delay before any EQ, and never boost it',
     'inconsistent': 'impossible for one playback level: the captures do not share a level, or '
@@ -182,6 +194,12 @@ def coherence_cmd(args):
     if floor is None:
         notes.append('no --floor given: low bands may be noise-filled (pass the band-limited '
                      'solos or a moving ambient capture)')
+    quad = [r['hz'] for r in rows if r.get('check') == 'quadrature_possible']
+    if quad:
+        notes.append('rho is near 0 at %s Hz: this low the parts are coherent across the head, so '
+                     'they are probably about 90 degrees apart, not incoherent. Alignment can add '
+                     'up to 3 dB there -- run mmm-align (one more capture with a known delay) '
+                     'before fixing this with EQ or level' % ', '.join('%g' % h for h in quad))
     hdrs = [measure.read_export_header(p) for p in (args.a, args.b, args.together)]
     smooth = {('none' if h['unsmoothed'] else h['smoothing']) for h in hdrs}
     if len(smooth) > 1:

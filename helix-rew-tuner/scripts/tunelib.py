@@ -632,6 +632,45 @@ def _validate_peq_rate(freqs, fs):
         raise ValueError('DSP sample rate must exceed twice the highest modelled frequency')
 
 
+# Below this a CUT is judged by the 1/6-octave lens alone. A bass note is one
+# partial, so its level is set bin by bin; the ERB band here is 0.45 octave or
+# wider and averages a peak with the dip beside it, which reads "flat" and then
+# vetoes the cut that evens the notes out. Boosts keep the full two-lens rule.
+ERB_VETO_MIN_HZ = 200.0
+
+
+def local_cut_gain(freqs, before_db, after_db, new_band, sel, lens='erb', mask=None,
+                   half_width_oct=0.5):
+    """dB by which a new CUT lowers what sits ABOVE target around its centre.
+
+    RMS of the positive part of the lens-smoothed deviation within
+    +/- half_width_oct of the cut, before minus after. Returns 0.0 when the
+    band is not a cut, too few bins are in reach, or the full local RMS gets
+    worse (the cut dug a hole beside the peak).
+
+    Why it exists: the parsimony gate asks each band for a percentage of the
+    WHOLE-band score. On a response that is far from target everywhere, a
+    clear +5..7 dB peak is a small percentage and was rejected -- and a
+    rejected cut ended the fit. With local_cut_gate_db set, fit_peq and
+    fit_peq_robust also accept a cut that clears this many dB locally, and a
+    rejected cut blocks its region instead of ending the search."""
+    F, _Q, G = new_band
+    if G >= 0.0:
+        return 0.0
+    loc = np.asarray(sel, dtype=bool) & (np.abs(np.log2(freqs / F)) <= half_width_oct)
+    m1 = mask if (mask is not None and np.ndim(mask) == 1) else None
+    if m1 is not None:
+        loc = loc & np.asarray(m1, dtype=bool)
+    if np.count_nonzero(loc) < 5:
+        return 0.0
+    b = lens_smooth(freqs, before_db, lens, m1)[loc]
+    a = lens_smooth(freqs, after_db, lens, m1)[loc]
+    if float(np.sqrt(np.mean(a ** 2))) > float(np.sqrt(np.mean(b ** 2))):
+        return 0.0
+    return (float(np.sqrt(np.mean(np.maximum(b, 0.0) ** 2)))
+            - float(np.sqrt(np.mean(np.maximum(a, 0.0) ** 2))))
+
+
 def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
             g_lim=(-15.0, 3.0), q_lim=(0.5, 8.0), min_gain=1.0,
             improve_pct=6.0, boost_penalty=0.5, hf_q_penalty=0.4,
@@ -640,7 +679,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
             partner_band=(700.0, 5000.0), partner_conf=None, dip_weight=1.0,
             fit_smoothed=False, seed_retries=0, objective='symmetric',
             boost_mode='allowed', cut_seed_retry=False, verbose=False, boost_ceiling_db=None, fs=FS,
-            lens='erb'):
+            lens='erb', local_cut_gate_db=None):
     """Jointly fit up to n_bands_max peaking bands so that dev+EQ -> 0 over
     fit_band, minimizing the ERB/audibility-weighted residual.
 
@@ -824,7 +863,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
             cost = float(np.sqrt(np.sum((res * ww) ** 2) / max(np.sum(w ** 2), 1e-12)))
         else:
             cost = audibility_score(freqs, dev_db + eq_full, band=fit_band, mask=mask,
-                                    conf=conf, dip_weight=dip_weight)
+                                    conf=conf, dip_weight=dip_weight, lens=lens)
         if boost_mode == 'refill':
             cost += 20.0 * float(np.max(np.maximum(eq_full[sel], 0.0), initial=0.0))
         if boost_ceiling_db is not None:
@@ -861,7 +900,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
                 null_cost = null_boost_penalty * float(np.mean(np.maximum(spill, 0.0)))
         return combined_score_of(params) + selection_tax_weight * tax + null_cost
 
-    base_score = audibility_score(freqs, dev_db, band=fit_band, mask=mask, conf=conf)
+    base_score = audibility_score(freqs, dev_db, band=fit_band, mask=mask, conf=conf, lens=lens)
     base_partner = partner_mismatch([])
     base_combined = score_of(np.array([])) + partner_weight * base_partner
     params = np.array([])
@@ -891,7 +930,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
                                 + partner_weight * np.clip(
                                     pw / audibility_weight(freqs[psel]), 0.0, 1.0)
                                 * (raw_now[psel] - ptarget))
-        res_now = erb_smooth(freqs, seed_basis)
+        res_now = lens_smooth(freqs, seed_basis, lens)
         res_w = np.where(sel, np.abs(res_now) * audibility_weight(freqs), 0)
         if dip_weight != 1.0:
             res_w = np.where(res_now < 0.0, dip_weight * res_w, res_w)
@@ -917,13 +956,25 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
         if verbose:
             print('  band %d: score %.3f -> %.3f (%.1f%%) | selection %.3f -> %.3f (%.1f%%)' %
                   (nb, cur_score, new_score, raw_gain_pct, cur_select_score, new_select_score, select_gain_pct))
-        if raw_gain_pct < improve_pct or select_gain_pct < improve_pct:
+        passed = not (raw_gain_pct < improve_pct or select_gain_pct < improve_pct)
+        if (not passed and local_cut_gate_db is not None and res_now[i0] > 0.0
+                and raw_gain_pct > 0.0):
+            # A clear peak must not be lost because the whole-band score is
+            # dominated by errors elsewhere (see local_cut_gain).
+            cand = [(10 ** fit.x[3 * k], fit.x[3 * k + 1], fit.x[3 * k + 2])
+                    for k in range(len(fit.x) // 3)]
+            passed = local_cut_gain(freqs, raw_now, dev_db + cascade_db(freqs, cand, fs=fs),
+                                    cand[-1], sel, lens, mask) >= local_cut_gate_db
+        if not passed:
             failures += 1                            # parsimony gate
             blocked |= np.abs(np.log2(freqs / seed_F)) <= 1.0 / 3.0
             if failures <= seed_retries:
                 continue
             if cut_seed_retry and res_now[i0] < 0.0:
                 cuts_only = True                     # a rejected dip seed never ends the fit
+                continue
+            if local_cut_gate_db is not None and failures <= n_bands_max + 3:
+                cuts_only = True                     # nor does one rejected cut: try the next peak
                 continue
             break
         params, cur_score, cur_select_score = fit.x, new_score, new_select_score
@@ -936,7 +987,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
         if abs(G) >= min_gain:
             bands.append((F, Q, G))
     final = audibility_score(freqs, dev_db + cascade_db(freqs, bands, fs=fs),
-                             band=fit_band, mask=mask, conf=conf)
+                             band=fit_band, mask=mask, conf=conf, lens=lens)
     final_tax = selection_score_of(np.array(
         sum(([np.log10(F), Q, G] for F, Q, G in bands), []), dtype=float))
     report = {'score_before': round(base_score, 3),
@@ -978,7 +1029,7 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
                    null_boost_penalty=0.8, tail_weight=0.75,
                    max_worst_loss_db=0.25, fit_smoothed=False, dig_weight=1.0,
                    max_dig_db=6.0, cut_seed_retry=True, verbose=False, boost_ceiling_db=None,
-                   partner_target_db=None, partner_weight=0.0, fs=FS, lens='erb'):
+                   partner_target_db=None, partner_weight=0.0, fs=FS, lens='erb', local_cut_gate_db=None):
     """Fit one quantized PEQ cascade across multiple measured positions.
 
     ``lens`` ('erb' or 'resolution') is the smoothing the fit, its seeds and
@@ -1251,9 +1302,25 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
                 continue
         raw_required = 0.0 if partner_target_db is not None and partner_weight > 0 else improve_pct
         if raw_gain_pct < raw_required or select_gain_pct < improve_pct:
-            if retry_with_cuts(i0, median_error[i0] < 0.0, 'parsimony'):
-                continue
-            break
+            local_ok = False
+            cut_seed = bool(median_error[i0] > 0.0)
+            if (local_cut_gate_db is not None and cut_seed and raw_gain_pct > 0.0
+                    and len(candidate) == len(accepted) + 1):
+                in_band = (freqs >= fit_band[0]) & (freqs <= fit_band[1])
+                eq_a = cascade_db(freqs, accepted, fs=fs)
+                eq_n = cascade_db(freqs, candidate, fs=fs)
+                local_ok = float(np.mean([
+                    local_cut_gain(freqs, deviations[k] + eq_a, deviations[k] + eq_n,
+                                   candidate[-1], in_band, lens, mask)
+                    for k in range(shape[0])])) >= local_cut_gate_db
+            if not local_ok:
+                if retry_with_cuts(i0, median_error[i0] < 0.0, 'parsimony'):
+                    continue
+                if local_cut_gate_db is not None and cut_seed:
+                    blocked[np.abs(np.log2(freqs / freqs[i0])) <= 1.0 / 3.0] = True
+                    cuts_only = True                 # one rejected cut does not end the fit
+                    continue
+                break
         accepted = candidate
         current_score = candidate_score
         current_selection = candidate_selection
@@ -3536,12 +3603,25 @@ def band_itd_ild(freqs, left_db, right_db, left_phase_deg=None, right_phase_deg=
             resid_score = float(np.exp(-np.log(2.0) * (rms / np.deg2rad(17.0)) ** 2))
             row['itd_us'] = round(float(slope) * 1e6, 1)
             row['itd_fit_quality'] = round(max(0.0, min(1.0, max(r2, resid_score))), 2)
+            # What a delay does NOT explain: the regression intercept (the
+            # phase difference at 0 Hz), wrapped. 0 for a pure delay, 180 for
+            # a polarity flip, about 90 for an all-pass or crossover asymmetry
+            # between the sides. Its standard error assumes bins correlated
+            # over ~1/12 octave, so a narrow band honestly reports "cannot tell".
+            sw = float(np.sum((w - np.mean(w)) ** 2))
+            n_eff = max(3.0, 12.0 * float(np.log2(hi / lo)))
+            se_b = (rms * float(np.sqrt(np.mean(w ** 2) * len(w) / (sw * n_eff)))
+                    if sw > 0.0 else float('inf'))
+            off = float(np.degrees((intercept + np.pi) % (2 * np.pi) - np.pi))
+            row['phase_offset_deg'] = round(off, 1)
+            row['phase_offset_se_deg'] = (round(float(np.degrees(se_b)), 1)
+                                          if np.isfinite(se_b) else None)
         out.append(row)
     return out
 
 
 def image_pull(band_rows, ictd_full_scale_ms=1.0, icld_full_scale_db=16.0,
-               min_fit_quality=0.5, flag_pull=0.15):
+               min_fit_quality=0.5, flag_pull=0.15, phase_flag_deg=60.0, phase_max_hz=1000.0):
     """Predicted phantom-image position per band from INTER-CHANNEL cues.
 
     band_itd_ild measures the left and right LOUDSPEAKERS at one seat, so its
@@ -3598,6 +3678,7 @@ def image_pull(band_rows, ictd_full_scale_ms=1.0, icld_full_scale_db=16.0,
                      'ild_db': r['ild_db'], 'itd_us': r.get('itd_us'),
                      'itd_fit_quality': r.get('itd_fit_quality'),
                      'time_cue_used': usable,
+                     'phase_offset_deg': r.get('phase_offset_deg'),
                      'side': 'left' if pull > 0.02 else 'right' if pull < -0.02 else 'centre'})
         pulls.append(pull)
 
@@ -3608,8 +3689,23 @@ def image_pull(band_rows, ictd_full_scale_ms=1.0, icld_full_scale_db=16.0,
     mean_pull = float(np.mean(pulls))
     verdict = ('smeared' if spread >= 2 * flag_pull else
                'pulled' if abs(mean_pull) >= flag_pull else 'stable')
+    # Level and arrival time can both read "centred" while the two sides are
+    # out of phase with each other (one side inverted, a one-sided all-pass,
+    # mismatched crossovers): there is then no solid phantom centre at all.
+    # Flag a band only when the offset clears the threshold by two standard
+    # errors, and only up to ~1 kHz where inter-channel phase is the cue.
+    split = []
+    for r in band_rows:
+        off, se = r.get('phase_offset_deg'), r.get('phase_offset_se_deg')
+        if off is None or se is None:
+            continue
+        if (float(np.sqrt(r['f_lo'] * r['f_hi'])) <= phase_max_hz
+                and abs(off) - 2.0 * se >= phase_flag_deg):
+            split.append({'f_lo': r['f_lo'], 'f_hi': r['f_hi'], 'phase_offset_deg': off})
+    if split and verdict != 'smeared':
+        verdict = 'phase_split'
     return {'bands': rows, 'spread': round(spread, 3),
-            'mean_pull': round(mean_pull, 3), 'verdict': verdict}
+            'mean_pull': round(mean_pull, 3), 'verdict': verdict, 'phase_split': split}
 
 
 def centre_steering(band_rows, near_side, far_leads_ms=(0.0, 0.1, 0.2, 0.3, 0.4),
@@ -4412,6 +4508,56 @@ def bass_balance(freqs, dev_db, support=None, bands=BASS_BANDS, level_flag_db=2.
 # relax it, re-fit it in place, remove it -- or add one where something real
 # is left. Every prediction is dev + cascade(new bank) - cascade(old bank):
 # the measured filters are never applied a second time.
+def tilt_vs_target(freqs, measured_db, target_db, band=(120.0, 10000.0), split_hz=1000.0,
+                   flag=0.3):
+    """Measured minus target tilt (dB/oct) over the usual band and over its
+    top part alone. One slope across 120 Hz-10 kHz is steered by a bass or
+    low-mid excess: a response that is bright above 1 kHz but heavy below 300 Hz
+    reads "darker than the target". `conflict` is True when the two readings
+    disagree in sign by more than `flag` -- then the full-band reading must not
+    be used to choose a target tilt."""
+    def rel(b):
+        return (measure_tilt(freqs, measured_db, band=b)['tilt_db_per_oct']
+                - measure_tilt(freqs, target_db, band=b)['tilt_db_per_oct'])
+    full, top = float(rel(band)), float(rel((split_hz, band[1])))
+    return {'full_band_db_per_oct': round(full, 2), 'top_db_per_oct': round(top, 2),
+            'top_from_hz': float(split_hz),
+            'conflict': bool((full <= -flag and top >= flag) or (full >= flag and top <= -flag))}
+
+
+TREBLE_BANDS = ((3000.0, 6000.0), (6000.0, 10000.0), (10000.0, 16000.0))
+
+
+def treble_balance(freqs, dev_db, support=None, bands=TREBLE_BANDS, level_flag_db=2.0):
+    """Median anchored deviation per treble band, and whether the top end as a
+    whole sits off target -- a tweeter LEVEL question before an EQ one, the
+    mirror of bass_balance. 'treble_heavy' / 'treble_light' need the whole
+    3-16 kHz median past level_flag_db with at least two of the three bands
+    on that side by 1 dB and none on the other side by 1 dB (so one peak or
+    one dip does not read as a level error)."""
+    f = np.asarray(freqs, dtype=float)
+    d = np.asarray(dev_db, dtype=float)
+    live = np.isfinite(d) if support is None else (np.asarray(support, dtype=bool) & np.isfinite(d))
+    rows, meds = [], []
+    for lo, hi in bands:
+        sel = live & (f >= lo) & (f <= hi)
+        med = float(np.median(d[sel])) if np.count_nonzero(sel) >= 8 else None
+        rows.append({'band_hz': [lo, hi], 'median_db': None if med is None else round(med, 2)})
+        if med is not None:
+            meds.append(med)
+    region = live & (f >= bands[0][0]) & (f <= bands[-1][1])
+    if len(meds) < len(bands):
+        return {'bands': rows, 'treble_region_db': None, 'verdict': 'unknown'}
+    region_db = float(np.median(d[region]))
+    if region_db >= level_flag_db and sum(m >= 1.0 for m in meds) >= 2 and min(meds) > -1.0:
+        verdict = 'treble_heavy'
+    elif region_db <= -level_flag_db and sum(m <= -1.0 for m in meds) >= 2 and max(meds) < 1.0:
+        verdict = 'treble_light'
+    else:
+        verdict = 'balanced'
+    return {'bands': rows, 'treble_region_db': round(region_db, 2), 'verdict': verdict}
+
+
 def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
                 max_edits=4, free_slots=0, g_lim=(-15.0, 3.0), q_lim=(0.5, 8.0),
                 f_move_oct=1.0 / 3.0, min_gain_db=0.03, min_gain_pct=2.0,
@@ -4419,7 +4565,7 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
                 removal_credit_db=0.05, local_check=None,
                 boost_check=None, fixed_anchor=False, boost_ceiling_db=None,
                 partner_target_db=None, partner_weight=0.0, lens='erb',
-                erb_tolerance_db=0.01, cut_ceiling=True):
+                erb_tolerance_db=0.01, cut_ceiling=True, add_cut_retry=False, add_local_cut_gate_db=None):
     """Greedy, deterministic refinement of an existing PEQ bank.
 
     deviations: list of per-position deviation-from-target arrays measured
@@ -4571,7 +4717,9 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             mean_dev = np.mean(devs, axis=0) + T
             added, _rep = fit_peq(f, mean_dev, band, n_bands_max=1, mask=mask, conf=conf,
                                   g_lim=g_lim, q_lim=q_lim, min_gain=min_add_gain,
-                                  fit_smoothed=True, fs=fs, lens=lens)
+                                  fit_smoothed=True, fs=fs, lens=lens,
+                                  cut_seed_retry=add_cut_retry,
+                                  local_cut_gate_db=add_local_cut_gate_db)
             for F, Q, G in added:
                 new = snap(F, Q, G)
                 moves.append(('add', None, new, list(bank) + [new]))
@@ -4593,10 +4741,16 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             if not ok:
                 continue
             se = None
+            erb_cost = None
             if two_lens:
                 se = scores(trial, 'erb')
                 d_erb = float(np.mean(se)) - float(np.mean(current_erb))
-                if d_erb > (remove_tolerance_db if action == 'remove' else erb_tolerance_db):
+                over = d_erb > (remove_tolerance_db if action == 'remove' else erb_tolerance_db)
+                bass_cut = (action in ('add', 'refit') and new is not None
+                            and new[2] < 0.0 and new[0] < ERB_VETO_MIN_HZ)
+                if over and bass_cut:
+                    erb_cost = round(d_erb, 3)       # kept: see ERB_VETO_MIN_HZ
+                elif over:
                     vetoed.append({'action': action, 'old': None if i is None else list(bank[i]),
                                    'new': None if new is None else list(new),
                                    'reason': 'lenses disagree: ERB score %+.3f dB' % d_erb})
@@ -4625,14 +4779,16 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             # (removing an over-cut and adding it back elsewhere is churn).
             key = d_mean - (removal_credit_db if action == 'remove' else 0.0)
             if best is None or key < best[0]:
-                best = (key, action, i, new, trial, s, d_mean, gate, se)
+                best = (key, action, i, new, trial, s, d_mean, gate, se, erb_cost)
         if best is None:
             break
-        _key, action, i, new, trial, s, d_mean, gate, se = best
+        _key, action, i, new, trial, s, d_mean, gate, se, erb_cost = best
         edits.append({'action': action, 'index': i,
                       'old': None if i is None else list(bank[i]),
                       'new': None if new is None else list(new),
                       'score_change_db': round(d_mean, 3), 'boost_gate': gate})
+        if erb_cost is not None:
+            edits[-1]['erb_cost_db'] = erb_cost
         bank, current = trial, s
         if two_lens:
             current_erb = se

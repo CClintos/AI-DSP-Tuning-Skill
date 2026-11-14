@@ -1,0 +1,257 @@
+"""Regression tests for the November 2026 review.
+
+Each test is a case that was reproduced against 1.27.0: the resolution lens
+was dropped on a single moving-mic run, fit_peq seeded and gated at ERB while
+fitting at 1/6 octave, a whole-band percentage gate ended the fit with a
++7 dB peak uncut on a real capture, two lenses were compared on bands that
+were not going to be written, a 90-degree handover read as "alignment cannot
+change the tone", and an inverted left/right pair read as a stable image.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "helix-rew-tuner" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import measure  # noqa: E402
+import mmm  # noqa: E402
+import pipeline  # noqa: E402
+import tunelib  # noqa: E402
+
+
+F = measure.common_grid(20.0, 20000.0, 96)
+REAL = ROOT / "tests" / "fixtures" / "real" / "2026-07-14"
+TARGET = ROOT / "helix-rew-tuner" / "assets" / "default_incar_target.txt"
+EXPORT_F = 20.0 * 2.0 ** (np.arange(0, 481) / 48.0)
+EXPORT_F = EXPORT_F[EXPORT_F <= 20000.0]
+
+
+def on_target(fault_bands, seed=0, level=80.0):
+    tf, tdb = np.loadtxt(TARGET, unpack=True, comments="*")
+    rng = np.random.default_rng(seed)
+    return (np.interp(np.log10(EXPORT_F), np.log10(tf), tdb) + level
+            + tunelib.cascade_db(EXPORT_F, fault_bands) + rng.normal(0, 0.15, EXPORT_F.size))
+
+
+def write_mmm(path, spl):
+    rows = "\n".join("%.3f %.3f" % (a, b) for a, b in zip(EXPORT_F, spl))
+    Path(path).write_text("* RTA moving-mic capture, pink noise, 64 averages\n"
+                          "* Freq(Hz) SPL(dB)\n" + rows + "\n")
+
+
+def parse(*argv):
+    return pipeline.build_parser().parse_args(list(argv) + ["--out", os.devnull])
+
+
+def near(bands, hz, within_oct):
+    return [b for b in bands if abs(np.log2(b["f_hz"] / hz)) <= within_oct]
+
+
+class SingleRunLensTest(unittest.TestCase):
+    def test_one_mmm_run_fits_a_bass_peak_where_it_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "System Sum.txt"
+            write_mmm(path, on_target([(63.0, 5.0, 5.0)], seed=11))
+            report = pipeline.propose(parse(
+                "propose", "--measurement", str(path), "--capture", "mmm", "--target", "default",
+                "--dsp-rate", "96000", "--fit-band", "30", "300"))
+        kept = report["proposal"]["bands"]
+        self.assertEqual(len(kept), 1, kept)          # 1.27.0: two cuts straddling the peak
+        self.assertEqual(len(near(kept, 63.0, 1 / 12)), 1, kept)
+        self.assertLessEqual(kept[0]["gain_db"], -3.5)
+        self.assertIn("resolution_score_after_db", report["prediction"])
+
+    def test_what_is_kept_does_not_worsen_the_view_it_was_fitted_on(self):
+        # A peak beside a dip: the fit pairs a cut with a boost, the boost is
+        # parked for a trial, and the cut alone must still stand on its own.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "System Sum.txt"
+            write_mmm(path, on_target([(56.0, 6.0, 4.0), (71.0, 6.0, -4.0)], seed=7))
+            report = pipeline.propose(parse(
+                "propose", "--measurement", str(path), "--capture", "mmm", "--target", "default",
+                "--dsp-rate", "96000", "--fit-band", "30", "300"))
+        pred = report["prediction"]
+        self.assertLessEqual(pred["resolution_score_after_db"],
+                             pred["resolution_score_before_db"] + 0.011, report["proposal"])
+
+
+class FitPeqLensTest(unittest.TestCase):
+    def test_seeds_gate_and_report_follow_the_lens(self):
+        dev = tunelib.cascade_db(F, [(56.0, 6.0, 4.0), (71.0, 6.0, -4.0)])
+        bands, rep = tunelib.fit_peq(F, dev, (30.0, 300.0), fit_smoothed=True, cut_seed_retry=True,
+                                     lens="resolution", q_lim=(0.5, 8.0), local_cut_gate_db=1.0)
+        cuts = [b for b in bands if b[2] < 0 and abs(np.log2(b[0] / 56.0)) <= 1 / 12]
+        self.assertTrue(cuts, bands)                  # 1.27.0 returned no band at all
+        self.assertAlmostEqual(rep["score_before"],
+                               tunelib.audibility_score(F, dev, band=(30.0, 300.0), lens="resolution"),
+                               delta=0.01)
+
+    def test_default_lens_and_gate_are_unchanged(self):
+        dev = tunelib.peaking_db(F, 800.0, 1.5, 4.0)
+        bands, rep = tunelib.fit_peq(F, dev, (200.0, 6000.0), fit_smoothed=True)
+        self.assertEqual(len(bands), 1)
+        self.assertAlmostEqual(rep["score_before"],
+                               tunelib.audibility_score(F, dev, band=(200.0, 6000.0)), delta=0.01)
+
+
+class LocalCutGateTest(unittest.TestCase):
+    SEL = (F >= 60.0) & (F <= 16000.0)
+
+    def test_gain_is_for_cuts_that_lower_a_peak(self):
+        dev = tunelib.peaking_db(F, 622.0, 6.0, 7.0)
+        cut = (622.0, 5.0, -5.0)
+        after = dev + tunelib.peaking_db(F, *cut)
+        self.assertGreater(tunelib.local_cut_gain(F, dev, after, cut, self.SEL, "resolution"), 1.0)
+        boost = (622.0, 5.0, 2.0)
+        self.assertEqual(tunelib.local_cut_gain(F, dev, dev + tunelib.peaking_db(F, *boost),
+                                                boost, self.SEL, "resolution"), 0.0)
+
+    def test_a_cut_that_only_digs_a_hole_earns_nothing(self):
+        flat = np.zeros(len(F))
+        cut = (1000.0, 2.0, -4.0)
+        self.assertEqual(tunelib.local_cut_gain(F, flat, flat + tunelib.peaking_db(F, *cut),
+                                                cut, self.SEL, "resolution"), 0.0)
+
+    def test_real_capture_keeps_its_clearest_peak(self):
+        # 1.27.0 stopped after one broad bass cut and left +7 dB at 622 Hz.
+        report = pipeline.propose(parse(
+            "propose", "--measurement", str(REAL / "System Sum.txt"), "--capture", "mmm",
+            "--target", "default", "--dsp-rate", "96000", "--max-bands", "8"))
+        kept = report["proposal"]["bands"]
+        peak = [b for b in near(kept, 622.0, 1 / 6) if b["gain_db"] <= -3.0]
+        self.assertTrue(peak, kept)
+        self.assertLess(report["prediction"]["score_after_db"], 2.3)
+
+    def test_two_runs_do_not_come_back_empty(self):
+        # The robust fitter had the same gate: two runs of this capture got no band at all.
+        sess = pipeline._load_session(parse(
+            "propose", "--measurement", str(REAL / "System Sum.txt"), "--capture", "mmm",
+            "--target", "default", "--dsp-rate", "96000"), F)
+        runs = np.vstack([sess["dev_db"],
+                          sess["dev_db"] + np.random.default_rng(3).normal(0, 0.15, len(F))])
+        kw = dict(n_bands_max=8, fit_smoothed=True, fs=96000.0, lens="resolution", q_lim=(0.5, 8.0))
+        old, _ = tunelib.fit_peq_robust(F, runs, (60.0, 16000.0), **kw)
+        new, _ = tunelib.fit_peq_robust(F, runs, (60.0, 16000.0), local_cut_gate_db=1.0, **kw)
+        self.assertEqual(old, [])                     # the default call is unchanged
+        self.assertTrue([b for b in new if b[2] <= -3.0 and abs(np.log2(b[0] / 622.0)) <= 1 / 6], new)
+
+    def test_refine_adds_past_a_rejected_seed(self):
+        sess = pipeline._load_session(parse(
+            "propose", "--measurement", str(REAL / "System Sum.txt"), "--capture", "mmm",
+            "--target", "default", "--dsp-rate", "96000"), F)
+        kw = dict(mask=sess["mask"], free_slots=6, max_edits=3, q_lim=(0.5, 4.0),
+                  lens="resolution", fixed_anchor=True, fs=96000.0)
+        old = tunelib.refine_bank(F, [sess["dev_db"]], [], (60.0, 16000.0), **kw)
+        new = tunelib.refine_bank(F, [sess["dev_db"]], [], (60.0, 16000.0),
+                                  add_cut_retry=True, add_local_cut_gate_db=1.0, **kw)
+        self.assertEqual(len(old["edits"]), 1)        # the default call is unchanged
+        self.assertEqual(len(new["edits"]), 3)
+        self.assertTrue(all(e["new"][2] < 0 for e in new["edits"][1:]), new["edits"])
+
+
+class ParkedBoostTest(unittest.TestCase):
+    def test_cuts_are_resized_when_their_boost_is_parked(self):
+        # Two runs, no cancel-check: the fit pairs seven cuts with a broad boost,
+        # the boost goes to needs_trial, and the cuts alone made 1-4 kHz worse
+        # ('regressed') until they were re-sized.
+        import re
+        src = (REAL / "System Sum.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+        rng, out = np.random.default_rng(5), []
+        for line in src:
+            t = re.split(r"[,\s]+", line.strip())
+            try:
+                float(t[0])
+                t[1] = "%.3f" % (float(t[1]) + rng.normal(0, 0.15))
+                out.append(" ".join(t))
+            except (ValueError, IndexError):
+                out.append(line)
+        with tempfile.TemporaryDirectory() as tmp:
+            second = Path(tmp) / "System Sum run2.txt"
+            second.write_text("\n".join(out) + "\n", encoding="utf-8")
+            report = pipeline.propose(parse(
+                "propose", "--positions", str(REAL / "System Sum.txt"), str(second),
+                "--capture", "mmm", "--target", "default", "--dsp-rate", "96000", "--max-bands", "8"))
+        prop = report["proposal"]
+        self.assertTrue([b for b in prop["needs_trial"] if b["gain_db"] > 0], prop["needs_trial"])
+        resized = [b for b in prop["bands"] if "fitted_gain_db" in b]
+        self.assertTrue(resized, prop["bands"])
+        self.assertTrue(all(b["fitted_gain_db"] < b["gain_db"] < 0 for b in resized), resized)
+        self.assertNotEqual(report["judging"]["verdict"], "regressed", report["judging"])
+        self.assertTrue([b for b in near(prop["bands"], 622.0, 1 / 6) if b["gain_db"] <= -3.0])
+
+
+class CoherenceQuadratureTest(unittest.TestCase):
+    def _rows(self, phase_deg):
+        low, high = 1 / (1 + (F / 80.0) ** 4), (F / 80.0) ** 4 / (1 + (F / 80.0) ** 4)
+        a, b = 80 + 20 * np.log10(low + 1e-6), 80 + 20 * np.log10(high + 1e-6)
+        pa, pb = 10 ** (a / 10), 10 ** (b / 10)
+        both = 10 * np.log10(pa + pb + 2 * np.sqrt(pa * pb) * np.cos(np.radians(phase_deg)))
+        return {round(r["hz"]): r for r in mmm.summation_coherence(F, a, b, both)}
+
+    def test_a_ninety_degree_handover_is_sent_to_alignment(self):
+        rows = self._rows(90.0)
+        for hz in (79, 99):
+            self.assertEqual(rows[hz]["verdict"], "power_sum")
+            self.assertEqual(rows[hz].get("check"), "quadrature_possible")
+        self.assertIn("mmm-align", mmm.COHERENCE_MEANING["power_sum"])
+
+    def test_in_phase_and_high_bands_are_not_flagged(self):
+        self.assertNotIn("check", self._rows(0.0)[79])
+        flat = np.full(len(F), 70.0)
+        rows = mmm.summation_coherence(F, flat, flat, flat + 10 * np.log10(2.0))
+        self.assertTrue(all("check" not in r for r in rows if r["hz"] > mmm.QUADRATURE_HZ))
+
+
+class ImagingPhaseOffsetTest(unittest.TestCase):
+    DB = np.full(len(F), 70.0)
+
+    @staticmethod
+    def _phase(delay_ms, offset_deg=0.0):
+        return (-360.0 * F * delay_ms / 1000.0 + offset_deg + 180.0) % 360.0 - 180.0
+
+    def _pull(self, left_phase, right_phase):
+        return tunelib.image_pull(tunelib.band_itd_ild(F, self.DB, self.DB, left_phase, right_phase))
+
+    def test_an_inverted_side_is_not_a_stable_image(self):
+        pull = self._pull(self._phase(2.0, 180.0), self._phase(2.0))
+        self.assertEqual(pull["verdict"], "phase_split")   # 1.27.0: 'stable', spread 0.0
+        self.assertGreaterEqual(len(pull["phase_split"]), 3)
+        self.assertTrue(all(abs(abs(b["phase_offset_deg"]) - 180.0) < 5.0 for b in pull["phase_split"]))
+
+    def test_matched_and_merely_delayed_sides_are_not_flagged(self):
+        same = self._pull(self._phase(2.0), self._phase(2.0))
+        self.assertEqual((same["verdict"], same["phase_split"]), ("stable", []))
+        late = self._pull(self._phase(2.3), self._phase(2.0))   # left 0.3 ms late: a delay job
+        self.assertEqual(late["phase_split"], [])
+        self.assertEqual(late["verdict"], "pulled")
+
+
+class LevelFirstReadingTest(unittest.TestCase):
+    def test_real_capture_is_bright_on_top_not_dark(self):
+        report = pipeline.analyze(parse(
+            "analyze", "--measurement", str(REAL / "System Sum.txt"), "--capture", "mmm",
+            "--target", "default"))
+        vs = report["tilt"]["vs_target"]
+        self.assertTrue(vs["conflict"], vs)
+        self.assertGreater(vs["top_db_per_oct"], 1.0)
+        self.assertEqual(report["treble_balance"]["verdict"], "treble_heavy")
+        self.assertTrue(any(n.startswith("3-16 kHz") for n in report["notes"]))
+        self.assertTrue(any(n.startswith("tilt:") for n in report["notes"]))
+
+    def test_one_treble_peak_is_not_a_level_error(self):
+        dev = tunelib.peaking_db(F, 8000.0, 3.0, 6.0)
+        self.assertEqual(tunelib.treble_balance(F, dev)["verdict"], "balanced")
+        self.assertEqual(tunelib.treble_balance(F, np.full(len(F), 3.0))["verdict"], "treble_heavy")
+        self.assertEqual(tunelib.treble_balance(F, np.full(len(F), -3.0))["verdict"], "treble_light")
+
+
+if __name__ == "__main__":
+    unittest.main()
