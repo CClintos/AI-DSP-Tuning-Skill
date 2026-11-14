@@ -79,6 +79,7 @@ import measure
 import tunelib
 import judging
 import audible
+import loudness
 import capture_audit
 
 ASSETS_DEFAULT_TARGET = os.path.join(
@@ -1807,7 +1808,10 @@ def propose(args):
         if note:
             notes.append(note)
     if final:
-        prediction['loudness_change_db'] = round(tunelib.loudness_change_db(
+        prediction['loudness_change_db'] = round(loudness.equal_loudness_change_db(
+            freqs[support], sess['basis_db'][support], (sess['basis_db'] + eq)[support]), 2)
+        # the pre-1.30 figure (a weighted power sum): kept so an old A/B can be read
+        prediction['level_change_energy_db'] = round(tunelib.loudness_change_db(
             freqs[support], sess['basis_db'][support], (sess['basis_db'] + eq)[support]), 2)
 
     margin = max(0.5, 2 * (sess['repeatability'] or {}).get('noise_db', 0.0))
@@ -2313,8 +2317,8 @@ def refine(args):
     transfer = tunelib.cascade_db(freqs, [tuple(b) for b in result['bank']], fs=fs) - old_db
     comparison = None
     if edits:
-        loud = tunelib.loudness_change_db(freqs[support], sess['basis_db'][support],
-                                          (sess['basis_db'] + transfer)[support])
+        loud = loudness.equal_loudness_change_db(freqs[support], sess['basis_db'][support],
+                                                 (sess['basis_db'] + transfer)[support])
         comparison = {'loudness_change_db': round(loud, 2),
                       'louder_version': 'refined' if loud > 0 else 'current',
                       'match_trim_db': round(-abs(loud), 2),
@@ -2705,7 +2709,7 @@ def voice_variants(args):
         shelf = (tunelib.low_shelf_db(freqs, F, Q, G) if kind == 'bass' else
                  tunelib.high_shelf_db(freqs, F, Q, G) if kind == 'treble' else
                  tunelib.peaking_db(freqs, F, Q, G))
-        loud = tunelib.loudness_change_db(freqs, program, program + shelf)
+        loud = loudness.equal_loudness_change_db(freqs, program, program + shelf)
         name = '%s%+.2fdB' % (kind, step)
         path = os.path.join(out_dir, name + '.afpx')
         row = {'variant': name, 'file': path, 'edits': edits, 'knobs': {kind: G},

@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 
+import loudness
 import measure
 import tunelib
 
@@ -101,7 +102,7 @@ def measured_voice_match(args):
         if np.any(required & ~live):
             raise ValueError('measured loudness matching needs common 40 Hz-16 kHz coverage')
         candidate = measure.resample_log(axis, db, f)
-        change = tunelib.loudness_change_db(f, baseline, candidate, band=band)
+        change = loudness.equal_loudness_change_db(f, baseline, candidate, band=band)
         rows.append({'label': label, 'file': path, 'measured_loudness_change_db': round(change, 3),
                      'louder': 'candidate' if change >= 0 else 'baseline',
                      'attenuate_louder_db': round(-abs(change), 3)})
