@@ -2,6 +2,24 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.32.0
+
+- **`lr-match --mode image`: one-sided cuts for image focus.** Target mode
+  cuts a side only where it is louder AND above the anchored target; on the
+  2026-07-14 midbass solos it proposed 2 cuts (mismatch 3.40 to 3.03 dB). Image mode judges each side
+  against its own trend, cuts the louder side only where it has a peak of its
+  own, never copies a dip, and checks tone on the sum. With `--confirm` (the
+  pair together, the full system) a cut narrower than Q 4 is kept where those
+  captures show the same peak: midbasses 3 cuts (left 155 Hz Q8.0 -4.75; left 809 Hz Q8.0 -2.75; right 646 Hz Q7.0 -3.75), mismatch 3.45 to
+  2.75 dB; tweeters 3 cuts, 3.26 to 2.98 dB. Without `--confirm`, Q stays at
+  4 or broader and it proposed 1 and 1. Predicted from magnitude; not heard.
+- **`propose` checks a shelf before a trim.** `shelf_check` says whether one
+  high-shelf cut on the tweeter channels beats a level trim. On the real
+  capture: -5.5 dB at 7000 Hz takes the target error from 3.80 to 3.56 dB (best
+  modelled trim 3.72). `--shelf-first` previews the PEQ on top: 1.01 dB against
+  1.39 where a boost is allowed, 1.93 against 1.97 with cuts only. The preview
+  is marked `preview_only` and `verify` refuses it.
+
 ## 1.31.0
 
 - **`bass-optimize`: the sub and both midbasses solved together.** From timed

@@ -216,6 +216,69 @@ Level and tilt are now taken out before holes are counted: a 6 dB gap reads
 - No two-run benchmark case; nothing in the benchmark covers acoustic-xo,
   the loudness match or bass-optimize.
 
+## Follow-up, 1.32.0 (2026-11-15)
+
+### lr-match image mode on the 2026-07-14 solos
+
+Mismatch is the weighted rms of left minus right at 1/6 octave, after each
+mode's broadband trim, before and after its cuts (the same measure for every
+row).
+
+| Solos | Mode | Cuts proposed | Mismatch, dB | Sum roughness, dB |
+|---|---|---|---|---|
+| Midbasses, 150-2000 Hz | target (1.31.0) | left 153 Hz Q4.2 -4.00; right 270 Hz Q6.4 -2.50 | 3.40 to 3.03 | |
+| | image, no `--confirm` | left 808 Hz Q4.0 -1.75 | 3.45 to 3.31 | 2.31 to 2.30 |
+| | image, `--confirm` pair and full system | left 155 Hz Q8.0 -4.75; left 809 Hz Q8.0 -2.75; right 646 Hz Q7.0 -3.75 | 3.45 to 2.75 | 2.31 to 1.97 |
+| Tweeters, 3000-16000 Hz | target (1.31.0) | none | 3.26 to 3.26 | |
+| | image, no `--confirm` | left 5824 Hz Q4.0 -1.00 | 3.26 to 3.24 | 1.64 to 1.56 |
+| | image, `--confirm` pair and full system | left 8492 Hz Q7.2 -3.00; left 5827 Hz Q6.7 -1.50; right 10931 Hz Q6.4 -2.25 | 3.26 to 2.98 | 1.64 to 1.38 |
+
+Left over after the confirmed run: midbasses 7 quiet_side_dip, 2 loud_side_peak, 0 broad_balance; tweeters 5 quiet_side_dip, 1 loud_side_peak, 2 broad_balance. Most of what
+remains is a dip on one side, which no cut can fix.
+
+Known-answer cases (both sides on the target otherwise): a +8 dB peak on the
+right alone is cut on the right at its own frequency; a dip on the left
+draws no cut and is classed `quiet_side_dip`; the same peak on both sides and
+a 3 dB level offset draw no cut; a narrow (Q 8) peak is cut narrower than Q 4
+only when a confirming capture shows it.
+
+Three things changed during the build, each because the first version failed
+on the real solos: the trend window went from 1.5 to 3 octaves (a 0.7-octave
+hump was being read as trend, and the cut beside it as digging); the cut is
+now shaped by the side's own peak and scaled to the mismatch (bin by bin it
+landed 4% above the peak, in the dip beside it); and `--max-q` became
+`--confirm`, so a narrow cut rests on evidence instead of a setting.
+
+Not heard, and not re-measured: every figure here is a prediction from
+magnitude captures.
+
+### propose shelf check on the 2026-07-14 System Sum
+
+| Move | Target error, dB |
+|---|---|
+| As measured | 3.80 |
+| High shelf -5.5 dB at 7000 Hz (Q 0.7), modelled on the system response | 3.56 |
+| Best tweeter level trim, modelled as a shelf at 3 kHz (-1.5 dB) | 3.72 |
+| Tweeter trim -4 dB, computed from the solos (1.31.0 analysis) | 4.06 |
+| PEQ as measured, 6 bands, cancel check on the midbasses | 1.39 |
+| Shelf first, then PEQ (`--shelf-first` preview), 8 bands | 1.01 |
+| PEQ as measured, cuts only | 1.97 |
+| Shelf first, then PEQ, cuts only | 1.93 |
+
+The shelf's gain over a trim is clear; its gain in the final result depends
+on whether a boost at 2-2.5 kHz is allowed. A first version let one narrow
+peak at 8 kHz draw a shelf; the cut is now limited by the lower-quartile
+excess of the range it lowers in full, and that case reads `not_needed`.
+
+### Still open
+
+- `stereo-propose` and `lr-match` target mode still call the fitter without
+  the 1/6-octave lens or the local cut gate.
+- `verify` cannot check a shelf; a shelf written alone is confirmed by
+  running `propose` on the new capture (the check should read `not_needed`).
+- The shelf check covers the top end only, and models a level trim.
+- acoustic-xo judges one driver at a time.
+
 ## Not reviewed
 
 The `.afpx` writer, `bass-trials`, `mmm-align` internals, the timing
