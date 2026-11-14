@@ -50,6 +50,13 @@
 #   python rew_api.py export "FL tweeter" --out fl_tw_direct.txt --direct-sound
 #   python rew_api.py rta-config | rta-status | house-curve | info "FL tweeter"
 #   python rew_api.py rta-capture --out avg.txt [--peak-out peak.txt]
+#   python rew_api.py capture-run --plan plan.json --out-dir captures
+#
+# capture-run walks a capture plan (pipeline.py capture-plan --out plan.json):
+# it names each capture, waits for you to set it up, watches the RTA's running
+# sample count for the averaging reset that starts the pass, waits out the
+# capture length and saves the average under the plan's name. It is still GET
+# only: the generator, the levels and the averaging reset stay in your hands.
 #   python rew_api.py rta-frames --seconds 30 --out frames.json
 #   python rew_api.py distortion "FL tweeter" --out fl_tw_dist.json
 import argparse
@@ -278,6 +285,118 @@ def poll_frames(reader, seconds, interval=0.1, sleep=None, clock=None):
     return f0, frames
 
 
+def _rta_header(peak, meta, config):
+    header = ['REW API RTA %s (GET /rta/captured-%sdata)' % ('peak' if peak else 'average',
+                                                             'peak-' if peak else ''),
+              'Smoothing: %s' % (meta['smoothing'] or 'None'),
+              'unit %s, sample count %s, timestamp %s ns' % (meta['unit'], meta['sample_count'],
+                                                            meta['timestamp_ns'])]
+    for key, value in ((find_setting(config, 'averag') + find_setting(config, 'overlap')
+                        + find_setting(config, 'fft') + find_setting(config, 'window')) if config else []):
+        header.append('rta %s: %s' % (key, value))
+    return header
+
+
+def run_capture_plan(reader, captures, out_dir, seconds=25.0, ask=input, say=print, sleep=None,
+                     clock=None, poll=0.5, reset_timeout=120.0, config=None):
+    """Walk a capture plan with GET requests only.
+
+    For each capture: say what to set up and wait for Enter; then watch the
+    RTA's running sample count for the DROP that an averaging reset (or a
+    restart) makes, time `seconds` from that moment, and save the average --
+    and the peak trace when the plan asks for it -- as a text export named as
+    the plan names it. A pass whose reset was seen gets a capture_id, so the
+    tools can treat repeats as independent passes. Nothing is sent to REW.
+
+    Two things are refused: a capture whose averaging was never reset (the
+    count only grew, so the average still holds the previous setup), and an
+    average identical to the last one saved. If REW gives no sample count the
+    pass is timed from Enter and gets no capture_id.
+    Returns one row per capture: saved, skipped, exists or not_run."""
+    import time
+    import uuid
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+
+    def count():
+        return reader.captured()[2]['sample_count']
+    results, previous, total, quit_now = [], None, len(captures), False
+    for i, cap in enumerate(captures, 1):
+        name = cap['name']
+        path = os.path.join(out_dir, name + '.txt')
+        peak_path = os.path.join(out_dir, name + ' peak.txt') if cap.get('save') else None
+        if quit_now:
+            results.append({'name': name, 'status': 'not_run'})
+            continue
+        if os.path.exists(path):
+            say('[%d/%d] %s: %s already exists, left as it is' % (i, total, name, path))
+            results.append({'name': name, 'status': 'exists', 'file': path})
+            continue
+        say('[%d/%d] %s -- %s' % (i, total, name, cap.get('what', '')))
+        if cap.get('how'):
+            say('      ' + cap['how'])
+        row = None
+        while row is None:
+            reply = ask('      set that up with the noise playing, press Enter, THEN reset the RTA '
+                        'averaging in REW  (s = skip, q = quit): ').strip().lower()
+            if reply in ('s', 'q'):
+                row = {'name': name, 'status': 'skipped' if reply == 's' else 'not_run'}
+                quit_now = reply == 'q'
+                break
+            baseline, started, independent = count(), None, False
+            if baseline is None:
+                say('      REW gives no sample count: timing %g s from now -- reset the averaging at once'
+                    % seconds)
+                started = clock()
+            else:
+                deadline = clock() + reset_timeout
+                while clock() < deadline:
+                    sleep(poll)
+                    c = count()
+                    if c is not None and (c < baseline or (baseline == 0 and c > 0)):
+                        started, independent = clock(), True
+                        break
+                if started is None:
+                    say('      no averaging reset seen in %g s (the count only grew): nothing saved'
+                        % reset_timeout)
+                    continue
+                say('      reset seen: capturing %g s -- keep the mic moving' % seconds)
+            last, last_change, warned = None, clock(), False
+            while clock() - started < seconds:
+                sleep(poll)
+                if baseline is None:
+                    continue
+                c = count()
+                if c != last:
+                    last, last_change = c, clock()
+                elif not warned and clock() - last_change > 10.0:
+                    say('      the RTA has not advanced for 10 s: is it still running?')
+                    warned = True
+            f, mag, meta = reader.captured(False)
+            mag = np.asarray(mag, dtype=float)
+            if previous is not None and len(mag) == len(previous) and \
+                    float(np.nanmax(np.abs(mag - previous))) < 0.05:
+                say('      this average is the same as the last capture saved: the averaging was not '
+                    'reset. Nothing saved')
+                continue
+            cid = uuid.uuid4().hex if independent else None
+            header = _rta_header(False, meta, config)
+            header[1:1] = ['capture: %s' % name] + (['capture_id: %s' % cid] if cid else [])
+            _write_text(path, f, mag, None, header)
+            if peak_path:
+                pf, pmag, pmeta = reader.captured(True)
+                peak_header = _rta_header(True, pmeta, config)
+                peak_header[1:1] = ['capture: %s peak' % name]
+                _write_text(peak_path, pf, pmag, None, peak_header)
+            previous = mag
+            row = {'name': name, 'status': 'saved', 'file': path, 'peak_file': peak_path,
+                   'capture_id': cid, 'independent_pass': independent, 'seconds': seconds,
+                   'sample_count': meta['sample_count']}
+            say('      saved %s' % path)
+        results.append(row)
+    return results
+
+
 def _refuse_existing(path):
     if os.path.exists(path):
         raise RewError('%s already exists -- choose a new file name' % path)
@@ -317,6 +436,12 @@ def _main(argv=None):
     rc = sub.add_parser('rta-capture', help='the RTA average (and peak) as text exports')
     rc.add_argument('--out', required=True)
     rc.add_argument('--peak-out')
+    cr = sub.add_parser('capture-run', help='walk a capture plan: prompt, wait for the averaging reset, '
+                                            'time the pass, save each capture under its name (GET only)')
+    cr.add_argument('--plan', required=True, help='JSON written by pipeline.py capture-plan --out plan.json')
+    cr.add_argument('--out-dir', required=True, help='folder for the named text exports')
+    cr.add_argument('--seconds', type=float, help="capture length (default: the plan's capture_seconds)")
+    cr.add_argument('--only', nargs='+', metavar='NAME', help='run only these captures from the plan')
     rf = sub.add_parser('rta-frames', help='per-block RTA data by polling (averaging None)')
     rf.add_argument('--seconds', type=float, default=30.0)
     rf.add_argument('--interval', type=float, default=0.1)
@@ -341,6 +466,28 @@ def _main(argv=None):
             with open(a.out, 'x', encoding='utf-8') as fh:
                 json.dump(table, fh, indent=2)
             print('wrote %s' % a.out)
+            return 0
+        if a.cmd == 'capture-run':
+            with open(a.plan, encoding='utf-8') as fh:
+                plan = json.load(fh)
+            captures = plan.get('captures') or []
+            if a.only:
+                unknown = [n for n in a.only if n not in [c['name'] for c in captures]]
+                if unknown:
+                    raise RewError('not in the plan: %s' % ', '.join(unknown))
+                captures = [c for c in captures if c['name'] in a.only]
+            if not captures:
+                raise RewError('%s lists no captures' % a.plan)
+            os.makedirs(a.out_dir, exist_ok=True)
+            seconds = float(a.seconds or plan.get('capture_seconds') or 25.0)
+            rows = run_capture_plan(rta, captures, a.out_dir, seconds=seconds, config=rta.configuration())
+            with open(os.path.join(a.out_dir, 'capture_run.json'), 'w', encoding='utf-8') as fh:
+                json.dump({'format': 'rew-capture-run-v1', 'plan': a.plan, 'seconds': seconds,
+                           'captures': rows}, fh, indent=2)
+            saved = [r for r in rows if r['status'] == 'saved']
+            print('%d of %d captures saved in %s' % (len(saved), len(rows), a.out_dir))
+            for step in plan.get('after') or []:
+                print('next: %s' % step)
             return 0
         if a.cmd == 'rta-capture':
             config = rta.configuration()

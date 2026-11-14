@@ -219,6 +219,7 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
     return {'goals': goals, 'rew_settings': settings, 'levels': levels,
             'capture_seconds': seconds, 'averages': avg,
             'captures': caps, 'cancel_check_sets': triples, 'safety': safety,
+            'guided_capture': ('with REW open and its API on, python rew_api.py capture-run --plan <this plan saved with --out> --out-dir <folder> walks this list and saves each capture under its name; it only reads from REW -- you start the noise and reset the averaging'),
             'after': [audit, 'pipeline.py next --captures <the same files>'] + steps,
             'junctions': juncs,
             'notes': ['name each capture exactly as listed: the audit and `next` read the names',
