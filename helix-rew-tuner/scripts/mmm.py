@@ -492,6 +492,184 @@ def _channel_from_args(args):
     return ch
 
 
+# How far down the ideal slope a driver's skirt is judged. Deeper than this the
+# neighbour is 18 dB up and the skirt no longer shapes the sum; in a car it is
+# also where a solo's stopband meets the noise.
+SKIRT_DEPTH_DB = 18.0
+SKIRT_SHALLOW_DB = 2.0        # skirt above the slope by this much somewhere: cut it down
+SKIRT_STEEP_DB = -3.0         # median this far below the slope: the driver falls faster
+
+
+def _stopband_plateau(freqs, level, own, side, live):
+    """Level of a FLAT stopband beyond the judged skirt, or None.
+
+    Where the ideal slope is 18 to 40 dB down, a driver keeps falling. A
+    capture that stays flat there (under 6 dB/oct) is showing the cabin's
+    noise, and the same noise lifts the skirt above it: without this check a
+    solo 12 dB above its noise read as a 9 dB shallow skirt."""
+    outer = side & live & np.isfinite(level) & (own < -SKIRT_DEPTH_DB) & (own > -40.0)
+    if np.count_nonzero(outer) < 12:
+        return None
+    slope = abs(float(np.polyfit(np.log2(freqs[outer]), level[outer], 1)[0]))
+    return float(np.median(level[outer])) if slope < 6.0 else None
+
+
+def acoustic_xo_cmd(args):
+    """One driver's ACOUSTIC roll-off against the slope its crossover was chosen
+    for (writes nothing).
+
+    The crossover in the tune is electrical; the drivers sum acoustically. This
+    builds the driver's own target -- the house curve inside its passband and
+    the crossover's ideal slope outside it -- anchors the level inside the
+    passband, and reports for each section where the acoustic -6 dB point
+    landed, the slope the measured roll-off fits best, and how far the skirt
+    sits above or below the ideal slope down to SKIRT_DEPTH_DB. A skirt above
+    the slope gets a cuts-only proposal that brings it down; a skirt below it
+    is never boosted, and crossovers are never written (methodology.md, "Cut
+    a shallow acoustic skirt down onto the crossover")."""
+    import os
+    ch = _channel_from_args(args)
+    fs = float(args.dsp_rate)
+    freqs = measure.common_grid(20.0, 20000.0, 96)
+    cap, live = _load(args.capture, freqs)
+    target_path = (os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'assets',
+                                'default_incar_target.txt')
+                   if args.target == 'default' else args.target)
+    target = measure.load_target(target_path, freqs)
+    sections = []
+    for kind in ('hp', 'lp'):
+        hz, slope = ch.get(kind + '_hz'), ch.get(kind + '_slope_db_oct')
+        if hz and slope and 20.0 < float(hz) < 20000.0:      # 20 Hz / 20 kHz corners are "no section"
+            family = (getattr(args, 'family', None) or ('LR' if int(slope) % 12 == 0 else 'BW')).upper()
+            sections.append({'kind': kind, 'family': family, 'slope_db_oct': int(slope), 'hz': float(hz)})
+    if not sections:
+        raise ValueError('this channel has no crossover section inside 20 Hz-20 kHz to check')
+    ideal = np.zeros_like(freqs)
+    for s in sections:
+        ideal = ideal + _section_db(freqs, s['kind'], s['family'], s['slope_db_oct'], s['hz'], fs)
+    pass_lo = next((s['hz'] for s in sections if s['kind'] == 'hp'), 20.0)
+    pass_hi = next((s['hz'] for s in sections if s['kind'] == 'lp'), 20000.0)
+    if pass_hi <= pass_lo:
+        raise ValueError('the low-pass (%g Hz) is at or below the high-pass (%g Hz)' % (pass_hi, pass_lo))
+    notes = []
+    interior = live & (freqs >= pass_lo * 2 ** 0.75) & (freqs <= pass_hi / 2 ** 0.75)
+    if np.count_nonzero(interior) < 8:
+        interior = live & (freqs >= pass_lo) & (freqs <= pass_hi)
+        notes.append('narrow passband: the level was anchored across the whole passband')
+    if np.count_nonzero(interior) < 8:
+        raise ValueError('the capture does not cover the %g-%g Hz passband' % (pass_lo, pass_hi))
+    anchor = float(np.median((cap - target - ideal)[interior]))
+    dev = cap - (target + ideal) - anchor                    # + = above the driver's own target
+    level = capture_audit.smooth_oct(freqs, cap, 6.0)
+    ref = float(np.median(level[interior]))
+    trusted = live & np.isfinite(dev) & (level >= ref - 30.0)
+    floor = _floor(getattr(args, 'floor', None), freqs)
+    if floor is not None:
+        quiet = np.isfinite(floor)
+        trusted &= ~quiet | (level >= np.where(quiet, floor, -np.inf) + 10.0)
+    else:
+        notes.append("no --floor given: in a car a solo's stopband fills with noise, which reads as a "
+                     "shallow skirt. Treat 'shallow_skirt' as provisional until the session's other "
+                     "solos or an ambient capture are passed as --floor")
+    dev0 = np.where(np.isfinite(dev), dev, 0.0)
+    fine = tunelib.lens_smooth(freqs, dev0, 'resolution', trusted)
+    transfer = cap - target - anchor                         # the acoustic response on the house curve
+    mid = math.sqrt(pass_lo * pass_hi)
+    rows, cuts = [], []
+    for s in sections:
+        kind = s['kind']
+        own = _section_db(freqs, kind, s['family'], s['slope_db_oct'], s['hz'], fs)
+        side = (freqs <= mid) if kind == 'hp' else (freqs >= mid)
+        zone = side & (own <= -1.0) & (own >= -SKIRT_DEPTH_DB)
+        plateau = _stopband_plateau(freqs, level, own, side, live)
+        side_ok = trusted if plateau is None else trusted & (level >= plateau + 10.0)
+        seen = zone & side_ok
+        intended_m6 = minus6_hz(kind, s['family'], s['slope_db_oct'], s['hz'], fs)
+        row = {'section': kind, 'intended': dict(s, minus_6db_hz=round(intended_m6, 1))}
+        row['intended'].pop('kind')
+        if plateau is not None:
+            row['noise_plateau_db'] = round(plateau - ref, 1)        # relative to the passband level
+        if np.count_nonzero(zone) < 8 or np.count_nonzero(seen) < 0.6 * np.count_nonzero(zone):
+            row.update(verdict='noise_limited',
+                       why=('less than 60%% of the skirt (%d to %d dB down the ideal slope) is 10 dB '
+                            'above the noise in this capture%s: capture louder, or closer to the driver'
+                            % (1, SKIRT_DEPTH_DB, '' if plateau is None else
+                               ' (its stopband is flat at %+.0f dB re the passband)' % (plateau - ref))))
+            rows.append(row)
+            continue
+        fits = fit_crossover(freqs, transfer, kind, s['hz'], fs, side & side_ok)
+        if fits:
+            fit = fits[0]
+            m6 = minus6_hz(kind, fit['family'], fit['slope_db_oct'], fit['hz'], fs)
+            row['measured'] = {'family': fit['family'], 'slope_db_oct': fit['slope_db_oct'],
+                               'minus_6db_hz': round(m6, 1), 'rms_error_db': round(fit['rms_db'], 2)}
+            row['corner_error_oct'] = round(math.log2(m6 / intended_m6), 3)
+        excess = fine[seen]
+        worst = int(np.argmax(excess))
+        row['skirt_vs_slope_db'] = {'max': round(float(excess[worst]), 1),
+                                    'max_at_hz': round(float(freqs[seen][worst]), 1),
+                                    'median': round(float(np.median(excess)), 1)}
+        if float(excess[worst]) >= SKIRT_SHALLOW_DB:
+            row['verdict'] = 'shallow_skirt'
+            outer = float(freqs[zone][0] if kind == 'hp' else freqs[zone][-1])
+            inner = s['hz'] * 2.0 if kind == 'hp' else s['hz'] / 2.0
+            band = (min(outer, inner), max(outer, inner))
+            found, _rep = tunelib.fit_peq(freqs, dev0, band, n_bands_max=2, mask=side_ok & side,
+                                          boost_mode='off', fit_smoothed=True, cut_seed_retry=True,
+                                          lens='resolution', q_lim=(0.5, 4.0), local_cut_gate_db=1.0,
+                                          fs=fs)
+            found = [(float(F), float(Q), float(G)) for F, Q, G in found if G < 0.0]
+            after = tunelib.lens_smooth(freqs, dev0 + tunelib.cascade_db(freqs, found, fs=fs),
+                                        'resolution', trusted)[seen]
+            row['advice'] = ('the skirt sits up to %+.1f dB above the ideal slope near %.0f Hz: bring it '
+                             'down with the proposed cut%s (driver-local, cuts only), then re-capture '
+                             'and check the junction (coherence, mmm-align)'
+                             % (excess[worst], freqs[seen][worst], '' if len(found) == 1 else 's'))
+            if found:
+                row['after_cuts_max_db'] = round(float(np.max(after)), 1)
+            else:
+                row['advice'] = ('the skirt sits up to %+.1f dB above the ideal slope near %.0f Hz but no '
+                                 'cut cleared the fitting gates: leave it, or steepen this section in '
+                                 'PC-Tool (this tool never writes crossovers)'
+                                 % (excess[worst], freqs[seen][worst]))
+            cuts += [{'section': kind, 'f_hz': round(F, 1), 'q': round(Q, 2), 'gain_db': round(G, 2)}
+                     for F, Q, G in found]
+        elif float(np.median(excess)) <= SKIRT_STEEP_DB:
+            row['verdict'] = 'falls_faster'
+            row['advice'] = ('the driver falls faster than the slope it was given (median %+.1f dB): never '
+                             'boost a skirt. If the sum dips at this junction, check alignment first '
+                             '(mmm-align); if it still dips, move THIS corner about %.2f octave %s in '
+                             'PC-Tool and re-capture (this tool never writes crossovers)'
+                             % (np.median(excess), abs(row.get('corner_error_oct', 0.0)),
+                                'down' if kind == 'hp' else 'up'))
+        else:
+            row['verdict'] = 'on_slope'
+        rows.append(row)
+    out_target = getattr(args, 'out_target', None)
+    if out_target:
+        with open(out_target, 'w', encoding='utf-8') as fh:
+            fh.write('* driver target: house curve plus the ideal acoustic slope of each crossover section\n')
+            fh.write('* %s\n' % '; '.join('%s %s %d dB/oct at %g Hz' % (s['kind'].upper(), s['family'],
+                                                                         s['slope_db_oct'], s['hz'])
+                                           for s in sections))
+            fh.write('* Freq(Hz) dB\n')
+            fh.writelines('%.3f %.3f\n' % (f, d) for f, d in zip(freqs, target + np.maximum(ideal, -60.0)))
+    return {'meta': {'capture': args.capture, 'afpx': getattr(args, 'afpx', None),
+                     'channel': getattr(args, 'channel', None), 'dsp_sample_rate_hz': fs,
+                     'target': args.target, 'floor': getattr(args, 'floor', None)},
+            'passband_hz': [pass_lo, pass_hi], 'level_anchor_db': round(anchor, 2),
+            'skirt_judged_to_db': -SKIRT_DEPTH_DB,
+            'sections': rows,
+            'proposal': {'cuts': cuts,
+                         'rule': 'cuts only: a skirt is never boosted and a crossover is never written'},
+            'target_file': out_target,
+            'notes': notes,
+            'next_step': ('apply accepted cuts to this channel through plan/apply, re-capture the solo and '
+                          'the pair, and confirm with coherence or mmm-align that the junction sum '
+                          'improved; for the passband, propose --target <target_file> --fit-band %g %g '
+                          'judges this driver against the same target' % (pass_lo, pass_hi))}
+
+
 def xo_check_cmd(args):
     ch = _channel_from_args(args)
     fs = float(args.dsp_rate)

@@ -404,5 +404,83 @@ class LoudnessMatchTest(unittest.TestCase):
         self.assertLess(abs(pred["loudness_change_db"]), abs(pred["level_change_energy_db"]))
 
 
+class AcousticCrossoverTest(unittest.TestCase):
+    """acoustic-xo: a driver's measured roll-off against the slope its crossover was chosen for."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        tf, tdb = np.loadtxt(TARGET, unpack=True, comments="*")
+        self.house = np.interp(np.log10(EXPORT_F), np.log10(tf), tdb) + 70.0
+
+    @staticmethod
+    def slope(kind, family, db_oct, hz):
+        return mmm._section_db(EXPORT_F, kind, family, db_oct, hz, 96000.0)
+
+    def run_on(self, spl, *extra, name="driver.txt"):
+        write_mmm(self.root / name, spl)
+        return mmm.acoustic_xo_cmd(parse("acoustic-xo", "--capture", str(self.root / name),
+                                         "--hp", "80,24", "--lp", "3000,24", "--dsp-rate", "96000", *extra))
+
+    def ideal(self):
+        return self.house + self.slope("hp", "LR", 24, 80.0) + self.slope("lp", "LR", 24, 3000.0)
+
+    def test_a_driver_on_its_slope_gets_no_filter(self):
+        report = self.run_on(self.ideal())
+        self.assertEqual([s["verdict"] for s in report["sections"]], ["on_slope", "on_slope"])
+        self.assertEqual(report["proposal"]["cuts"], [])
+        self.assertAlmostEqual(report["sections"][1]["measured"]["minus_6db_hz"], 3000.0, delta=30.0)
+
+    def test_a_shallow_skirt_is_cut_down_onto_the_slope(self):
+        spl = self.house + self.slope("hp", "LR", 24, 80.0) + self.slope("lp", "LR", 12, 3000.0)
+        report = self.run_on(spl)
+        lp = report["sections"][1]
+        self.assertEqual(lp["verdict"], "shallow_skirt")
+        self.assertEqual(lp["measured"]["slope_db_oct"], 12)
+        cuts = report["proposal"]["cuts"]
+        self.assertTrue(cuts)
+        self.assertTrue(all(c["gain_db"] < 0 and c["f_hz"] > 3000.0 for c in cuts), cuts)
+        self.assertLess(lp["after_cuts_max_db"], lp["skirt_vs_slope_db"]["max"] - 3.0)
+
+    def test_a_skirt_below_the_slope_is_never_boosted(self):
+        spl = self.ideal() + self.slope("lp", "BW", 12, 2200.0)     # the driver's own roll-off
+        report = self.run_on(spl)
+        lp = report["sections"][1]
+        self.assertEqual(lp["verdict"], "falls_faster")
+        self.assertLess(lp["corner_error_oct"], -0.3)
+        self.assertEqual(report["proposal"]["cuts"], [])
+        self.assertIn("never boost", lp["advice"])
+
+    def test_cabin_noise_is_not_read_as_a_shallow_skirt(self):
+        noise = 70.0 - 12.0                                          # 12 dB under the passband
+        spl = 10 * np.log10(10 ** (self.ideal() / 10.0) + 10 ** (noise / 10.0))
+        report = self.run_on(spl)                                    # no --floor: the plateau check
+        self.assertEqual(report["sections"][1]["verdict"], "noise_limited", report["sections"][1])
+        self.assertEqual(report["proposal"]["cuts"], [])
+        write_mmm(self.root / "ambient.txt", np.full(len(EXPORT_F), noise))
+        with_floor = self.run_on(spl, "--floor", str(self.root / "ambient.txt"))
+        self.assertEqual(with_floor["sections"][1]["verdict"], "noise_limited")
+
+    def test_the_driver_target_file_is_the_house_curve_plus_the_slopes(self):
+        path = self.root / "driver_target.txt"
+        report = self.run_on(self.ideal(), "--out-target", str(path))
+        self.assertEqual(report["target_file"], str(path))
+        loaded = measure.load_target(str(path), F)
+        at = lambda hz: float(loaded[int(np.argmin(np.abs(F - hz)))])
+        house = default_target()
+        self.assertAlmostEqual(at(500.0), float(house[int(np.argmin(np.abs(F - 500.0)))]), delta=0.3)
+        self.assertAlmostEqual(at(3000.0) - float(house[int(np.argmin(np.abs(F - 3000.0)))]), -6.0, delta=0.5)
+
+    def test_the_command_is_registered(self):
+        import subprocess
+        write_mmm(self.root / "cli.txt", self.ideal())
+        run = subprocess.run([sys.executable, str(SCRIPTS / "pipeline.py"), "acoustic-xo", "--capture",
+                              str(self.root / "cli.txt"), "--lp", "3000,24", "--dsp-rate", "96000"],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('"on_slope"', run.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

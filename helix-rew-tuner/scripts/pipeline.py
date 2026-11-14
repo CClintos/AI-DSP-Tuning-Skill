@@ -3582,6 +3582,21 @@ def build_parser():
     xc.add_argument('--noise-db', type=float, default=0.3)
     xc.add_argument('--out')
 
+    ax = sub.add_parser('acoustic-xo', help="one driver's acoustic roll-off against the slope its "
+                                            "crossover was chosen for; cuts-only skirt proposal (writes nothing)")
+    ax.add_argument('--capture', required=True, help='the driver alone, crossover and EQ on')
+    ax.add_argument('--afpx', help='the tune the capture was made through')
+    ax.add_argument('--channel', type=int, help='channel index in --afpx')
+    ax.add_argument('--hp', metavar='HZ,SLOPE', help='intended high-pass, without an .afpx')
+    ax.add_argument('--lp', metavar='HZ,SLOPE', help='intended low-pass, without an .afpx')
+    ax.add_argument('--family', choices=('LR', 'BW'),
+                    help='ideal slope family (default: Linkwitz-Riley for 12/24/36/48 dB/oct, else Butterworth)')
+    ax.add_argument('--target', default='default', help='house curve: default or a file')
+    ax.add_argument('--dsp-rate', type=float, required=True, help='confirmed internal DSP rate')
+    ax.add_argument('--floor', nargs='+', help="the session's other band-limited solos and/or an ambient capture")
+    ax.add_argument('--out-target', help="write this driver's target (house curve plus ideal slopes)")
+    ax.add_argument('--out')
+    ax.set_defaults(peq=None)
     ll = sub.add_parser('listening-level', help='ISO 226 voicing option for your listening level')
     ll.add_argument('--capture', help='calibrated full-system RTA capture (its header levels)')
     ll.add_argument('--volume-offset-db', type=float, default=0.0,
@@ -3766,6 +3781,7 @@ def _dispatch(args):
                       'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
+                      'acoustic-xo',
                       'listening-level', 'road-noise', 'prefs', 'frames', 'test-signal',
                       'signal-analyze', 'trust-check'):
         _check_report_out(args)
@@ -3789,7 +3805,8 @@ def _dispatch(args):
                   'finish': finish_mod.finish_cmd,
                   'capture-audit': capture_audit.cli, 'coherence': mmm.coherence_cmd,
                   'mmm-align': mmm.align4_cmd, 'stability': mmm.stability_cmd,
-                  'xo-check': mmm.xo_check_cmd, 'listening-level': mmm.listening_level_cmd,
+                  'xo-check': mmm.xo_check_cmd, 'acoustic-xo': mmm.acoustic_xo_cmd,
+                  'listening-level': mmm.listening_level_cmd,
                   'road-noise': mmm.road_noise_cmd, 'prefs': mmm.prefs_cmd,
                   'frames': frames_mod.run, 'test-signal': signals_mod.make_cmd,
                   'signal-analyze': signals_mod.analyze_cmd,
