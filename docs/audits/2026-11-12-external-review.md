@@ -106,16 +106,62 @@ worst car -0.021, worst seat -0.508, 16 of 19 peaks; patched 0.805, 0.000,
 -0.330, 18 of 19. This end-to-end figure supersedes the fitter-only probe
 above, which used up to 8 bands where `propose` defaults to 5.
 
+## Follow-up, 1.30.0 (2026-11-14): the three open items
+
+### A/B level match
+
+Reference: ISO 532-1 (Zwicker stationary loudness, diffuse field), computed
+with the MoSQITo library for pink programme through the default in-car target
+at 80 dB overall. Each figure is the dB by which the changed tune is louder.
+
+| Change | 1.29.0 power sum | K-weighted | 1.30.0 model | ISO 532-1 |
+|---|---|---|---|---|
+| Bass shelf +2 dB at 100 Hz | +0.85 | +0.60 | +0.08 | +0.13 |
+| Bass shelf -2 dB at 100 Hz | -0.70 | -0.47 | -0.07 | -0.12 |
+| Bass shelf +4 dB at 100 Hz | +1.85 | +1.33 | +0.18 | +0.29 |
+| Treble shelf +2 dB at 6 kHz | +0.09 | +0.24 | +0.27 | +0.29 |
+| Presence +2 dB at 2.2 kHz Q1 | +0.27 | +0.44 | +0.64 | +0.58 |
+| Cut 137 Hz Q0.5 -6 dB | -2.34 | -1.71 | -1.02 | -1.13 |
+| Cut 63 Hz Q4 -4.25 dB | -0.54 | -0.37 | -0.04 | -0.09 |
+| Cut 2.5 kHz Q3 -3 dB | -0.12 | -0.21 | -0.39 | -0.32 |
+| Cut 636 Hz Q4 -5.25 dB | -0.21 | -0.19 | -0.43 | -0.39 |
+
+Error against ISO 532-1: power sum 0.76 dB rms, 1.56 dB worst; K-weighted
+0.46 and 1.04; the 1.30.0 model 0.07 and 0.11. Between 70 and 90 dB the model
+moves by 0.1 dB or less. Free field and diffuse field differ by 0.05 dB or
+less on these cases. Not checked by ear, and the reference assumes stationary
+pink programme.
+
+### acoustic-xo
+
+Known-answer cases (synthetic driver = house curve plus slopes, LR 24 dB/oct
+at 80 Hz and 3 kHz intended):
+
+| Driver | Verdict | Detail |
+|---|---|---|
+| Exactly on its slopes | `on_slope` twice | measured -6 dB at 80 and 3000 Hz; no filter |
+| Low-pass rolls off at 12 dB/oct | `shallow_skirt` | fits LR 12; skirt +7.0 dB at 4.8 kHz; one cut 4595 Hz Q3.6 -6.5 leaves +1.5 |
+| Driver adds its own 12 dB/oct from 2.2 kHz | `falls_faster` | -6 dB at 2184 Hz (-0.46 oct); no filter |
+| 6 dB peak at 4.5 kHz on the skirt | `shallow_skirt` | one cut 4492 Hz Q2.9 -5.75 leaves +0.2 |
+| Noise 12 dB under the passband | `noise_limited` | before the plateau check: `shallow_skirt`, +9.2 dB, two cuts |
+
+Run on the real 2026-07-14 solos only with GUESSED corners (no tune file
+for that session is in the repo), so those results say nothing about the car.
+Not yet run on a real driver with known crossover settings.
+
+### capture-run
+
+Tested with a scripted RTA only (sample count that grows, drops on reset, or
+is absent). Not run against REW: the `sampleCount` field name in
+`/rta/captured-data` is read defensively, as the existing reader does, and
+if REW does not send it the run falls back to timing from Enter with no
+`capture_id`. First use should be watched.
+
 ### Still open
 
-- No command builds a per-driver acoustic crossover target. It is a feature
-  with choices to make (how far down the skirt to fit, which slopes are
-  intended), better settled at the car.
-- The A/B level match weights bass more than BS.1770 K-weighting. Three
-  models disagree (+0.85, +0.60 and +0.06 dB for a +2 dB bass shelf);
-  changing it without a listening check could bias every A/B.
-- The capture loop is manual: `rew_api.py` is read-only by design.
 - `fit_peq_robust`'s local gate has one test (two runs of the real capture).
+- acoustic-xo judges one driver at a time; it does not yet pair the two
+  drivers at a junction.
 
 ## Not reviewed
 

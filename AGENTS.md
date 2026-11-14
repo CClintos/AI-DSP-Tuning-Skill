@@ -63,7 +63,7 @@ settings and limits. Both only read.
 | Command | Use it for | Read first |
 |---|---|---|
 | `next` | Audit whatever was captured (text exports, `file.mdat::name`, a whole `.mdat`, a folder; WAVs and `ab_log.json` too) and list the applicable commands with arguments, what is blocked and why, and what is missing. | §Capture audit |
-| `capture-plan` | Before capturing: the named capture list for `--goal tone lr bass xo stability repeat frames validate` (or `all`), REW settings, averages for the capture length, the mic's level ceiling, the T1 delay for `mmm-align` and the RAW/XO/EQ sequence with its safety limits. The tone plan lists a second full-system run (`System Sum 2`): one run caps every filter at Q 4 and measures no repeatability. | §Capture audit |
+| `capture-plan` | Before capturing: the named capture list for `--goal tone lr bass xo stability repeat frames validate` (or `all`), REW settings, averages for the capture length, the mic's level ceiling, the T1 delay for `mmm-align` and the RAW/XO/EQ sequence with its safety limits. The tone plan lists a second full-system run (`System Sum 2`): one run caps every filter at Q 4 and measures no repeatability. `guided_capture` gives the `rew_api.py capture-run` line that walks the list in REW and saves each capture under its name (it only reads from REW). | §Capture audit |
 | `analyze` | One JSON report: tilt (with `vs_target`: full band against 1 kHz and up), flagged deviation regions, `bass_balance`, `treble_balance`, `emma_bands`. Adds `spatial_consistency` with `--positions`, the interference audit and `crossover_confidence` with `--solo-a --solo-b --together --pair-band LO HI`, the gate floor with `--gate-ms`, and a per-dip `boost_gate` verdict when `--measurement` carries phase (`--trust-band LO HI` sets the passband). `--target default` uses the bundled curve. Writes nothing. | §The boost gate |
 | `propose` | A deterministic PEQ proposal from the same inputs (`--fit-band LO HI`, `--max-bands N`, `--dsp-rate` with the confirmed rate: without it bands are modelled at 96 kHz and the report says so). With 3+ positions it validates itself leave-one-position-out: each band carries APPLY, REVIEW or DO NOT APPLY, and DO NOT APPLY bands land in `rejected`. `--sittings` withholds a whole sitting per fold; `--session-tune <afpx>` enforces the car's recorded guards. Writes nothing. | §Multi-position variance |
 | `refine` | Every session after the first: keeps, relaxes, re-fits or removes the PEQ bank the measurement was taken through, and adds only where a residual is real (`--afpx --channels --dsp-rate`; guards come from the `--afpx` sidecar). Writes nothing. | §Refine the tune you have |
@@ -92,6 +92,7 @@ settings and limits. Both only read.
 | `mmm-align` | Junction delay/polarity predicted from four MMM captures (A, B, both, both with a known extra delay on B; or the flip form). Confirm a `candidate` with an `mmm-compare` capture, then plan it as a phase-only edit. | §Four-capture MMM alignment |
 | `stability` | Bass stability below 250 Hz from one run's RTA peak trace (REW "Save both"). | §Bass stability from the peak trace |
 | `xo-check` | The crossover and PEQ the DSP applied, from RAW/XO/EQ captures, against the `.afpx` (or stated `--hp/--lp/--peq`). | §What the DSP actually applied |
+| `acoustic-xo` | One driver's ACOUSTIC roll-off against the slope its crossover was chosen for, from its solo capture (`--afpx --channel`, or `--hp/--lp HZ,SLOPE`): where the acoustic -6 dB point landed, the slope the roll-off fits, and how far the skirt sits above or below the ideal slope down to 18 dB. A skirt above the slope gets a cuts-only proposal; one below it is never boosted; crossovers are never written. Pass the session's other solos as `--floor`: cabin noise in a stopband reads as a shallow skirt. `--out-target` writes the driver's own target for `propose --target`. | §Cut a shallow acoustic skirt |
 | `listening-level` / `road-noise` | Voicing options for your listening level (ISO 226) and for road noise (a passenger's capture). Blind A/B options, never corrections. | §Voicing for the listening level and the road |
 | `prefs` | Your preferred voicing, with uncertainty, and the next A/B pair, from `ab_log.json`. | §Learning the listener's voicing |
 | `frames` | One MMM run's within-pass consistency, robust mean and peak trace, from a WAV recording or `rew_api.py rta-frames`. Separate full passes establish repeatability. | §Frame-level MMM |
@@ -148,6 +149,12 @@ shelves). Direct `afpx.py` write helpers are implementation/reference only.
 - **`mdat.py`**: `list <file>`, `export "<file>::<name>" --out x.txt` for REW
   `.mdat` files (read by structure). A `.mdat` holds local paths: scrub it
   before sharing.
+- **`rew_api.py capture-run --plan plan.json --out-dir captures`**: walks a capture
+  plan with REW open. For each capture it waits for Enter, watches the RTA's
+  sample count for the averaging reset that starts the pass, times the capture
+  and saves the average (and peak, where the plan asks) under the plan's name.
+  GET only: you start the noise and reset the averaging. A capture whose
+  averaging was never reset is refused.
 - **`rew_api.py`**: READ-ONLY bridge to a running REW 5.40+ (Preferences →
   API, default `127.0.0.1:4735`). `rew_api.py list` shows measurements with
   timing reference and SNR. `rew_api.py export "FL tweeter" --out fl_tw.txt`
