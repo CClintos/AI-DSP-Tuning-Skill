@@ -1105,6 +1105,12 @@ is a single number for a mechanism that is not single:
   difference** (ICLD), each of which can change from band to band — a
   reflection, a crossover region or a driver's directivity moves one band
   and not its neighbours.
+- The two sides can also be **out of phase with each other** while level and
+  arrival time both read centred: one side inverted, a one-sided all-pass or
+  Phase setting, mismatched crossovers. `imaging` reports each band's
+  `phase_offset_deg` (the phase difference a delay does not explain) and the
+  verdict `phase_split` when it clears 60 degrees by two standard errors below
+  about 1 kHz. That is a polarity or all-pass job; no delay or trim fixes it.
 - A phantom image between two loudspeakers moves fully to one speaker at
   roughly **1 ms** of ICTD or **15–17 dB** of ICLD (Lee & Rumsey 2013), and
   the two cues **trade**: a time lead can be cancelled by a level cut. These
@@ -2148,8 +2154,13 @@ From A, B and A+B at one playback level,
 is the head-area average of the cosine of their phase difference (`pipeline.py
 coherence`; `analyze` adds it to each `--cancel-check`). Near +1 the parts add
 coherently wherever the mic went: delay and polarity change the tone there.
-Near 0 they add as a power sum: alignment cannot change the tone (it can
-still move the image), so the tonal fix is EQ or level. Below 0 they cancel
+Near 0 the in-phase part of the sum is zero, which has two causes the triple
+cannot tell apart: the parts are incoherent across the head area (alignment
+cannot change the tone, though it can still move the image, so the tonal fix
+is EQ or level), or they are coherent but about 90 degrees apart (alignment
+can add up to 3 dB). At 250 Hz and below the field is coherent across the
+head, so near 0 there means quadrature: those rows carry
+`check: quadrature_possible` and go to `mmm-align` before any EQ or level fix. Below 0 they cancel
 on average: polarity or delay before any EQ, and never a boost. It is
 reported only where the parts are within 10 dB of each other and, with a
 floor, 10 dB above it; |rho| above 1.1 is impossible at one level and marks
@@ -2469,6 +2480,31 @@ mic averages out). When MMM and sweeps disagree below 120 Hz, separate
 *shape* from *level*: compare with each trace's median removed. The car's
 disagreement at 56 Hz was level (sweeps read the whole 40–63 Hz region
 2.5 dB lower), and bass level is a channel-level decision, not EQ.
+
+**What is written is judged as a set (1.28).** The fit pairs cuts with
+boosts, and a boost without evidence is then parked for a trial, so what is
+left was never judged on its own. `propose` first re-sizes each kept cut
+to what the fitting lens prefers without the parked boost (never deeper,
+same F and Q; the fitted depth stays in `fitted_gain_db`): on a real capture
+seven cuts sized with a parked +3 dB boost at 2 kHz made 1-4 kHz worse and
+the judge read `regressed`. It then scores the kept bands together against
+writing nothing: if they make the 1/6-octave view worse,
+the band that costs most is dropped; if they make the ERB view worse, the
+same among bands that are not bass cuts. A set that improves both views is
+left alone. A *cut* below 200 Hz is exempt from the ERB veto
+(`tunelib.ERB_VETO_MIN_HZ`) and its cost is stated instead: the ERB band
+there averages a peak with the dip beside it, so cutting the peak always
+"costs timbre" while it evens out the notes. That exemption is a judgment,
+not a measurement: confirm it by ear.
+
+**A clear peak must not be lost in a large error (1.28).** The parsimony gate
+asks each band for 6% of the whole-band score. On a real capture that was far
+from target everywhere, a +7 dB peak at 622 Hz was worth 4.5% and was
+rejected, and a rejected cut ended the fit. On moving-mic captures a cut now
+also passes when it lowers what sits above target within half an octave of
+itself by 1 dB (`tunelib.local_cut_gain`), and a rejected cut blocks its
+region instead of ending the search. Fixed-sweep fitting keeps the old gate:
+a single mic spot's peaks may belong to the spot.
 
 **Score to 16 kHz, not 12 kHz.** The default fit band was 60–12000 Hz. Over a
 day of tweeter edits chosen on L/R balance — a difference that cannot see

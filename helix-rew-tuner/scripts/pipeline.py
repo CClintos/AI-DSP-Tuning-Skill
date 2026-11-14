@@ -1100,6 +1100,9 @@ def _capture_report(sess, tilt):
 
 
 MMM_SINGLE_RUN_Q_MAX = 4.0
+# A cut that fails the whole-band percentage gate is still proposed from a moving-mic
+# capture when it lowers what sits above target around it by this much (tunelib.local_cut_gain).
+MMM_LOCAL_CUT_GATE_DB = 1.0
 
 
 SESSION_ANCHOR_BAND = (300.0, 3000.0)    # tunelib.target_anchor_offset's first choice
@@ -1139,6 +1142,44 @@ def _bass_note(balance):
                 'lower every other channel equally) rather than boosting with bells -- and '
                 'confirm the deficit is not a sub/midbass cancellation (junction) first' % db)
     return None
+
+
+def _treble_note(balance):
+    """The top end as a whole off target is a tweeter level decision, said plainly."""
+    v, db = balance['verdict'], balance['treble_region_db']
+    if v == 'treble_heavy':
+        return ('3-16 kHz sits %+.1f dB above the anchored target as a whole: that is a tweeter '
+                'LEVEL question before it is an EQ one -- lower both tweeter channels equally '
+                '(output trim), re-measure, then fit bells to what is left' % db)
+    if v == 'treble_light':
+        return ('3-16 kHz sits %+.1f dB below the anchored target as a whole: a LEVEL question '
+                'first. Trims here only cut, so raise the tweeter amplifier gain (or lower every '
+                'other channel equally) rather than boosting with bells -- and check the mic '
+                'calibration file and aim first: a 0-degree file on an upward mic reads the top low'
+                % db)
+    return None
+
+
+def _both_ends_note(bass, treble):
+    """Bass AND treble above the anchored target is one fact, not two."""
+    if bass and treble and bass['verdict'] == 'bass_heavy' and treble['verdict'] == 'treble_heavy':
+        return ('both ends sit above the anchored target, which is the same as the 300-3000 Hz '
+                'midrange sitting low. Lowering the sub and tweeter levels (then turning the '
+                'volume up) is that correction without spending headroom on midrange boosts')
+    return None
+
+
+def _tilt_note(vs):
+    """One slope across the band misreads a response that is heavy below and bright above."""
+    if not vs['conflict']:
+        return None
+    return ('tilt: the full-band slope reads %s than the target (%+.2f dB/oct) only because of '
+            'the level below %.0f Hz; above it the response is %+.2f dB/oct %s than the target. '
+            'Do not choose a target tilt from the full-band reading -- read bass_balance, '
+            'treble_balance and emma_bands'
+            % ('darker' if vs['full_band_db_per_oct'] < 0 else 'brighter', vs['full_band_db_per_oct'],
+               vs['top_from_hz'], vs['top_db_per_oct'],
+               'BRIGHTER' if vs['top_db_per_oct'] > 0 else 'DARKER'))
 
 
 def _smoothing_note(sess):
@@ -1218,6 +1259,14 @@ def analyze(args):
     note = _bass_note(report['bass_balance'])
     if note:
         notes.append(note)
+    if not getattr(args, 'solo_band', None):
+        report['treble_balance'] = tunelib.treble_balance(freqs, dev_db, support)
+        report['tilt']['vs_target'] = tunelib.tilt_vs_target(freqs, sess['basis_db'], target_db)
+        for note in (_treble_note(report['treble_balance']),
+                     _both_ends_note(report['bass_balance'], report['treble_balance']),
+                     _tilt_note(report['tilt']['vs_target'])):
+            if note:
+                notes.append(note)
     report['deviation_regions'] = _find_regions(freqs, np.where(support, dev_db, 0.0),
                                                 args.dev_flag_db)
 
@@ -1350,19 +1399,30 @@ def _sitting_groups(args, sess, notes):
 PROPOSE_FIT_BAND = (60.0, 16000.0)
 
 
+def _lens_score(freqs, bands, dev_db, band, mask, fs, lens):
+    return tunelib.audibility_score(freqs, dev_db + tunelib.cascade_db(freqs, bands, fs=fs),
+                                    band=band, mask=mask, lens=lens)
+
+
+def _erb_exempt(b):
+    """A bass cut is judged by the 1/6-octave view alone (tunelib.ERB_VETO_MIN_HZ)."""
+    return b[2] < 0.0 and b[0] < tunelib.ERB_VETO_MIN_HZ
+
+
 def _lenses_agree(freqs, bands, dev_db, band, mask, fs, notes, tol_db=0.01):
     """Two-lens agreement for a proposal fitted at the 1/6-octave resolution
     lens: drop, worst first, any band whose removal improves the ERB (timbre)
     score by more than tol_db. Resolution may find structure ERB hides; it may
-    not buy it with an audible timbre loss."""
+    not buy it with an audible timbre loss. A cut below
+    tunelib.ERB_VETO_MIN_HZ is not dropped here (a bass note is one partial)."""
     bands = list(bands)
 
     def erb(bb):
-        return tunelib.audibility_score(freqs, dev_db + tunelib.cascade_db(freqs, bb, fs=fs),
-                                        band=band, mask=mask)
+        return _lens_score(freqs, bb, dev_db, band, mask, fs, 'erb')
     while len(bands) > 0:
         now = erb(bands)
-        gains = [now - erb(bands[:i] + bands[i + 1:]) for i in range(len(bands))]
+        gains = [-1.0 if _erb_exempt(bands[i]) else now - erb(bands[:i] + bands[i + 1:])
+                 for i in range(len(bands))]
         worst = int(np.argmax(gains))
         if gains[worst] <= tol_db:
             break
@@ -1370,6 +1430,102 @@ def _lenses_agree(freqs, bands, dev_db, band, mask, fs, notes, tol_db=0.01):
         notes.append('dropped %.0f Hz Q%.2f %+.2f dB: it helped the 1/6-octave view but cost '
                      '%.3f dB on the ERB (timbre) view' % (F, Q, G, gains[worst]))
     return bands
+
+
+def _retrim_cuts(freqs, kept, rejected, dev_db, band, mask, fs, notes, lens):
+    """Re-size the kept cuts after a boost they were fitted with was parked.
+
+    The fit sizes every band jointly. When a boost is then parked for a trial
+    (or refused), the cuts beside it are deeper than what will be written can
+    use: on a real capture seven cuts fitted with a parked +3 dB boost at 2 kHz
+    made 1-4 kHz worse and the judge read 'regressed'. Each cut is made as
+    shallow as the fitting-lens score prefers, in 0.25 dB steps: never deeper,
+    F and Q untouched. A cut the score prefers gone, or that ends at 1 dB and
+    is not missed, is moved to `rejected`.
+    Rows are edited in place and keep the fitted depth as `fitted_gain_db`."""
+    def score(bb):
+        return _lens_score(freqs, bb, dev_db, band, mask, fs, lens)
+    for _pass in range(3):
+        moved = False
+        for r in list(kept):
+            if r['gain_db'] >= 0.0:
+                continue
+            others = [(x['f_hz'], x['q'], x['gain_db']) for x in kept if x is not r]
+            best_g, best_s = r['gain_db'], score(others + [(r['f_hz'], r['q'], r['gain_db'])])
+            g = r['gain_db'] + 0.25
+            while g <= -1.0 + 1e-9:
+                s_g = score(others + [(r['f_hz'], r['q'], g)])
+                if s_g < best_s - 0.005:
+                    best_g, best_s = g, s_g
+                g += 0.25
+            s_drop = score(others)
+            # gone when the score prefers it gone, or when it is already down to
+            # 1 dB and leaving it out costs nothing: that is not worth a filter
+            if s_drop < best_s - 0.005 or (best_g >= -1.0 - 1e-9 and s_drop < best_s + 0.01):
+                kept.remove(r)
+                why = ('fitted together with a boost that is not being written: on its own this '
+                       'cut does not help')
+                rejected.append({'f_hz': r['f_hz'], 'q': r['q'], 'gain_db': r['gain_db'],
+                                 'kind': 'cut', 'boost_gate': None, 'reason': why})
+                notes.append('dropped %.0f Hz Q%.2f %+.2f dB: %s' % (r['f_hz'], r['q'], r['gain_db'], why))
+                moved = True
+            elif best_g != r['gain_db']:
+                r.setdefault('fitted_gain_db', r['gain_db'])
+                r['gain_db'] = round(float(best_g), 2)
+                moved = True
+        if not moved:
+            break
+    trimmed = [r for r in kept if 'fitted_gain_db' in r]
+    if trimmed:
+        notes.append('re-sized %d cut(s) that were fitted together with a boost that is not being '
+                     'written (never deeper, same F and Q): %s'
+                     % (len(trimmed), ', '.join('%.0f Hz %+.2f -> %+.2f dB'
+                                                % (r['f_hz'], r['fitted_gain_db'], r['gain_db'])
+                                                for r in trimmed)))
+
+
+def _kept_set_agrees(freqs, bands, dev_db, band, mask, fs, notes, tol_db=0.01):
+    """The bands that would be WRITTEN, judged as a set against writing nothing.
+
+    The fit pairs cuts with boosts; a boost without evidence is then parked for
+    a trial, and what is left was never judged on its own. If the set makes
+    the 1/6-octave view worse than doing nothing, drop the band that costs it
+    most and look again. If it makes the ERB view worse, do the same among the
+    bands that are not bass cuts; when only bass cuts are left they are kept
+    and the cost is stated (tunelib.ERB_VETO_MIN_HZ). A set that improves both
+    views is returned untouched. Returns (bands, [((F, Q, G), reason), ...])."""
+    bands, dropped = list(bands), []
+
+    def score(bb, lens):
+        return _lens_score(freqs, bb, dev_db, band, mask, fs, lens)
+    base = {lens: score([], lens) for lens in ('resolution', 'erb')}
+    while len(bands) > 0:
+        over_r = score(bands, 'resolution') - base['resolution']
+        over_e = score(bands, 'erb') - base['erb']
+        if over_r > tol_db:
+            lens, pool, why = 'resolution', list(range(len(bands))), (
+                'what would be written made the 1/6-octave view worse than writing nothing: '
+                'this band was fitted together with one that is not being written')
+        elif over_e > tol_db:
+            pool = [i for i in range(len(bands)) if not _erb_exempt(bands[i])]
+            if not pool:
+                notes.append('what is kept (%s) costs %.3f dB on the ERB (timbre) view: below '
+                             '%.0f Hz a bass note is one partial, so the 1/6-octave view decides '
+                             'a cut. The band-average bass level drops a little -- compare by ear '
+                             '(ab-make) before keeping it'
+                             % (', '.join('%.0f Hz %+.2f dB' % (b[0], b[2]) for b in bands),
+                                over_e, tunelib.ERB_VETO_MIN_HZ))
+                break
+            lens, why = 'erb', ('lenses disagree: what would be written helps the 1/6-octave view '
+                                'but costs the ERB (timbre) view')
+        else:
+            break
+        now = score(bands, lens)
+        worst = max(pool, key=lambda i: now - score(bands[:i] + bands[i + 1:], lens))
+        F, Q, G = bands.pop(worst)
+        dropped.append(((F, Q, G), why))
+        notes.append('dropped %.0f Hz Q%.2f %+.2f dB: %s' % (F, Q, G, why))
+    return bands, dropped
 
 
 def propose(args):
@@ -1426,9 +1582,11 @@ def propose(args):
     lens = getattr(args, 'lens', 'resolution')
     qkw = {'lens': lens}
     if mmm and sess['repeatability'] is None:
-        qkw = {'q_lim': (0.5, MMM_SINGLE_RUN_Q_MAX)}
+        qkw['q_lim'] = (0.5, MMM_SINGLE_RUN_Q_MAX)
         notes.append('one MMM run: filters are kept broad (Q <= %g) -- a narrower feature '
                      'needs a repeat run to show it is real' % MMM_SINGLE_RUN_Q_MAX)
+    if mmm:
+        qkw['local_cut_gate_db'] = MMM_LOCAL_CUT_GATE_DB
     qkw.update(evidence_kw)
     held_out = None
     band_validation = {}
@@ -1572,6 +1730,17 @@ def propose(args):
                                    'was filling one dip with several bands'})
     for F, Q, G in limited:
         rejected.append({'f_hz': F, 'q': Q, 'gain_db': G, 'reason': 'exceeds measured additional-gain ceiling'})
+    if kept and any((r.get('gain_db') or 0.0) > 0.0 for r in needs_trial + rejected):
+        _retrim_cuts(freqs, kept, rejected, dev_db, band, mask, fs, notes, lens)
+    if lens == 'resolution' and kept:
+        # What would actually be WRITTEN is judged as a set: a boost parked for a
+        # trial is not part of it, and its partner cut was never judged alone.
+        agreed, dropped = _kept_set_agrees(freqs, [(r['f_hz'], r['q'], r['gain_db']) for r in kept],
+                                           dev_db, band, mask, fs, notes)
+        for (F, Q, G), why in dropped:
+            rejected.append({'f_hz': F, 'q': Q, 'gain_db': G, 'kind': 'cut' if G < 0 else 'boost',
+                             'boost_gate': None, 'reason': why})
+        kept = [r for r in kept if (r['f_hz'], r['q'], r['gain_db']) in set(agreed)]
     final = [(r['f_hz'], r['q'], r['gain_db']) for r in kept]
 
     eq = tunelib.cascade_db(freqs, final, fs=fs)
@@ -1588,6 +1757,11 @@ def propose(args):
             freqs, dev_db + eq, band=band, mask=mask, conf=conf), 3),
         'max_cascade_boost_db': round(float(np.max(eq)), 2) if final else 0.0,
     }
+    if lens == 'resolution':
+        prediction['resolution_score_before_db'] = round(tunelib.audibility_score(
+            freqs, dev_db, band=band, mask=mask, conf=conf, lens='resolution'), 3)
+        prediction['resolution_score_after_db'] = round(tunelib.audibility_score(
+            freqs, dev_db + eq, band=band, mask=mask, conf=conf, lens='resolution'), 3)
     if deviations is not None:
         prediction['position_scores_before_db'] = [
             round(tunelib.audibility_score(freqs, d, band=band), 3) for d in deviations]
@@ -1611,6 +1785,10 @@ def propose(args):
     note = _bass_note(balance) if balance else None
     if note:
         notes.append(note)
+    treble = None if solo_band else tunelib.treble_balance(freqs, dev_db, support)
+    for note in ((_treble_note(treble), _both_ends_note(balance, treble)) if treble else ()):
+        if note:
+            notes.append(note)
     if final:
         prediction['loudness_change_db'] = round(tunelib.loudness_change_db(
             freqs[support], sess['basis_db'][support], (sess['basis_db'] + eq)[support]), 2)
@@ -1754,12 +1932,21 @@ def imaging(args):
     elif pull['verdict'] == 'pulled':
         notes.append('image sits consistently off-centre -- this IS the case a '
                      'delay or level trim addresses (see centre_steering)')
+    if pull.get('phase_split'):
+        notes.append('left and right are out of phase with each other beyond what their arrival '
+                     'times explain: %s. Level and timing can read centred while there is no solid '
+                     'phantom centre. About 180 degrees in every band is one side inverted (check '
+                     'polarity and wiring); about 90 degrees in some bands is a one-sided all-pass, '
+                     'Phase setting or crossover difference. A delay or trim does not fix this'
+                     % ', '.join('%.0f-%.0f Hz %+.0f deg' % (b['f_lo'], b['f_hi'], b['phase_offset_deg'])
+                                 for b in pull['phase_split']))
     report = {'meta': {'solo_l': args.solo_l, 'solo_r': args.solo_r,
                        'phase_available': lp is not None,
                        'convention': 'positive = image pulls LEFT (left leads or is louder)',
                        'model': 'inter-channel: ~1 ms or ~16 dB = full shift, cues trade'},
               'verdict': pull['verdict'],
               'spread': pull['spread'], 'mean_pull': pull['mean_pull'],
+              'phase_split': pull.get('phase_split', []),
               'bands': pull['bands'], 'notes': notes}
     if emma:
         instruments = dict(zip(tunelib.EMMA_IMAGING_BANDS, tunelib.EMMA_IMAGING_INSTRUMENTS))
@@ -2042,8 +2229,17 @@ def refine(args):
         max_edits=args.max_edits, free_slots=min(len(v) for v in free.values()),
         boost_check=boost_check, local_check=local_check, fixed_anchor=True, **evidence_kw,
         lens=getattr(args, 'lens', 'resolution'),
+        add_cut_retry=bool(mmm),
+        add_local_cut_gate_db=MMM_LOCAL_CUT_GATE_DB if mmm else None,
         q_lim=((0.5, MMM_SINGLE_RUN_Q_MAX) if mmm and sess['repeatability'] is None
                else (0.5, 8.0)))
+    for e in result['edits']:
+        if e.get('erb_cost_db') is not None:
+            notes.append('%s %.0f Hz Q%.2f %+.2f dB was kept although it costs %.3f dB on the ERB '
+                         '(timbre) view: below %.0f Hz the 1/6-octave view decides a cut (a bass '
+                         'note is one partial). Compare by ear (ab-make) before keeping it'
+                         % (e['action'], e['new'][0], e['new'][1], e['new'][2], e['erb_cost_db'],
+                            tunelib.ERB_VETO_MIN_HZ))
     small = [v for v in result['vetoed'] if not v['reason'].startswith(
         ('vehicle guard:', 'lenses disagree', 'cut-depth ceiling'))]
     for tag, msg in (('lenses disagree', 'improved the 1/6-octave view but worsened the ERB (timbre) '
