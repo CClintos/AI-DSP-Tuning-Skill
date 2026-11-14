@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "helix-rew-tuner" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import bassopt  # noqa: E402
 import finish  # noqa: E402
 import judging  # noqa: E402
 import loudness  # noqa: E402
@@ -575,6 +576,137 @@ class GuidedCaptureTest(unittest.TestCase):
         self.assertNotIn("method=", source)                   # urllib sends GET unless told otherwise
         self.assertNotIn("data=", source)
         self.assertIn("capture-run", planner.plan(["tone"])["guided_capture"])
+
+
+# ---- 1.31.0: the sub and both midbasses solved together -------------------------
+
+class BassOptimizeTest(unittest.TestCase):
+    """bass-optimize on synthetic sources with known answers: a sub (LR 24 dB/oct
+    low-pass at 80 Hz) and two midbasses (the matching high-pass), which add
+    perfectly when aligned, seen from five mic positions."""
+
+    FS = 96000.0
+
+    @classmethod
+    def scene(cls, sub_late_ms=0.0, sub_inverted=False, mids_allpass=None, positions=5, seed=0):
+        rng = np.random.default_rng(seed)
+        low = tunelib.crossover_H(F, "lp", "LR", 24, 80.0, cls.FS)
+        high = tunelib.crossover_H(F, "hp", "LR", 24, 80.0, cls.FS)
+        if mids_allpass:
+            high = high * tunelib.allpass_H(F, mids_allpass[0], mids_allpass[1], 2, cls.FS)
+        out = {"sub": [], "left": [], "right": []}
+        for p in range(positions):
+            for name, shape, spread in (("sub", low, 0.1), ("left", high, 0.25), ("right", high, 0.25)):
+                delay = 4.0 + (0.0 if p == 0 else rng.uniform(-spread, spread)) \
+                    + (sub_late_ms if name == "sub" else 0.0)
+                gain = 10 ** ((0.0 if p == 0 else rng.uniform(-1.0, 1.0)) / 20.0) * (1.0 if name == "sub" else 0.5)
+                h = shape * gain * np.exp(-2j * np.pi * F * delay / 1000.0)
+                out[name].append(-h if sub_inverted and name == "sub" else h)
+        return out
+
+    def solve(self, **kw):
+        extra = {k: kw.pop(k) for k in ("sub_lp", "mid_hp", "allpass") if k in kw}
+        sc = self.scene(**kw)
+        return bassopt.optimise(F, sc["sub"], sc["left"], sc["right"], fs=self.FS, **extra)
+
+    def test_an_aligned_system_is_left_alone(self):
+        report = self.solve()
+        self.assertEqual(report["recommended"]["rung"], "leave_as_is")
+        self.assertEqual(report["recommended"]["enter_in_pc_tool"], [])
+        self.assertLess(report["now"]["sum_loss_db"], 0.1)
+
+    def test_a_late_sub_means_delaying_everything_else(self):
+        rec = self.solve(sub_late_ms=3.0)["recommended"]
+        self.assertEqual(rec["rung"], "delay")
+        self.assertAlmostEqual(rec["settings"]["sub_delay_ms"], -3.0, delta=0.1)
+        self.assertIn("EVERY channel except the sub", rec["enter_in_pc_tool"][0])
+        self.assertLess(rec["metrics"]["sum_loss_db"], 0.1)
+        self.assertGreater(rec["bass_level_change_db"], 1.0)
+
+    def test_an_early_sub_gets_its_own_delay(self):
+        rec = self.solve(sub_late_ms=-2.0)["recommended"]
+        self.assertAlmostEqual(rec["settings"]["sub_delay_ms"], 2.0, delta=0.1)
+        self.assertEqual(rec["settings"]["sub_delay_samples"], round(rec["settings"]["sub_delay_ms"] * 96))
+        self.assertIn("to the sub channel delay", rec["enter_in_pc_tool"][0])
+
+    def test_an_inverted_sub_is_a_polarity_job(self):
+        rec = self.solve(sub_inverted=True)["recommended"]
+        self.assertEqual((rec["rung"], rec["settings"]["sub_delay_samples"]), ("polarity", 0))
+        self.assertEqual(rec["settings"]["sub_polarity"], "inverted")
+
+    def test_late_and_inverted_needs_both_tools(self):
+        rec = self.solve(sub_late_ms=3.0, sub_inverted=True)["recommended"]
+        self.assertEqual(rec["rung"], "delay_polarity")
+        self.assertAlmostEqual(rec["settings"]["sub_delay_ms"], -3.0, delta=0.1)
+        self.assertEqual(len(rec["enter_in_pc_tool"]), 2)
+
+    def test_more_tools_never_score_worse_and_a_near_tie_goes_to_the_simpler_one(self):
+        report = self.solve(mids_allpass=(90.0, 0.7))
+        score = {row["rung"]: row["metrics"]["score_db"] for row in report["ladder"]}
+        self.assertLessEqual(score["delay_polarity"], min(score["delay"], score["polarity"]) + 1e-6)
+        self.assertLessEqual(score["allpass"], score["delay_polarity"] + 1e-6)
+        self.assertLess(score["delay"] - score["allpass"], bassopt.KEEP_SIMPLER_DB)
+        self.assertEqual(report["recommended"]["rung"], "delay")       # the all-pass is not worth it
+
+    def test_no_allpass_and_crossover_alternatives(self):
+        section = {"family": "LR", "slope_db_oct": 24, "hz": 80.0}
+        report = self.solve(sub_late_ms=1.5, allpass=False, sub_lp=section, mid_hp=section)
+        self.assertNotIn("allpass", [row["rung"] for row in report["ladder"]])
+        rows = report["crossover_alternatives"]
+        self.assertEqual((len(rows), sum(r["current"] for r in rows)), (9, 1))
+        self.assertEqual(rows, sorted(rows, key=lambda r: r["score_db"]))
+        self.assertEqual(len(report["response"]["bands_hz"]), 7)       # 40 to 200 Hz in third octaves
+
+    def write_sweeps(self, root, scene, timing="Acoustic"):
+        keep = (F >= 20.0) & (F <= 2000.0)
+        paths = {}
+        for name, traces in scene.items():
+            paths[name] = []
+            for i, h in enumerate(traces, 1):
+                path = Path(root) / ("%s P%d.txt" % (name, i))
+                rows = ["%.4f, %.3f, %.3f" % (f, 70.0 + 20 * np.log10(abs(x)), np.degrees(np.angle(x)))
+                        for f, x in zip(F[keep], h[keep])]
+                path.write_text("\n".join([
+                    "* Measurement data measured by REW V5.40", "* Source: UMIK-1, Primary",
+                    "* Measurement: %s P%d" % (name, i), "* Timing reference: %s" % timing,
+                    "* Smoothing: None", "* Frequency Step: 1/96 octave", "*",
+                    "* Freq(Hz), SPL(dB), Phase(degrees)"] + rows) + "\n")
+                paths[name].append(str(path))
+        return paths
+
+    def command(self, paths, *extra):
+        return bassopt.bass_optimize_cmd(parse("bass-optimize", "--sub", *paths["sub"], "--left", *paths["left"],
+                                               "--right", *paths["right"], "--dsp-rate", "96000", *extra))
+
+    def test_the_command_reads_timed_sweeps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self.write_sweeps(tmp, self.scene(sub_late_ms=3.0, positions=3))
+            report = self.command(paths, "--sub-lp", "80,24", "--mid-hp", "80,24")
+            self.assertAlmostEqual(report["recommended"]["settings"]["sub_delay_ms"], -3.0, delta=0.1)
+            self.assertEqual(report["positions"], 3)
+            self.assertIn("never a phase change and a PEQ", report["next_step"])
+            two = {k: v[:2] for k, v in paths.items()}
+            self.assertTrue(any("fewer than" in n for n in self.command(two)["notes"]))
+            with self.assertRaisesRegex(ValueError, "same number of files"):
+                self.command({"sub": paths["sub"], "left": paths["left"][:2], "right": paths["right"]})
+
+    def test_untimed_sweeps_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self.write_sweeps(tmp, self.scene(positions=3), timing="None")
+            with self.assertRaisesRegex(ValueError, "timing reference"):
+                self.command(paths)
+
+    def test_the_capture_plan_lists_the_sweeps_and_capture_run_leaves_them_alone(self):
+        plan = planner.plan(["bass3"])
+        sweeps = [c for c in plan["captures"] if c.get("kind") == "sweep"]
+        self.assertEqual(len(sweeps), 15)
+        self.assertTrue(any("bass-optimize" in step for step in plan["after"]))
+        self.assertFalse(any(c["name"].endswith("P1") for c in planner.plan(["all"])["captures"]))
+        asked = []
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = rew_api.run_capture_plan(GuidedCaptureTest.Rta(), sweeps[:2], tmp,
+                                            ask=lambda _p: asked.append(1) or "", say=lambda _line: None)
+        self.assertEqual(([r["status"] for r in rows], asked), (["sweep_not_rta", "sweep_not_rta"], []))
 
 
 if __name__ == "__main__":

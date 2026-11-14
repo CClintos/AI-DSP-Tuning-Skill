@@ -25,6 +25,9 @@ import shlex
 import capture_audit
 
 GOALS = ('tone', 'lr', 'bass', 'xo', 'stability', 'repeat', 'frames', 'validate')
+# Asked for by name only: 'all' does not add fifteen sweeps to a session.
+EXTRA_GOALS = ('bass3',)
+BASS3_POSITIONS = 5
 CREST_DB = capture_audit.PINK_CREST_DB
 HEADROOM_DB = 3.0
 
@@ -62,7 +65,7 @@ def _junctions(chans):
     return out
 
 
-def _cap(name, what, how=None, goal=None, peak=False):
+def _cap(name, what, how=None, goal=None, peak=False, kind=None):
     row = {'name': name, 'what': what}
     if how:
         row['how'] = how
@@ -70,13 +73,15 @@ def _cap(name, what, how=None, goal=None, peak=False):
         row['for'] = goal
     if peak:
         row['save'] = 'Save both (average and peak)'
+    if kind:
+        row['kind'] = kind                        # 'sweep': REW's Measure button, not the RTA
     return row
 
 
 def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_model='UMIK-1',
          mic_gain_db=18.0, dsp_rate=None, junction_hz=None):
     goals = list(GOALS) if 'all' in goals else list(dict.fromkeys(goals))
-    unknown = [g for g in goals if g not in GOALS]
+    unknown = [g for g in goals if g not in GOALS + EXTRA_GOALS]
     if unknown:
         raise ValueError('unknown goal(s) %s (choose from %s, or all)' % (unknown, ', '.join(GOALS)))
     avg = averages_for(seconds, fft, sample_rate)
@@ -193,9 +198,9 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
                    'PC-Tool matches the file at the end']
     if 'validate' in goals:
         caps += [_cap('Sub sweep', 'timed sweep at the head centre, sub only, loopback or acoustic '
-                      'timing reference', goal='validate'),
-                 _cap('Midbass sweep', 'same, both midbasses', goal='validate'),
-                 _cap('Sub Midbass sweep', 'same, together', goal='validate'),
+                      'timing reference', goal='validate', kind='sweep'),
+                 _cap('Midbass sweep', 'same, both midbasses', goal='validate', kind='sweep'),
+                 _cap('Sub Midbass sweep', 'same, together', goal='validate', kind='sweep'),
                  _cap('System Sum run 1', 'MMM full system with Save both', goal='validate', peak=True),
                  _cap('System Sum run 2', 'a second identical run with Save both', goal='validate', peak=True)]
         fc = juncs[0]['hz'] if juncs else 80.0
@@ -207,6 +212,19 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
                   '--average "System Sum run 1" --peak "System Sum run 1 peak" --repeat "System Sum '
                   'run 2" --frames-mean <frames mean file> -- trusted, advisory or remove for each '
                   'simulation-checked tool']
+    if 'bass3' in goals:
+        where = ('head centre', 'a hand to the left', 'a hand to the right', 'a hand forward', 'a hand back')
+        for p in range(1, BASS3_POSITIONS + 1):
+            for label, what in (('Sub', 'sub only'), ('Left Mid', 'left midbass only'),
+                                ('Right Mid', 'right midbass only')):
+                caps.append(_cap('%s P%d' % (label, p), 'TIMED SWEEP, %s, mic fixed at position %d (%s, ear '
+                                 'height)' % (what, p, where[p - 1]),
+                                 'same timing reference for every sweep; do not move the mic between the '
+                                 'three sweeps of one position', goal='bass3', kind='sweep'))
+        steps.append('bass-optimize: pipeline.py bass-optimize --sub %s --left %s --right %s --dsp-rate '
+                     '<confirmed rate> --sub-lp <HZ,SLOPE> --mid-hp <HZ,SLOPE>'
+                     % tuple(' '.join('"%s P%d"' % (label, p) for p in range(1, BASS3_POSITIONS + 1))
+                             for label in ('Sub', 'Left Mid', 'Right Mid')))
     names = [c['name'] for c in caps]
     triples = []
     if all(n in names for n in ('Front L', 'Front R', 'Front Both')):

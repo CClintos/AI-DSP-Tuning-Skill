@@ -328,6 +328,11 @@ def run_capture_plan(reader, captures, out_dir, seconds=25.0, ask=input, say=pri
         if quit_now:
             results.append({'name': name, 'status': 'not_run'})
             continue
+        if cap.get('kind') == 'sweep':
+            say("[%d/%d] %s: a timed sweep -- measure it with REW's Measure button; this walks RTA "
+                "captures only" % (i, total, name))
+            results.append({'name': name, 'status': 'sweep_not_rta'})
+            continue
         if os.path.exists(path):
             say('[%d/%d] %s: %s already exists, left as it is' % (i, total, name, path))
             results.append({'name': name, 'status': 'exists', 'file': path})

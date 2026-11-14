@@ -1149,9 +1149,11 @@ def _treble_note(balance):
     """The top end as a whole off target is a tweeter level decision, said plainly."""
     v, db = balance['verdict'], balance['treble_region_db']
     if v == 'treble_heavy':
-        return ('3-16 kHz sits %+.1f dB above the anchored target as a whole: that is a tweeter '
-                'LEVEL question before it is an EQ one -- lower both tweeter channels equally '
-                '(output trim), re-measure, then fit bells to what is left' % db)
+        return ('3-16 kHz sits %+.1f dB above the anchored target as a whole. Decide level or shape '
+                'from the tweeter solos before filtering: if they sit evenly above the target across '
+                'their range, lower both tweeter channels equally (output trim) and re-measure; if the '
+                'excess is in parts of the range, EQ those. A trim also pulls the crossover region down '
+                '(on the 2026-07-14 captures every trim past 1 dB made the whole error worse)' % db)
     if v == 'treble_light':
         return ('3-16 kHz sits %+.1f dB below the anchored target as a whole: a LEVEL question '
                 'first. Trims here only cut, so raise the tweeter amplifier gain (or lower every '
@@ -3464,7 +3466,7 @@ def build_parser():
 
     cp = sub.add_parser('capture-plan', help='what to capture, named, with REW settings and limits')
     cp.add_argument('--goal', nargs='+', default=['tone', 'lr', 'bass'],
-                    help='tone lr bass xo stability repeat frames validate, or all (default: tone lr bass)')
+                    help='tone lr bass xo stability repeat frames validate, or all (default: tone lr bass); bass3 (by name only): the sweeps bass-optimize needs')
     cp.add_argument('--afpx', help='the tune: bass junctions and per-driver crossover checks from it')
     cp.add_argument('--sample-rate', type=float, default=48000.0, help='REW input rate')
     cp.add_argument('--fft', type=int, default=65536)
@@ -3597,6 +3599,21 @@ def build_parser():
     ax.add_argument('--out-target', help="write this driver's target (house curve plus ideal slopes)")
     ax.add_argument('--out')
     ax.set_defaults(peq=None)
+    bo = sub.add_parser('bass-optimize', help='the sub and both midbasses solved together from timed '
+                                              'sweeps at several fixed mic positions (writes nothing)')
+    bo.add_argument('--sub', nargs='+', required=True,
+                    help='sub alone: one timed sweep export per mic position')
+    bo.add_argument('--left', nargs='+', required=True, help='left midbass alone, same positions, same order')
+    bo.add_argument('--right', nargs='+', required=True, help='right midbass alone, same positions, same order')
+    bo.add_argument('--band', nargs=2, type=float, default=[40.0, 200.0], metavar=('LO', 'HI'))
+    bo.add_argument('--target', default='default', help='house curve: default or a file')
+    bo.add_argument('--dsp-rate', type=float, required=True, help='confirmed internal DSP rate')
+    bo.add_argument('--max-delay-ms', type=float, default=10.0,
+                    help='how far the sub may move against the others, either way')
+    bo.add_argument('--no-allpass', action='store_true', help='polarity and delay only')
+    bo.add_argument('--sub-lp', metavar='HZ,SLOPE', help="the sub's current low-pass: also report nearby corners")
+    bo.add_argument('--mid-hp', metavar='HZ,SLOPE', help="the midbasses' current high-pass")
+    bo.add_argument('--out')
     ll = sub.add_parser('listening-level', help='ISO 226 voicing option for your listening level')
     ll.add_argument('--capture', help='calibrated full-system RTA capture (its header levels)')
     ll.add_argument('--volume-offset-db', type=float, default=0.0,
@@ -3781,7 +3798,7 @@ def _dispatch(args):
                       'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
-                      'acoustic-xo',
+                      'acoustic-xo', 'bass-optimize',
                       'listening-level', 'road-noise', 'prefs', 'frames', 'test-signal',
                       'signal-analyze', 'trust-check'):
         _check_report_out(args)
@@ -3792,6 +3809,7 @@ def _dispatch(args):
         import finish as finish_mod
         import trust as trust_mod
         import stereo_refine
+        import bassopt
         report = {'analyze': analyze, 'propose': propose, 'source-audit': source_audit,
                   'imaging': imaging, 'junction': junction, 'probe': probe,
                   'refine': refine, 'ab-make': ab_make,
@@ -3806,6 +3824,7 @@ def _dispatch(args):
                   'capture-audit': capture_audit.cli, 'coherence': mmm.coherence_cmd,
                   'mmm-align': mmm.align4_cmd, 'stability': mmm.stability_cmd,
                   'xo-check': mmm.xo_check_cmd, 'acoustic-xo': mmm.acoustic_xo_cmd,
+                  'bass-optimize': bassopt.bass_optimize_cmd,
                   'listening-level': mmm.listening_level_cmd,
                   'road-noise': mmm.road_noise_cmd, 'prefs': mmm.prefs_cmd,
                   'frames': frames_mod.run, 'test-signal': signals_mod.make_cmd,

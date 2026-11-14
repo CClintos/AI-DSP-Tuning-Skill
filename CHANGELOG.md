@@ -2,6 +2,26 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.31.0
+
+- **`bass-optimize`: the sub and both midbasses solved together.** From timed
+  sweeps of each alone at several fixed mic positions it searches the sub's
+  polarity, the sub's delay against the others and one all-pass for the
+  setting where the three add closest to their in-phase maximum at every
+  position, and says what to enter in PC-Tool. The simplest tool within
+  0.2 dB of the best wins. It writes nothing and proposes no EQ. Known-answer
+  tests: a sub 3 ms late comes back as 2.99 ms on every other channel; 2 ms
+  early as 2.01 ms on the sub; an inverted sub as a polarity flip. Not yet
+  run on a car.
+- **`capture-plan --goal bass3`** lists the fifteen sweeps. Sweep captures
+  carry `kind: sweep`, and `rew_api.py capture-run` now leaves them alone (it
+  would have walked the `validate` sweeps as RTA captures).
+- **The treble note asks instead of telling.** 1.28.0 said to lower both
+  tweeter channels when 3-16 kHz sat above target as a whole. On the
+  2026-07-14 captures, trying every sub and tweeter trim on the solos moved
+  the target error only from 3.80 to 3.70 dB, and tweeter trims past 1 dB
+  made it worse. The note now says to decide level or shape from the solos.
+
 ## 1.30.0
 
 The three items 1.29.0 left open (`docs/audits/2026-11-12-external-review.md`).
