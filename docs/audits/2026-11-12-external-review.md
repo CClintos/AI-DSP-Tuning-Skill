@@ -192,15 +192,21 @@ them. Each scene runs in under a second.
 
 | Scene | Recommended | Score before to after, dB |
 |---|---|---|
-| Aligned | leave as is | 0.18 |
-| Sub 3 ms late | 2.99 ms on every other channel | 3.72 to 0.18 |
-| Sub 2 ms early | 2.01 ms on the sub | 1.78 to 0.18 |
-| Sub inverted | polarity flip, no delay | 16.2 to 0.18 |
-| Late and inverted | flip and 2.99 ms on the others | 4.05 to 0.18 |
-| Midbasses carry an extra all-pass (90 Hz, Q 0.7) | 4.94 ms on the sub; the all-pass rung scores 0.05 dB better and loses the tie to the simpler tool | 13.3 to 0.24 |
+| Aligned | leave as is | 0.20 |
+| Sub 3 ms late | 2.99 ms on every other channel | 3.90 to 0.20 |
+| Sub 2 ms early | 2.01 ms on the sub | 1.79 to 0.20 |
+| Sub inverted | polarity flip | 16.49 to 0.20 |
+| Late and inverted | polarity flip and 2.99 ms on every other channel | 4.08 to 0.20 |
+| Midbasses carry an extra all-pass (90 Hz, Q 0.7) | 4.96 ms on the sub; the all-pass rung scores 0.11 dB better and loses the tie to the simpler tool | 13.52 to 0.31 |
 
 Not run on a car: the repo holds no timed sweeps. The score weights and the
 0.2 dB "simpler tool wins" margin are judgement calls.
+
+The hole measure first compared the response with the target's shape as it
+stood. Against the house curve's bass shelf a flat sum then read as a 2 dB
+hole, and a crossover gap that tilted the bass the target's way scored best.
+Level and tilt are now taken out before holes are counted: a 6 dB gap reads
+2.17 dB with or without a tilt, a tilt alone 0.00, a 3 dB hump 0.54.
 
 ### Still open
 
