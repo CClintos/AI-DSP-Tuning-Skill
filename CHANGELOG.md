@@ -2,6 +2,35 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.29.0
+
+Follow-up to the 1.28.0 review (`docs/audits/2026-11-12-external-review.md`).
+
+- **The judge shows the 1/6-octave view beside the ERB one.** The fitters
+  work at 1/6 octave but the scorecard read at ERB only, so a narrow fix (one
+  bass note 6 dB hot, then fixed) scored 0.49 dB against a 0.5 dB margin: a
+  `tie`, with the advice "keep the existing tune". `candidate_judging` now
+  carries `resolution_view` and per-band `resolution_improvement_db`; on such
+  a tie `tie_action` sends the decision to the blind A/B. The verdict is
+  unchanged. `verify` reports `target_error_db` in both views.
+- **`capture-plan` asks for a second full-system run by default.** One run
+  caps every filter at Q 4 and measures no repeatability.
+- **Near-identical bands are merged.** Two boosts on one spot
+  (70.6 Hz Q3.95 +1.75 and Q3.93 +1.5) become one band when the response is
+  the same within 0.25 dB and the total stays inside the stacked-boost limit.
+- **`analyze` no longer says "darker" beside the tilt conflict note.** When
+  the full-band slope and the slope above 1 kHz disagree, `tilt.measured.read`
+  says so; the old text moves to `full_band_read`.
+- **`finish` checks the phase between the sides.** Its third-octave image
+  slices are too narrow to tell a phase offset from a delay, so an inverted
+  side read `focused`. With timed left/right sweeps it now runs the octave-band
+  check `imaging` uses and reports `imaging.phase_split`.
+- **The benchmark covers the path most tunes take.** New case
+  `narrow_peaks_single_run`: one moving-mic run through `pipeline.propose` on
+  cars with narrow shared peaks, scored at unseen positions. The same case on
+  1.27.0: mean unseen-seat gain 0.631 dB, worst seat -0.433 dB, 6 of 7 clear
+  peaks reduced. Now: 0.746 dB, -0.296 dB, 7 of 7.
+
 ## 1.28.0
 
 Fixes from an outside review that reproduced each case against 1.27.0

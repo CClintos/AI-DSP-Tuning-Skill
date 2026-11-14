@@ -2506,6 +2506,30 @@ itself by 1 dB (`tunelib.local_cut_gain`), and a rejected cut blocks its
 region instead of ending the search. Fixed-sweep fitting keeps the old gate:
 a single mic spot's peaks may belong to the spot.
 
+**The judge shows both views (1.29).** The fitters work at 1/6 octave, but
+`judging.scorecard` (the verdict in `propose`, `refine` and `verify`) reads at
+ERB. One bass note 6 dB hot and then fixed scores 0.49 dB of gain there, just
+under the 0.5 dB margin: a `tie`, whose standing advice was "keep the
+existing tune". The scorecard now carries `resolution_view` (the same scores
+at 1/6 octave, per band, same margin) and, when the ERB verdict is a tie but
+that view improved, `tie_action` says so and sends the decision to the blind
+A/B instead of a revert. The verdict itself is unchanged. `verify` reports
+`target_error_db` in both views.
+
+**Two full-system runs by default (1.29).** `capture-plan` lists
+`System Sum 2` in the tone plan. One run caps every filter at Q 4 and gives
+no repeatability; on the real capture one run proposed 636 Hz Q4 -5.25 where
+two proposed 633 Hz Q6 -7, and a 56/71 Hz peak-and-dip pair was only fixable
+with two. `next` already fits both runs jointly when it finds them.
+
+**Near-identical bands are merged (1.29).** The fitters cap one band at
++3 dB and then put a second band on the same spot for the rest (seen as
+70.6 Hz Q3.95 +1.75 and Q3.93 +1.5). `propose` now replaces such a pair with
+one band when the response is the same within 0.25 dB and the total stays
+inside the stacked-boost limit, so it takes one slot and is gated as the one
+change it is (`tunelib.merge_near_duplicates`). The 3+ position path is left
+alone: its bands carry their own held-out records.
+
 **Score to 16 kHz, not 12 kHz.** The default fit band was 60–12000 Hz. Over a
 day of tweeter edits chosen on L/R balance — a difference that cannot see
 absolute level — the car's 12.5–14 kHz drifted to +1.7 to +2.6 dB in every
