@@ -709,5 +709,162 @@ class BassOptimizeTest(unittest.TestCase):
         self.assertEqual(([r["status"] for r in rows], asked), (["sweep_not_rta", "sweep_not_rta"], []))
 
 
+# ---- 1.32.0: image matching and the shelf check ---------------------------------
+
+def real_capture(name):
+    f, spl, _p, _c = measure.load_text_export(str(REAL / (name + ".txt")))
+    return measure.resample_log(f, spl, F)
+
+
+class ImageMatchTest(unittest.TestCase):
+    """lr-match --mode image: one-sided cuts judged against each side's own trend."""
+
+    BASE = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.BASE = default_target() + 70.0
+
+    @staticmethod
+    def peak(hz, q, gain):
+        return tunelib.peaking_db(F, hz, q, gain)
+
+    def run_image(self, left, right, **kw):
+        return tunelib.lr_image_cuts(F, left, right, band=(200.0, 6000.0), fs=96000.0, **kw)
+
+    def test_a_peak_one_side_has_alone_is_cut_on_that_side(self):
+        report = self.run_image(self.BASE, self.BASE + self.peak(636.0, 5.0, 8.0))
+        self.assertEqual([c["side"] for c in report["cuts"]], ["right"])
+        cut = report["cuts"][0]
+        self.assertLess(abs(np.log2(cut["f_hz"] / 636.0)), 0.05)
+        self.assertLessEqual(cut["gain_db"], -4.0)
+        self.assertLessEqual(cut["q"], tunelib.IMAGE_BROAD_Q)
+        self.assertLess(report["image"]["wrms_after_db"], 0.5 * report["image"]["wrms_before_db"])
+
+    def test_a_dip_on_the_quiet_side_is_never_copied(self):
+        report = self.run_image(self.BASE + self.peak(1000.0, 4.0, -6.0), self.BASE)
+        self.assertEqual((report["cuts"], report["rejected"]), ([], []))
+        self.assertEqual([u["cause"] for u in report["unresolved_regions"]], ["quiet_side_dip"])
+        self.assertIn("left side", report["unresolved_regions"][0]["advice"])
+
+    def test_a_shared_peak_and_a_level_offset_are_not_side_jobs(self):
+        both = self.BASE + self.peak(800.0, 3.0, 6.0)
+        report = self.run_image(both, both)
+        self.assertEqual((report["cuts"], report["unresolved_regions"], report["trim"]), ([], [], None))
+        louder = self.run_image(self.BASE, self.BASE + 3.0)
+        self.assertEqual(louder["cuts"], [])
+        self.assertEqual(louder["trim"], {"side": "right", "trim_db": -3.0})
+
+    def test_where_the_other_side_has_a_dip_only_the_peak_comes_off(self):
+        report = self.run_image(self.BASE + self.peak(636.0, 5.0, -5.0), self.BASE + self.peak(636.0, 5.0, 5.0))
+        self.assertEqual([c["side"] for c in report["cuts"]], ["right"])
+        self.assertGreaterEqual(report["cuts"][0]["gain_db"], -5.0)       # never deeper than its own peak
+        self.assertEqual(report["unresolved_regions"][0]["cause"], "quiet_side_dip")
+
+    def test_a_narrow_cut_needs_another_capture_to_show_the_peak(self):
+        left, right = self.BASE, self.BASE + self.peak(636.0, 8.0, 8.0)
+        alone = self.run_image(left, right)
+        self.assertTrue(all(c["q"] <= tunelib.IMAGE_BROAD_Q for c in alone["cuts"] + alone["rejected"]))
+        together = 10 * np.log10(10 ** (left / 10) + 10 ** (right / 10))
+        seen = self.run_image(left, right, confirm_db=[together])
+        narrow = [c for c in seen["cuts"] if c["q"] > tunelib.IMAGE_BROAD_Q]
+        self.assertTrue(narrow, seen)
+        self.assertGreaterEqual(narrow[0]["confirmed_peak_db"], tunelib.IMAGE_CONFIRM_DB)
+        unseen = self.run_image(left, right, confirm_db=[left])          # a capture without the peak
+        self.assertFalse([c for c in unseen["cuts"] if c["q"] > tunelib.IMAGE_BROAD_Q])
+        self.assertTrue(any("no confirming capture" in c["reason"] for c in unseen["rejected"]))
+
+    def test_real_midbass_solos(self):
+        left, right = real_capture("Front Left Mid"), real_capture("Front Right Mid")
+        kw = dict(band=(150.0, 2000.0), fs=96000.0)
+        alone = tunelib.lr_image_cuts(F, left, right, **kw)
+        self.assertTrue(all(c["q"] <= tunelib.IMAGE_BROAD_Q and c["gain_db"] < 0 for c in alone["cuts"]))
+        seen = tunelib.lr_image_cuts(F, left, right, confirm_db=[real_capture("Both Mids"),
+                                                                 real_capture("System Sum")], **kw)
+        right_cut = [c for c in seen["cuts"] if c["side"] == "right" and 600.0 <= c["f_hz"] <= 700.0]
+        self.assertTrue(right_cut, seen["cuts"])                          # the 636 Hz peak, on its own side
+        self.assertGreaterEqual(right_cut[0]["confirmed_peak_db"], 3.0)
+        self.assertLess(seen["image"]["wrms_after_db"], seen["image"]["wrms_before_db"] - 0.4)
+        self.assertLessEqual(seen["sum_tone"]["roughness_after_db"], seen["sum_tone"]["roughness_before_db"])
+        self.assertIn("quiet_side_dip", {u["cause"] for u in seen["unresolved_regions"]})
+
+    def test_the_command_has_both_modes(self):
+        common = ["lr-match", "--left", str(REAL / "Front Left Mid.txt"), "--right",
+                  str(REAL / "Front Right Mid.txt"), "--band", "150", "2000"]
+        old = pipeline.lr_match(parse(*common))
+        self.assertNotIn("mode", old)                                     # the default is unchanged
+        new = pipeline.lr_match(parse(*common, "--mode", "image", "--dsp-rate", "96000", "--confirm",
+                                      str(REAL / "Both Mids.txt")))
+        self.assertEqual(new["mode"], "image")
+        self.assertTrue(new["cuts"])
+        self.assertTrue(new["predicted_not_measured"])
+
+
+class ShelfBeforeTrimTest(unittest.TestCase):
+    """propose's shelf check: one high shelf, a tweeter level trim, or neither."""
+
+    def test_an_excess_that_starts_high_up_is_a_shelf(self):
+        check = tunelib.high_shelf_check(F, tunelib.high_shelf_db(F, 7000.0, 0.7, 5.0), fs=96000.0)
+        self.assertEqual(check["verdict"], "shelf_first")
+        self.assertIn(check["high_shelf"]["f_hz"], (6000.0, 7000.0, 8000.0))
+        self.assertLessEqual(abs(check["high_shelf"]["gain_db"] + 5.0), 0.5)
+        self.assertLess(check["score_db"]["with_shelf"], check["score_db"]["with_level_trim"] - 0.3)
+
+    def test_an_excess_over_the_whole_tweeter_range_is_a_level_trim(self):
+        check = tunelib.high_shelf_check(F, tunelib.high_shelf_db(F, 2500.0, 0.7, 4.0), fs=96000.0)
+        self.assertEqual(check["verdict"], "level_trim")
+        self.assertLessEqual(abs(check["level_trim"]["gain_db"] + 4.0), 0.5)
+
+    def test_one_peak_a_flat_top_and_a_dull_top_get_no_shelf(self):
+        for dev in (tunelib.peaking_db(F, 8000.0, 4.0, 6.0), np.zeros(len(F)),
+                    tunelib.high_shelf_db(F, 6000.0, 0.7, -4.0)):
+            self.assertEqual(tunelib.high_shelf_check(F, dev, fs=96000.0)["verdict"], "not_needed")
+
+    def propose_real(self, *extra, cancel_check=False):
+        if cancel_check:                    # evidence that lets a boost into the proposal
+            extra += ("--cancel-check", str(REAL / "Front Left Mid.txt"), str(REAL / "Front Right Mid.txt"),
+                      str(REAL / "Both Mids.txt"))
+        return pipeline.propose(parse("propose", "--measurement", str(REAL / "System Sum.txt"), "--capture",
+                                      "mmm", "--target", "default", "--dsp-rate", "96000", "--max-bands", "8",
+                                      *extra))
+
+    def test_the_real_capture_wants_a_shelf_not_a_trim(self):
+        report = self.propose_real()
+        check = report["shelf_check"]
+        self.assertEqual(check["verdict"], "shelf_first")
+        self.assertGreaterEqual(check["high_shelf"]["f_hz"], 5000.0)
+        self.assertLess(check["score_db"]["with_shelf"], check["score_db"]["now"] - 0.15)
+        self.assertLess(check["score_db"]["with_shelf"], check["score_db"]["with_level_trim"])
+        self.assertTrue(any(n.startswith("top end: one high shelf") for n in report["notes"]))
+        self.assertFalse(any(n.startswith("3-16 kHz") for n in report["notes"]))
+        self.assertNotIn("preview_only", report["proposal"])
+
+    def test_the_preview_is_marked_and_cannot_be_verified_as_written(self):
+        plain = self.propose_real(cancel_check=True)
+        preview = self.propose_real("--shelf-first", cancel_check=True)
+        self.assertTrue(preview["proposal"]["preview_only"])
+        self.assertEqual(preview["proposal"]["shelf"], preview["shelf_check"]["high_shelf"])
+        self.assertEqual(preview["judging"]["apply_recommendation"], "shelf_then_remeasure")
+        # with the shelf in place first the PEQ ends closer to the target (1.39 -> about 1.0 dB)
+        self.assertLess(preview["prediction"]["score_after_db"], plain["prediction"]["score_after_db"] - 0.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "preview.json"
+            path.write_text(__import__("json").dumps(preview, default=pipeline._json_default))
+            args = parse("verify", "--before", "a.txt", "--after", "b.txt", "--report", str(path),
+                         "--dsp-rate", "96000")
+            with self.assertRaisesRegex(ValueError, "preview"):
+                pipeline._verify_bands(args)
+
+    def test_shelf_first_is_ignored_when_no_shelf_is_called_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "System Sum.txt"
+            write_mmm(path, on_target([(636.0, 5.0, 6.0)], seed=3))
+            report = pipeline.propose(parse("propose", "--measurement", str(path), "--capture", "mmm",
+                                            "--target", "default", "--dsp-rate", "96000", "--shelf-first"))
+        self.assertEqual(report["shelf_check"]["verdict"], "not_needed")
+        self.assertNotIn("preview_only", report["proposal"])
+        self.assertTrue(any("--shelf-first ignored" in n for n in report["notes"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1172,6 +1172,29 @@ def _both_ends_note(bass, treble):
     return None
 
 
+def _shelf_note(check):
+    """The shelf-before-trim verdict, said plainly (tunelib.high_shelf_check)."""
+    if not check or check['verdict'] == 'not_needed':
+        return None
+    s = check['score_db']
+    trim = check.get('level_trim') or {}
+    if check['verdict'] == 'shelf_first':
+        hs = check['high_shelf']
+        versus = ('no tweeter level trim helps (1 dB of trim: %.2f dB)' % s['level_trim_of_1db']
+                  if not trim.get('helps') else
+                  'the best level trim, about %+.1f dB, reaches %.2f dB' % (trim['gain_db'], s['with_level_trim']))
+        return ('top end: one high shelf does more than a level trim -- %+.1f dB at %g Hz (Q %g) on the '
+                'channels that play above it (the tweeters, end shelf slot) takes the target error from '
+                '%.2f to %.2f dB; %s (modelled). Write the shelf alone, re-capture, then run propose '
+                'again; --shelf-first previews the PEQ on top of it'
+                % (hs['gain_db'], hs['f_hz'], hs['q'], s['now'], s['with_shelf'], versus))
+    return ('top end: the whole range above about %s is high, so a tweeter LEVEL trim of about %+.1f dB '
+            '(modelled) takes the target error from %.2f to %.2f dB and a shelf does no better: lower '
+            'both tweeter channels equally (output trim), re-capture, then fit bells to what is left'
+            % (trim.get('modelled_as', 'the crossover').replace('a high shelf at ', ''), trim['gain_db'],
+               s['now'], s['with_level_trim']))
+
+
 def _tilt_note(vs):
     """One slope across the band misreads a response that is heavy below and bright above."""
     if not vs['conflict']:
@@ -1580,6 +1603,29 @@ def propose(args):
                                                                  + (anchor - sess['anchor'],)))
         sess['anchor'] = anchor
         sess['dev_db'] = sess['basis_db'] - (sess['target_db'] + anchor)
+    shelf_check, shelf_preview = None, False
+    if not solo_band:
+        shelf_check = tunelib.high_shelf_check(freqs, sess['dev_db'], band=band, mask=sess['mask'],
+                                               conf=sess['conf'], fs=fs)
+        note = _shelf_note(shelf_check)
+        if note:
+            notes.append(note)
+        if getattr(args, 'shelf_first', False):
+            if shelf_check['verdict'] != 'shelf_first':
+                notes.append('--shelf-first ignored: the shelf check did not call for a shelf (%s)'
+                             % shelf_check['verdict'])
+            else:
+                # PREVIEW: fit the PEQ on the response as predicted with the shelf in place.
+                hs = shelf_check['high_shelf']
+                shelf_db = tunelib.high_shelf_db(freqs, hs['f_hz'], hs['q'], hs['gain_db'], fs)
+                sess['basis_db'] = sess['basis_db'] + shelf_db
+                sess['dev_db'] = sess['dev_db'] + shelf_db
+                if sess['aligned'] is not None:
+                    sess['aligned'] = sess['aligned'] + shelf_db[None, :]
+                shelf_preview = True
+                notes.append('PREVIEW ONLY (--shelf-first): everything below was fitted on the response '
+                             'as PREDICTED with the shelf in place. Do not write these bands: write the '
+                             'shelf alone, re-capture, and run propose on the new capture')
     mask, conf, dev_db = sess['mask'], sess['conf'], sess['dev_db']
     evidence_kw, evidence = audible.fitting_evidence(args, freqs, sess)
     partner_db = evidence.pop('partner_db', None)
@@ -1806,7 +1852,9 @@ def propose(args):
     if note:
         notes.append(note)
     treble = None if solo_band else tunelib.treble_balance(freqs, dev_db, support)
-    for note in ((_treble_note(treble), _both_ends_note(balance, treble)) if treble else ()):
+    decided = bool(shelf_check and shelf_check['verdict'] != 'not_needed')
+    for note in ((None if decided else _treble_note(treble), _both_ends_note(balance, treble))
+                 if treble else ()):
         if note:
             notes.append(note)
     if final:
@@ -1831,6 +1879,8 @@ def propose(args):
     judgement['additional_peq_peak_gain_db'] = round(float(np.max(eq)), 3)
     judgement['headroom_status'] = 'unknown: full existing chain, routing and levels required'
     judgement['apply_recommendation'] = ('hold_for_review' if judgement['verdict'] == 'regressed' else 'review_bands')
+    if shelf_preview:
+        judgement['apply_recommendation'] = 'shelf_then_remeasure'
     if judgement['verdict'] == 'regressed':
         notes.append('judging regression veto: hold this proposal; a regional or score-component loss exceeds the margin')
     return {
@@ -1850,7 +1900,10 @@ def propose(args):
                  'prediction_sample_rate_hz': fs},
         'tilt': {'measured': tunelib.measure_tilt(freqs, sess['basis_db']),
                  'target': tunelib.measure_tilt(freqs, sess['target_db'])},
-        'proposal': {'bands': kept, 'rejected': rejected, 'needs_trial': needs_trial},
+        'proposal': dict({'bands': kept, 'rejected': rejected, 'needs_trial': needs_trial},
+                         **({'preview_only': True, 'shelf': shelf_check['high_shelf']}
+                            if shelf_preview else {})),
+        'shelf_check': shelf_check,
         'bass_balance': balance,
         'held_out_validation': None if held_out is None else {
             'verdict': held_out['verdict'], 'folds': held_out['folds'],
@@ -2547,6 +2600,9 @@ def _verify_bands(args):
         if 'verify_with' in report:
             bands = [tuple(b) for b in report['verify_with']['bands']]
             old = [tuple(b) for b in report['verify_with']['old_bands']]
+        elif 'proposal' in report and report['proposal'].get('preview_only'):
+            raise ValueError('%s is a --shelf-first preview: its bands were fitted on a predicted '
+                             'response and were not meant to be written' % args.report)
         elif 'proposal' in report:
             bands = [(b['f_hz'], b['q'], b['gain_db']) for b in report['proposal']['bands']]
             old = []
@@ -2892,8 +2948,24 @@ def lr_match(args):
     band = (max(args.band[0], float(covered[0])), min(args.band[1], float(covered[-1])))
     target_path = ASSETS_DEFAULT_TARGET if args.target == 'default' else args.target
     target = measure.load_target(target_path, freqs)
-    result = tunelib.lr_match_cuts(freqs[live], left[live], right[live], band=band,
-                                   flag_db=args.flag_db, target_db=target[live])
+    if getattr(args, 'mode', 'target') == 'image':
+        rate = getattr(args, 'dsp_rate', None)
+        confirm = []
+        for path in getattr(args, 'confirm', None) or []:
+            fc, sc, _p, _c = measure.load_text_export(path)
+            if not np.all(measure.support_mask(fc, freqs)[live & (freqs >= band[0]) & (freqs <= band[1])]):
+                raise ValueError('%s does not cover %g-%g Hz' % (path, band[0], band[1]))
+            confirm.append(np.where(measure.support_mask(fc, freqs), measure.resample_log(fc, sc, freqs),
+                                    0.0)[live])
+        result = tunelib.lr_image_cuts(freqs[live], left[live], right[live], band=band,
+                                       flag_db=args.flag_db, target_db=target[live],
+                                       fs=float(rate) if rate else tunelib.FS, confirm_db=confirm)
+        if not rate:
+            result['notes'].append('cuts modelled at %.0f Hz (P SIX MK2) because no --dsp-rate was given'
+                                   % tunelib.FS)
+    else:
+        result = tunelib.lr_match_cuts(freqs[live], left[live], right[live], band=band,
+                                       flag_db=args.flag_db, target_db=target[live])
     notes = result['notes'] + ['captures must share one MMM path and playback level; the trim goes on every '
              'channel of the louder side (output_trim, attenuation only), each cut on the '
              'driver of that side that plays its frequency',
@@ -3290,6 +3362,9 @@ def build_parser():
     pr.add_argument('--fit-band', nargs=2, type=float, metavar=('LO_HZ', 'HI_HZ'),
                     help='band to correct (default %g-%g Hz)' % PROPOSE_FIT_BAND)
     pr.add_argument('--max-bands', type=int, default=5)
+    pr.add_argument('--shelf-first', action='store_true',
+                    help='PREVIEW the PEQ on top of the high shelf the shelf check recommends; '
+                         'write the shelf alone and re-capture before writing any of it')
     pr.add_argument('--lens', choices=('resolution', 'erb'), default='resolution',
                     help='resolution (default): fit at the finer of 1/6 octave and ERB, then drop '
                          'any band that worsens the ERB score; erb: the pre-1.27 fit')
@@ -3409,6 +3484,16 @@ def build_parser():
     lm.add_argument('--band', nargs=2, type=float, default=(300.0, 6000.0),
                     metavar=('LO_HZ', 'HI_HZ'))
     lm.add_argument('--flag-db', type=float, default=1.5)
+    lm.add_argument('--mode', choices=('target', 'image'), default='target',
+                    help='target (default): cut a side only where it is louder AND above the target. '
+                         'image: even out the left/right balance band by band -- cuts only, on the '
+                         "louder side, where that side has a peak of its own (judged against its own "
+                         'trend, no target anchor); tone is checked on the sum')
+    lm.add_argument('--dsp-rate', type=float, help='confirmed internal DSP rate (image mode models its cuts at it)')
+    lm.add_argument('--confirm', nargs='+', metavar='CAPTURE',
+                    help='image mode: other captures of the session in which these sides play (the pair '
+                         'together, the full system). A cut narrower than Q 4 is kept only where one of '
+                         'them shows the same peak')
     lm.add_argument('--out')
 
     abm = sub.add_parser('ab-make', help='blind, loudness-matched copies of two tunes')

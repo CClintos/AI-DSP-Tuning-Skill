@@ -5517,6 +5517,319 @@ def compare_captures(freqs, captures, target_db, band, baseline, repeat_db=None,
             'verdict': verdict}
 
 
+# --------------------------------------------------------------------------
+# ONE HIGH SHELF BEFORE A LEVEL TRIM OR BELLS. When the top end sits above
+# target the cheap answers are "lower the tweeters" or "cut the peaks". On a
+# real car both were wrong: the excess was 6-12 kHz (+3..5 dB) while 2-3 kHz
+# sat 2-4 dB LOW, so a tweeter trim made the target error worse (3.80 ->
+# 4.06 dB) and one -6 dB shelf at 7 kHz made it better (3.55), after which the
+# PEQ fit reached 1.00 dB instead of 1.39.
+SHELF_CORNERS_HZ = (2500.0, 3000.0, 3500.0, 4000.0, 5000.0, 6000.0, 7000.0, 8000.0, 10000.0)
+SHELF_TRIM_MAX_HZ = 3000.0     # a corner this low moves the whole tweeter range: a level trim
+
+
+def high_shelf_check(freqs, dev_db, band=(60.0, 16000.0), mask=None, conf=None, fs=FS, q=0.7,
+                     max_cut_db=-8.0, min_gain_db=0.15, min_gain_pct=4.0, simpler_db=0.05):
+    """Would ONE high-shelf cut do more for the top end than a level trim?
+
+    dev_db is the anchored deviation from target of a FULL-SYSTEM response.
+    Every corner in SHELF_CORNERS_HZ is tried with cuts (never a boost) down
+    to max_cut_db, or to 1 dB past the lower-quartile excess of the range
+    the shelf lowers in full if that is less, and scored on the ERB view. A corner at or below
+    SHELF_TRIM_MAX_HZ moves the whole tweeter range and stands in for a
+    tweeter LEVEL trim -- an approximation: the real trim also depends on
+    where the tweeters cross over. Verdicts: 'shelf_first' (a higher corner
+    beats the best trim by simpler_db and clears the gain floor),
+    'level_trim' (the trim does as well: the simpler tool wins) or
+    'not_needed'. Nothing is written; a shelf goes on the channels that play
+    above its corner, in their end shelf slot."""
+    f = np.asarray(freqs, dtype=float)
+    d = np.asarray(dev_db, dtype=float)
+    base = audibility_score(f, d, band=band, mask=mask, conf=conf)
+    live = np.isfinite(d) & (f <= band[1])
+    broad = erb_smooth(f, np.where(np.isfinite(d), d, 0.0))
+    if mask is not None and np.ndim(mask) == 1:
+        live &= np.asarray(mask, dtype=bool)
+    best = {}
+    for f0 in SHELF_CORNERS_HZ:
+        if not band[0] * 4.0 < f0 < min(band[1] / 1.5, fs / 2.0):
+            continue
+        # MOST of the range a shelf lowers by its full gain must itself sit above
+        # target: the cut may not exceed that range's lower-quartile excess by
+        # more than 1 dB. Without this, one narrow peak at 8 kHz drew a shelf.
+        plateau = live & (f >= 1.4 * f0)
+        if np.count_nonzero(plateau) < 8:
+            continue
+        excess = float(np.percentile(broad[plateau], 25))
+        if excess < 0.5:
+            continue
+        deepest = max(max_cut_db, -(excess + 1.0))
+        gains = np.arange(-1.0, deepest - 1e-9, -0.5)
+        if len(gains) == 0:
+            continue
+        scored = [(audibility_score(f, d + high_shelf_db(f, f0, q, g, fs), band=band, mask=mask,
+                                    conf=conf), float(g)) for g in gains]
+        best[f0] = min(scored)
+    out = {'verdict': 'not_needed', 'score_db': {'now': round(float(base), 3)}}
+    if not best or not np.isfinite(base):
+        return out
+    trims = {k: v for k, v in best.items() if k <= SHELF_TRIM_MAX_HZ}
+    shelves = {k: v for k, v in best.items() if k > SHELF_TRIM_MAX_HZ}
+    floor = max(min_gain_db, base * min_gain_pct / 100.0)
+    trim = min(trims.items(), key=lambda kv: kv[1][0]) if trims else None
+    shelf = min(shelves.items(), key=lambda kv: kv[1][0]) if shelves else None
+    if trim:
+        helps = trim[1][0] < base
+        out['level_trim'] = {'gain_db': trim[1][1] if helps else 0.0,
+                             'modelled_as': 'a high shelf at %g Hz' % trim[0], 'helps': bool(helps)}
+        out['score_db']['with_level_trim'] = round(float(min(trim[1][0], base)), 3)
+        out['score_db']['level_trim_of_1db'] = round(float(audibility_score(
+            f, d + high_shelf_db(f, trim[0], q, -1.0, fs), band=band, mask=mask, conf=conf)), 3)
+    if shelf:
+        out['high_shelf'] = {'f_hz': shelf[0], 'q': q, 'gain_db': shelf[1][1]}
+        out['score_db']['with_shelf'] = round(float(shelf[1][0]), 3)
+    trim_score = min(trim[1][0], base) if trim else base
+    if shelf and base - shelf[1][0] >= floor and shelf[1][0] <= trim_score - simpler_db:
+        out['verdict'] = 'shelf_first'
+    elif trim and base - trim[1][0] >= floor:
+        out['verdict'] = 'level_trim'
+    return out
+
+
+# --------------------------------------------------------------------------
+# IMAGE MATCHING. lr_match_cuts cuts a side only where it is louder than the
+# other AND above the anchored target. That anchor decides everything: on a
+# real car the right midbass carried a +10 dB peak at 636 Hz, 4.4 dB louder
+# than the left there, and its cut was refused. What smears an image is the
+# left/right balance changing from band to band, and what a one-sided cut can
+# safely remove is a peak that side has ON ITS OWN -- judged against that
+# side's own trend, with no anchor at all.
+IMAGE_TREND_OCT = 3.0          # a side's own trend: rolling median over this window
+IMAGE_DEADBAND_DB = 0.5        # mismatch left alone (under the ~1 dB level JND)
+
+
+def _supported_peaks(prom, mismatch, sel):
+    """Each of a side's own peaks, scaled to what the left/right mismatch
+    supports. Peak by peak (a run of positive prominence at least 1 dB tall):
+    the depth allowed is the median mismatch over the peak's core (where it
+    is above half its height), less IMAGE_DEADBAND_DB, and never more than
+    the peak itself. The SHAPE stays the peak's own, so a cut is centred on
+    the peak. Bin by bin, min(mismatch, prominence) put the cut where the
+    mismatch was largest: on a real car 4% above the peak, where it spilled
+    into the dip beside it."""
+    out = np.zeros_like(prom)
+    idx = np.flatnonzero((prom > 0.0) & sel)
+    if len(idx) == 0:
+        return out
+    for run in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1):
+        top = float(np.max(prom[run]))
+        if top < 1.0:
+            continue
+        core = run[prom[run] >= 0.5 * top]
+        support = float(np.median(mismatch[core])) - IMAGE_DEADBAND_DB
+        if support > 0.0:
+            out[run] = prom[run] * min(1.0, support / top)
+    return out
+
+
+def own_prominence(freqs, db, trend_oct=IMAGE_TREND_OCT, band=None):
+    """(fine, prominence): the curve at the resolution lens, and how far it
+    stands above (+) or below (-) its own trend. The trend is a rolling
+    MEDIAN over trend_oct: a median ignores a feature narrower than half the
+    window (so three octaves sees a hump up to about 1.4 octaves wide as a
+    hump, not as the trend) and equals the centre value on any monotonic
+    slope, so a tilted response is not read as a peak. With `band`, windows
+    stop at the band's edges: outside it a driver is rolling off, and that
+    skirt must not pull the trend down under the passband."""
+    f = np.asarray(freqs, dtype=float)
+    fine = resolution_smooth(f, np.asarray(db, dtype=float))
+    ratio = 2.0 ** (0.5 * trend_oct)
+    lo = np.searchsorted(f, f / ratio, side='left')
+    hi = np.searchsorted(f, f * ratio, side='right')
+    if band is not None:
+        a = int(np.searchsorted(f, band[0], side='left'))
+        b = int(np.searchsorted(f, band[1], side='right'))
+        inside = (np.arange(len(f)) >= a) & (np.arange(len(f)) < b)
+        lo = np.where(inside, np.maximum(lo, a), lo)
+        hi = np.where(inside, np.minimum(hi, b), hi)
+    trend = np.array([np.median(fine[a:b]) for a, b in zip(lo, hi)])
+    return fine, fine - trend
+
+
+IMAGE_BROAD_Q = 4.0            # one capture per side cannot vouch for a narrower cut
+IMAGE_CONFIRM_DB = 1.0         # a confirming capture must show the peak by this much
+
+
+def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, max_bands=4,
+                  max_cut_db=-6.0, tone_cost_db=0.25, target_db=None, fs=FS, confirm_db=None):
+    """One-sided cuts that even out the left/right balance from band to band.
+
+    Cuts only, on the LOUDER side, shaped like that side's own peak and as
+    deep as the smaller of the peak and the mismatch across it (less
+    IMAGE_DEADBAND_DB) -- so a side is never cut below its own trend, and
+    never cut to copy the other side's dip (there the louder side has no
+    peak of its own). Each cut must
+    also: lower the weighted left/right mismatch; dig no more than 1 dB below
+    that side's trend anywhere; and cost the SUM (power sum of the two sides)
+    no more than tone_cost_db of smoothness. Filters stay broad (Q <= 4): one
+    capture per side cannot show that a narrower feature is real. With
+    confirm_db -- other captures of the same session in which that side
+    plays, such as the pair together or the full system -- cuts up to Q 8
+    are fitted, and one narrower than Q 4 is kept only where a confirming
+    capture shows the same peak (IMAGE_CONFIRM_DB above its own trend).
+
+    Left over mismatch is classed, never forced: 'quiet_side_dip' (a dip on
+    the quieter side: look for a cancellation or reflection there),
+    'loud_side_peak' (a peak remains: its cut was limited or refused) or
+    'broad_balance' (a broad level difference: aiming, placement or level).
+    With target_db the sum's target error is reported, not gated. Predicted
+    from magnitude only: re-capture both sides and listen to a mono vocal."""
+    traces = [left_db, right_db] + ([target_db] if target_db is not None else [])
+    f, rows, live, sel = _mmm_inputs(freqs, traces, band)
+    if not np.all(live):
+        raise ValueError('L/R matching needs finite measured curves on the supplied grid')
+    L, R = rows[:2]
+    confirm = [np.asarray(c, dtype=float) for c in (confirm_db or [])]
+    if any(c.shape != f.shape or not np.all(np.isfinite(c[sel])) for c in confirm):
+        raise ValueError('a confirming capture must cover the band on the same grid')
+    confirm_prom = [own_prominence(f, c, band=band)[1] for c in confirm]
+    q_lim = (0.5, 8.0 if confirm else IMAGE_BROAD_Q)
+    d0 = resolution_smooth(f, L - R)[sel]
+    offset = float(np.median(d0))
+    for _ in range(4):
+        near = np.abs(d0 - offset) < 1.0
+        if np.count_nonzero(near) < 8:
+            break
+        offset = float(np.median(d0[near]))
+    trim = None
+    if abs(offset) >= 0.5:
+        trim = {'side': 'left' if offset > 0 else 'right', 'trim_db': round(-abs(offset), 2)}
+    current = {'left': L.copy(), 'right': R.copy()}
+    if trim:
+        current[trim['side']] += trim['trim_db']
+    original = {side: curve.copy() for side, curve in current.items()}
+    trend = {}
+    for side in ('left', 'right'):
+        fine, prom = own_prominence(f, original[side], band=band)
+        trend[side] = fine - prom
+
+    def diff(cur):
+        return resolution_smooth(f, cur['left'] - cur['right'])
+
+    def mismatch(cur):
+        return _mmm_rms(f, diff(cur), sel)
+
+    def total(cur):
+        return 10.0 * np.log10(10.0 ** (cur['left'] / 10.0) + 10.0 ** (cur['right'] / 10.0))
+
+    def roughness(cur):
+        return float(np.sqrt(np.mean(own_prominence(f, total(cur), band=band)[1][sel] ** 2)))
+
+    def prominence(cur, side):
+        return resolution_smooth(f, cur[side]) - trend[side]
+
+    def at(hz):
+        return int(np.argmin(np.abs(f - hz)))
+    before = lr_match_report(f, current['left'], current['right'], band=band, flag_db=flag_db)
+    start = {'mismatch': mismatch(current), 'roughness': roughness(current),
+             'spread': float(np.subtract(*np.percentile(diff(current)[sel], [90, 10])))}
+    cuts, rejected = [], []
+    for side, other in (('left', 'right'), ('right', 'left')):
+        sign = 1.0 if side == 'left' else -1.0
+        excess = _supported_peaks(prominence(current, side), sign * diff(current), sel)
+        found, _rep = fit_peq(f, excess, band, n_bands_max=max_bands, g_lim=(max_cut_db, 0.0),
+                              q_lim=q_lim, min_gain=1.0, boost_mode='off', cut_seed_retry=True,
+                              lens='resolution', local_cut_gate_db=1.0, fs=fs)
+        for F, Q, G in found:
+            if G >= 0:
+                continue
+            trial = dict(current)
+            trial[side] = current[side] + cascade_db(f, [(F, Q, G)], fs=fs)
+            m0, m1 = mismatch(current), mismatch(trial)
+            r0, r1 = roughness(current), roughness(trial)
+            dug = float(np.max((np.maximum(-prominence(trial, side), 0.0)
+                                - np.maximum(-prominence(current, side), 0.0))[sel]))
+            i = at(F)
+            row = {'side': side, 'f_hz': F, 'q': Q, 'gain_db': G,
+                   'side_peak_db': round(float(prominence(current, side)[i]), 1),
+                   'mismatch_there_db': [round(float(sign * diff(current)[i]), 1),
+                                         round(float(sign * diff(trial)[i]), 1)],
+                   'image_wrms_db': [round(m0, 2), round(m1, 2)],
+                   'sum_roughness_db': [round(r0, 2), round(r1, 2)]}
+            why = None
+            near = sel & (np.abs(np.log2(f / F)) <= 1.0 / 12.0)
+            if Q > IMAGE_BROAD_Q:
+                seen = max(float(np.max(c[near])) for c in confirm_prom)
+                row['confirmed_peak_db'] = round(seen, 1)
+            if Q > IMAGE_BROAD_Q and seen < IMAGE_CONFIRM_DB:
+                why = ('narrower than Q %g and no confirming capture shows this peak (%.1f dB there)'
+                       % (IMAGE_BROAD_Q, seen))
+            elif m1 >= m0 - 0.02:
+                why = 'does not improve the left/right match'
+            elif dug > 1.0:
+                why = "digs %.1f dB below that side's own trend" % dug
+            elif r1 > r0 + tone_cost_db:
+                why = ('costs the summed response %.2f dB of smoothness (limit %.2f): the other side '
+                       'was filling this in' % (r1 - r0, tone_cost_db))
+            if why:
+                row['reason'] = why
+                rejected.append(row)
+            else:
+                current[side] = trial[side]
+                cuts.append(row)
+    left_over = []
+    for region in lr_match_report(f, current['left'], current['right'], band=band,
+                                  flag_db=flag_db)['regions']:
+        loud = region['louder_side']
+        quiet = 'right' if loud == 'left' else 'left'
+        i, delta = at(region['peak_hz']), abs(region['peak_delta_db'])
+        p_loud = float(prominence(current, loud)[i])
+        p_quiet = float(prominence(current, quiet)[i])
+        if p_quiet <= -max(1.0, 0.5 * delta):
+            cause = 'quiet_side_dip'
+            advice = ('the %s side has a dip here (%.1f dB below its own trend): it is not cut onto the '
+                      'good side -- look for a cancellation or reflection on the %s side'
+                      % (quiet, -p_quiet, quiet))
+        elif p_loud >= max(1.0, 0.5 * delta):
+            cause = 'loud_side_peak'
+            advice = ('the %s side still stands %.1f dB above its own trend: a cut here was limited or '
+                      'refused (see cuts and rejected)' % (loud, p_loud))
+        else:
+            cause = 'broad_balance'
+            advice = ('a broad level difference between the sides, not a peak or a dip: aiming, '
+                      'placement or level -- judge with a mono vocal before any filter')
+        left_over.append(dict(region, cause=cause, advice=advice))
+    notes = ['image mode: cuts only, on the louder side, only where that side has a peak of its own',
+             ('cuts narrower than Q %g were kept only where a confirming capture shows the same peak'
+              % IMAGE_BROAD_Q) if confirm else
+             ('filters are kept broad (Q <= %g): one capture per side cannot show a narrower feature is '
+              'real. Pass the pair together or the full system as --confirm to allow narrower cuts where '
+              'those captures show the same peak' % IMAGE_BROAD_Q),
+             'tone is checked on the power sum of the two sides: below about 200 Hz the sides add '
+             'partly in phase, so the sum figure there is approximate']
+    out = {'mode': 'image', 'level_offset_db': round(offset, 2), 'trim': trim,
+           'regions': before['regions'], 'cuts': cuts, 'rejected': rejected,
+           'unresolved_regions': left_over,
+           'image': {'wrms_before_db': round(start['mismatch'], 2),
+                     'wrms_after_db': round(mismatch(current), 2),
+                     'spread_p10_p90_before_db': round(start['spread'], 1),
+                     'spread_p10_p90_after_db': round(float(np.subtract(
+                         *np.percentile(diff(current)[sel], [90, 10]))), 1)},
+           'sum_tone': {'roughness_before_db': round(start['roughness'], 2),
+                        'roughness_after_db': round(roughness(current), 2)},
+           'wrms_before_db': round(start['mismatch'], 2), 'wrms_after_db': round(mismatch(current), 2),
+           'notes': notes}
+    if target_db is not None:
+        target = np.asarray(rows[2], dtype=float)
+
+        def target_error(cur):
+            dev = total(cur) - target
+            return _mmm_rms(f, erb_smooth(f, dev - float(np.median(dev[sel]))), sel)
+        out['sum_tone']['target_error_before_db'] = round(target_error(original), 2)
+        out['sum_tone']['target_error_after_db'] = round(target_error(current), 2)
+    return out
+
+
 def lr_match_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5,
                   max_bands=3, max_cut_db=-6.0, target_db=None):
     """Propose L/R cuts only where the louder side also exceeds the target.
