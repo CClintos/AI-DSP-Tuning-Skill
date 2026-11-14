@@ -28,6 +28,7 @@ import measure  # noqa: E402
 import mmm  # noqa: E402
 import pipeline  # noqa: E402
 import planner  # noqa: E402
+import rew_api  # noqa: E402
 import tunelib  # noqa: E402
 
 
@@ -480,6 +481,100 @@ class AcousticCrossoverTest(unittest.TestCase):
                              capture_output=True, text=True, check=False)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn('"on_slope"', run.stdout)
+
+
+class GuidedCaptureTest(unittest.TestCase):
+    """rew_api.capture-run: the plan walked with GET requests only."""
+
+    class Rta:
+        """A scripted RTA: every read advances the sample count; reset() drops it."""
+
+        def __init__(self, counting=True):
+            self.count, self.counting, self.level, self.reads = 50000, counting, 70.0, 0
+
+        def reset(self, level):
+            self.count, self.level = 0, level
+
+        def captured(self, peak=False, unit=None):
+            self.reads += 1
+            self.count += 480
+            f = np.geomspace(50.0, 16000.0, 16)
+            mag = np.full(16, self.level + (6.0 if peak else 0.0))
+            return f, mag, {"timestamp_ns": self.count, "sample_count": self.count if self.counting else None,
+                            "smoothing": None, "unit": "SPL"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.now, self.said = 0.0, []
+
+    def sleep(self, dt):
+        self.now += dt
+
+    def run_plan(self, rta, captures, replies, on_ask=None, **kw):
+        replies = list(replies)
+
+        def ask(_prompt):
+            reply = replies.pop(0)
+            if on_ask:
+                on_ask(len(replies))
+            return reply
+        return rew_api.run_capture_plan(rta, captures, self.tmp.name, seconds=25.0, ask=ask,
+                                        say=self.said.append, sleep=self.sleep, clock=lambda: self.now, **kw)
+
+    def test_each_capture_waits_for_its_own_reset_and_is_saved_under_its_name(self):
+        rta = self.Rta()
+        captures = [{"name": "System Sum", "what": "everything playing", "save": "Save both"},
+                    {"name": "Front L", "what": "left front only"}]
+        levels = iter((70.0, 64.0))
+        original = rta.captured
+
+        def reset_after_three_reads(*a, **k):                 # the person resets a moment after Enter
+            if rta.reads in self.reset_at:
+                rta.reset(next(levels))
+            return original(*a, **k)
+        rta.captured = reset_after_three_reads
+        self.reset_at = set()
+        rows = self.run_plan(rta, captures, ["", ""], on_ask=lambda _left: self.reset_at.add(rta.reads + 3))
+        self.assertEqual([r["status"] for r in rows], ["saved", "saved"])
+        self.assertTrue(all(r["independent_pass"] for r in rows))
+        self.assertNotEqual(rows[0]["capture_id"], rows[1]["capture_id"])
+        first = Path(self.tmp.name) / "System Sum.txt"
+        self.assertEqual(pipeline._capture_id(str(first)), rows[0]["capture_id"])
+        self.assertTrue((Path(self.tmp.name) / "System Sum peak.txt").is_file())
+        self.assertFalse((Path(self.tmp.name) / "Front L peak.txt").exists())
+        _f, spl, _p, _c = measure.load_text_export(str(Path(self.tmp.name) / "Front L.txt"))
+        self.assertAlmostEqual(float(spl[0]), 64.0, places=3)
+
+    def test_an_average_that_was_never_reset_is_not_saved(self):
+        rta = self.Rta()                                      # the count only grows
+        rows = self.run_plan(rta, [{"name": "Front R", "what": "right front only"}], ["", "s"],
+                             reset_timeout=30.0)
+        self.assertEqual(rows[0]["status"], "skipped")
+        self.assertEqual(list(Path(self.tmp.name).glob("*.txt")), [])
+        self.assertTrue(any("no averaging reset seen" in line for line in self.said))
+
+    def test_without_a_sample_count_a_repeat_of_the_last_average_is_refused(self):
+        rta = self.Rta(counting=False)
+        captures = [{"name": "Sub", "what": "sub only"}, {"name": "Midbass Both", "what": "midbasses"}]
+        rows = self.run_plan(rta, captures, ["", "", "q"])     # the second pass is the same average
+        self.assertEqual([r["status"] for r in rows], ["saved", "not_run"])
+        self.assertFalse(rows[0]["independent_pass"])
+        self.assertIsNone(pipeline._capture_id(str(Path(self.tmp.name) / "Sub.txt")))
+        self.assertTrue(any("was not reset" in line for line in self.said))
+
+    def test_existing_files_are_left_alone_and_quit_stops_the_run(self):
+        (Path(self.tmp.name) / "System Sum.txt").write_text("keep me")
+        rows = self.run_plan(self.Rta(), [{"name": "System Sum", "what": ""}, {"name": "Sub", "what": ""},
+                                          {"name": "Front L", "what": ""}], ["q"])
+        self.assertEqual([r["status"] for r in rows], ["exists", "not_run", "not_run"])
+        self.assertEqual((Path(self.tmp.name) / "System Sum.txt").read_text(), "keep me")
+
+    def test_the_bridge_still_only_reads(self):
+        source = (SCRIPTS / "rew_api.py").read_text(encoding="utf-8")
+        self.assertNotIn("method=", source)                   # urllib sends GET unless told otherwise
+        self.assertNotIn("data=", source)
+        self.assertIn("capture-run", planner.plan(["tone"])["guided_capture"])
 
 
 if __name__ == "__main__":
