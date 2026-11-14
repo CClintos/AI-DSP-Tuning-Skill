@@ -952,7 +952,8 @@ reported as a delay on every other channel.
 Each setting is scored at every position over 40-200 Hz: the mean level below
 the in-phase maximum (`sum_loss`), the worst third-octave band, the spread
 between positions, and how far the position-averaged response dips below the
-target's shape (a hole cannot be equalised; a peak can be cut later). The
+target's shape once level and tilt are taken out (a hole cannot be equalised;
+a peak can be cut later; level and tilt are channel-gain decisions). The
 simplest rung within 0.2 dB of the best is recommended, and nothing is
 recommended for less than 0.3 dB. The weights are a judgement, kept in
 `bassopt.py`. It writes nothing and proposes no EQ: enter the change by hand,

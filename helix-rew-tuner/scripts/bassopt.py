@@ -20,7 +20,9 @@ What is scored (dB, lower is better), over the band at every position:
   worst_band   the third-octave band that loses most
   spatial      how much the summed level differs between mic positions
   hole         how far the position-averaged response dips below the target's
-               shape (a hole cannot be equalised; a peak can be cut later)
+               shape once level and tilt are taken out (a hole cannot be
+               equalised; a peak can be cut later, and level and tilt are
+               channel-gain decisions, not alignment ones)
   score = sum_loss + 0.5 * worst_band + 0.5 * spatial + 0.5 * hole
 The weights are a judgement, kept here in one place. Tested on synthetic
 sources with known answers; not yet run on a car.
@@ -60,7 +62,30 @@ def band_matrix(freqs, band):
     return np.array(centres), np.array(rows, dtype=float)
 
 
-def score_batch(mids, subs, coherent, target, W):
+def _holes(dev, x):
+    """RMS of what lies BELOW a straight line through each row of dev (dB per
+    third-octave band against x = log2 of the band centre). The line is
+    fitted twice, the second time without bands more than 1 dB under the
+    first, so a hole does not pull its own baseline down. Level and tilt are
+    removed on purpose: a response that is merely tilted against the target
+    is a gain question, and without this a crossover gap that happened to
+    tilt the bass the target's way scored better than no gap."""
+    def line(w):
+        s0, s1, s2 = w.sum(axis=1), (w * x).sum(axis=1), (w * x * x).sum(axis=1)
+        t0, t1 = (w * dev).sum(axis=1), (w * x * dev).sum(axis=1)
+        det = s0 * s2 - s1 * s1
+        ok = det > 1e-9
+        slope = np.where(ok, (s0 * t1 - s1 * t0) / np.where(ok, det, 1.0), 0.0)
+        level = (t0 - slope * s1) / np.maximum(s0, 1e-9)
+        return dev - (level[:, None] + slope[:, None] * x[None, :])
+    first = line(np.ones_like(dev))
+    keep = (first >= -1.0).astype(float)
+    enough = keep.sum(axis=1) >= 3
+    res = np.where(enough[:, None], line(np.where(enough[:, None], keep, 1.0)), first)
+    return np.sqrt((np.minimum(res, 0.0) ** 2).mean(axis=1))
+
+
+def score_batch(mids, subs, coherent, target, W, x=None):
     """Score K candidates at once.
 
     mids [P, B]: left + right after their own transfer; subs [K, P, B]: the
@@ -75,8 +100,7 @@ def score_batch(mids, subs, coherent, target, W):
     spatial = level.std(axis=1).mean(axis=1) if mag.shape[1] > 1 else np.zeros(mag.shape[0])
     mean_db = 10.0 * np.log10((mag ** 2).mean(axis=1))
     dev = (mean_db - target[None]) @ W.T
-    dev = dev - np.median(dev, axis=1, keepdims=True)
-    hole = np.sqrt((np.minimum(dev, 0.0) ** 2).mean(axis=1))
+    hole = _holes(dev, np.arange(W.shape[0], dtype=float) / 3.0 if x is None else x)
     sum_loss, worst = loss_f.mean(axis=1), band_loss.max(axis=1)
     return {'score': sum_loss + W_WORST * worst + W_SPATIAL * spatial + W_HOLE * hole,
             'sum_loss': sum_loss, 'worst': worst, 'worst_band': band_loss.argmax(axis=1),
