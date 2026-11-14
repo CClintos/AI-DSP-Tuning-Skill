@@ -26,6 +26,7 @@ before correcting, and prefer doing less.**
 - [The crossover action-ladder](#the-crossover-action-ladder-cheapest-safest-first)
   - [A channel hands over twice](#a-channel-hands-over-twice)
   - [Reading a junction](#reading-a-junction-phase-score-sum-loss-and-which-window)
+  - [Three sources below 200 Hz](#three-sources-below-200-hz-solve-them-together)
   - [Cut a shallow skirt onto the crossover](#cut-a-shallow-acoustic-skirt-down-onto-the-crossover-never-boost-one)
 - [Shelf cookbook](#shelf-cookbook-broad-tonal-balance-only)
 - [All-pass cookbook](#all-pass-cookbook-phase-only-use-sparingly)
@@ -934,6 +935,38 @@ TIMING above ~500 Hz, build direct-sound responses with
 `python scripts/decay.py fdw IR.txt --out DRIVER_direct.txt` from REW text
 IR exports (they carry the shared time base) and pass `--direct-sound`. Below
 ~500 Hz the two windows agree (median 5°), so ordinary exports are fine.
+
+### Three sources below 200 Hz: solve them together
+
+Below about 200 Hz a car has three sources, not two: the sub and both door
+drivers. A pairwise fix leaves the third to chance, and a setting that sums
+at one mic spot can cancel a hand's width away. `pipeline.py bass-optimize`
+(1.31) takes timed sweeps of the sub, the left midbass and the right midbass
+alone at several FIXED mic positions (`capture-plan --goal bass3` lists five
+positions, fifteen sweeps, one timing reference) and searches, in ladder
+order, the sub's polarity, the sub's delay against the others, and one
+2nd-order all-pass on any one of the three. The two midbasses keep their own
+timing, so the image above the band is untouched; a negative sub delay is
+reported as a delay on every other channel.
+
+Each setting is scored at every position over 40-200 Hz: the mean level below
+the in-phase maximum (`sum_loss`), the worst third-octave band, the spread
+between positions, and how far the position-averaged response dips below the
+target's shape (a hole cannot be equalised; a peak can be cut later). The
+simplest rung within 0.2 dB of the best is recommended, and nothing is
+recommended for less than 0.3 dB. The weights are a judgement, kept in
+`bassopt.py`. It writes nothing and proposes no EQ: enter the change by hand,
+capture the three together again, and only then EQ the sum. With `--sub-lp`
+and `--mid-hp` it also scores corners a third of an octave either side;
+crossovers are never written. Tested on synthetic sources with known answers
+(a late sub, an early sub, an inverted sub, both at once, an all-pass
+mismatch); not yet run on a car.
+
+Magnitude-only captures already give the size of the prize. Sub, Both Mids
+and System Sum form a triple below a few hundred hertz, where the tweeters
+are silent, so `coherence` shows how the sub and the midbasses add. On the
+2026-07-14 set they sat 2.2 dB below the in-phase maximum at 50 Hz and
+1.3 dB at 62 Hz. Which way to move needs phase.
 
 ### Cut a shallow acoustic skirt down onto the crossover (never boost one)
 

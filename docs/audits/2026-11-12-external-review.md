@@ -163,6 +163,53 @@ if REW does not send it the run falls back to timing from Enter with no
 - acoustic-xo judges one driver at a time; it does not yet pair the two
   drivers at a junction.
 
+## Follow-up, 1.31.0 (2026-11-14)
+
+### What the existing 2026-07-14 captures say without re-measuring
+
+Magnitude-only MMM captures, read with 1.30.0.
+
+| Finding | Evidence |
+|---|---|
+| The 636 Hz peak is mostly the right midbass | +10.0 dB in the right solo, +3.3 dB in the left; the right is 4.4 dB louder in that band |
+| The 114 Hz hump is the right midbass too | +3.9 dB right, a 3.1 dB dip left |
+| "Bass heavy" is the midbasses, not the sub | at 100 Hz the midbasses are 11 dB above the sub |
+| Level trims alone do little | every sub trim to -10 dB and tweeter trim to -8 dB tried on the solos: target error 3.80 to 3.70 dB (sub -10, tweeters -1); the power sum of the solos matches System Sum to 0.6 dB rms |
+| Sub and midbasses do not add in phase | 2.2 dB below the in-phase maximum at 50 Hz (rho +0.15), 1.3 dB at 62 Hz (rho +0.49) |
+| Left and right midbass do not either, 200-500 Hz | 1.4 to 2.1 dB below the maximum (rho 0.23 to 0.43) |
+| Low-frequency noise moved between captures | the right tweeter solo reads 41 dB at 50 Hz, the left 27 dB |
+
+The second row of the level finding is why the 1.28.0 treble note was
+softened. Above about 600 Hz a moving mic averages two separated sources to a
+power sum whatever their alignment, so rho there says nothing (reasoning, not
+a measurement).
+
+### bass-optimize: known-answer scenes
+
+Sub = LR 24 dB/oct low-pass at 80 Hz, midbasses = the matching high-pass, five
+mic positions with up to 0.25 ms of path difference and 1 dB of level between
+them. Each scene runs in under a second.
+
+| Scene | Recommended | Score before to after, dB |
+|---|---|---|
+| Aligned | leave as is | 0.18 |
+| Sub 3 ms late | 2.99 ms on every other channel | 3.72 to 0.18 |
+| Sub 2 ms early | 2.01 ms on the sub | 1.78 to 0.18 |
+| Sub inverted | polarity flip, no delay | 16.2 to 0.18 |
+| Late and inverted | flip and 2.99 ms on the others | 4.05 to 0.18 |
+| Midbasses carry an extra all-pass (90 Hz, Q 0.7) | 4.94 ms on the sub; the all-pass rung scores 0.05 dB better and loses the tie to the simpler tool | 13.3 to 0.24 |
+
+Not run on a car: the repo holds no timed sweeps. The score weights and the
+0.2 dB "simpler tool wins" margin are judgement calls.
+
+### Still open
+
+- `lr-match` and `stereo-propose` still call the fitter without the
+  1/6-octave lens or the local cut gate.
+- acoustic-xo judges one driver at a time.
+- No two-run benchmark case; nothing in the benchmark covers acoustic-xo,
+  the loudness match or bass-optimize.
+
 ## Not reviewed
 
 The `.afpx` writer, `bass-trials`, `mmm-align` internals, the timing
