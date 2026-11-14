@@ -23,6 +23,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import finish  # noqa: E402
 import judging  # noqa: E402
+import loudness  # noqa: E402
 import measure  # noqa: E402
 import mmm  # noqa: E402
 import pipeline  # noqa: E402
@@ -348,6 +349,59 @@ class FinishPhaseSplitTest(unittest.TestCase):
         # the third-octave image reading alone still calls that pair focused
         bands, _cue = finish.image_balance(F, db, db, live, phase(2.0, 180.0), phase(2.0), live)
         self.assertEqual({b["focus"] for b in bands if b.get("focus")}, {"focused"})
+
+
+# ---- 1.30.0: the three items 1.29.0 left open ---------------------------------
+
+def default_target():
+    tf, tdb = np.loadtxt(TARGET, unpack=True, comments="*")
+    return np.interp(np.log10(F), np.log10(tf), tdb)
+
+
+class LoudnessMatchTest(unittest.TestCase):
+    """The A/B level match against ISO 532-1 (Zwicker stationary loudness,
+    diffuse field): pink programme through the default in-car target at 80 dB,
+    reference values computed once with the MoSQITo library."""
+
+    ISO_532_1 = (
+        ("bass shelf +2 dB at 100 Hz", lambda: tunelib.low_shelf_db(F, 100.0, 0.7, 2.0), 0.13),
+        ("bass shelf +4 dB at 100 Hz", lambda: tunelib.low_shelf_db(F, 100.0, 0.7, 4.0), 0.29),
+        ("treble shelf +2 dB at 6 kHz", lambda: tunelib.high_shelf_db(F, 6000.0, 0.7, 2.0), 0.29),
+        ("presence +2 dB at 2.2 kHz Q1", lambda: tunelib.peaking_db(F, 2200.0, 1.0, 2.0), 0.58),
+        ("cut 137 Hz Q0.5 -6 dB", lambda: tunelib.peaking_db(F, 137.2, 0.5, -6.0), -1.13),
+        ("cut 63 Hz Q4 -4.25 dB", lambda: tunelib.peaking_db(F, 63.0, 4.0, -4.25), -0.09),
+        ("cut 2.5 kHz Q3 -3 dB", lambda: tunelib.peaking_db(F, 2500.0, 3.0, -3.0), -0.32),
+        ("cut 636 Hz Q4 -5.25 dB", lambda: tunelib.peaking_db(F, 636.0, 4.0, -5.25), -0.39),
+    )
+
+    def test_the_match_follows_the_loudness_standard(self):
+        base = default_target()
+        for name, change, reference in self.ISO_532_1:
+            got = loudness.equal_loudness_change_db(F, base, base + change())
+            self.assertLessEqual(abs(got - reference), 0.15, (name, got, reference))
+
+    def test_a_plain_level_change_is_itself(self):
+        base = default_target()
+        for step in (1.0, -3.0):
+            self.assertAlmostEqual(loudness.equal_loudness_change_db(F, base, base + step), step, places=3)
+        cut = base + tunelib.peaking_db(F, 137.2, 0.5, -6.0)      # absolute level does not matter
+        self.assertAlmostEqual(loudness.equal_loudness_change_db(F, base + 57.0, cut + 57.0),
+                               loudness.equal_loudness_change_db(F, base, cut), places=3)
+
+    def test_the_old_power_sum_over_read_bass(self):
+        # why the A/B figure changed: +4 dB of bass shelf is 0.29 dB louder by ISO 532-1
+        base = default_target()
+        shelf = tunelib.low_shelf_db(F, 100.0, 0.7, 4.0)
+        self.assertGreater(tunelib.loudness_change_db(F, base, base + shelf), 1.5)
+        self.assertLess(loudness.equal_loudness_change_db(F, base, base + shelf), 0.45)
+
+    def test_propose_reports_the_match_and_the_old_figure(self):
+        report = pipeline.propose(parse(
+            "propose", "--measurement", str(REAL / "System Sum.txt"), "--capture", "mmm",
+            "--target", "default", "--dsp-rate", "96000", "--max-bands", "8"))
+        pred = report["prediction"]
+        self.assertLess(pred["loudness_change_db"], 0.0)          # mostly cuts: the candidate is quieter
+        self.assertLess(abs(pred["loudness_change_db"]), abs(pred["level_change_energy_db"]))
 
 
 if __name__ == "__main__":
