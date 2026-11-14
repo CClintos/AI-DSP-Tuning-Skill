@@ -2054,6 +2054,23 @@ setups are not compared by accident.
   is not cut to copy the other side's dip. `unresolved_regions` need diagnosis
   and listening, not forced matching. A proposed trim is still a listening
   decision; broad response differences can resemble a level offset.
+- *Image matching (1.32).* `lr-match --mode image` asks a different question:
+  not which side is off the target, but where the left/right balance changes
+  from band to band, which is what smears an image. Each side is judged
+  against its OWN trend (a rolling median over three octaves inside the band),
+  so no target anchor decides anything. A cut goes on the louder side only,
+  shaped like that side's own peak and as deep as the smaller of the peak and
+  the mismatch across it. It must lower the weighted mismatch, dig no more
+  than 1 dB below that side's trend, and cost the power sum of the two sides
+  no more than 0.25 dB of smoothness. One capture per side keeps cuts at Q 4
+  or broader; with `--confirm` (the pair together, the full system) a
+  narrower cut is kept where one of those captures shows the same peak. What
+  is left is classed, never forced: a dip on the quieter side (look for a
+  cancellation or reflection there), a peak that remains, or a broad balance
+  difference (aiming, placement, level). On the 2026-07-14 midbass solos
+  target mode proposed 2 cuts and took the 1/6-octave mismatch from 3.40 to
+  3.03 dB; image mode with the confirming captures proposed 3 and took it
+  from 3.45 to 2.75 dB.
 - *Bass selection.* `mmm-compare` defaults to `--objective balanced`: judge
   target error in the handover relative to `--reference-band 300 3000`, with
   guards against worse shape, new holes/humps and significant output loss.
@@ -2738,6 +2755,24 @@ touches (sub–left woofer and sub–right woofer), the woofer–tweeter junctio
 the woofers also own, `pairs` for left/right, and `positions`: a change that
 improves the bass handover but moves the vocal image or helps at one head
 position only is not the improvement it looks like.
+
+**The top end: a shelf before a trim (1.32).** When 3-16 kHz sits above
+target the cheap answers are a tweeter level trim, or a bell on each peak.
+`propose` tests one high-shelf cut on the full-system response (corners
+2.5-10 kHz, Q 0.7, never a boost, never deeper than 1 dB past the
+lower-quartile excess of the range it lowers in full) and reports
+`shelf_check`. A corner at or below 3 kHz stands in for a tweeter level trim,
+which is an approximation: the real trim depends on the crossover. Verdicts:
+`shelf_first`, `level_trim` (the trim does as well, so the simpler tool wins)
+or `not_needed`. On the 2026-07-14 capture the excess was 6-12 kHz while
+2-3 kHz sat low: a -5.5 dB shelf at 7000 Hz took the target error from 3.80 to
+3.56 dB and the best modelled trim to 3.72; computed from the solos, a real
+-4 dB tweeter trim made it worse (4.06). With the shelf in place first the
+PEQ fit reached 1.01 dB instead of 1.39 where the cancel check let a boost in,
+and 1.93 instead of 1.97 with cuts only. `--shelf-first` shows that fit as a
+preview: its bands were fitted on a predicted response, the report is marked
+`preview_only` and `verify` refuses it. Write the shelf alone (tweeter
+channels, end shelf slot), re-capture, and run `propose` on the new capture.
 
 ## Stopping is a valid, and often correct, outcome
 
