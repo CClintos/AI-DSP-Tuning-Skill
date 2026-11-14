@@ -118,6 +118,11 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
                   'sub_channels': None, 'midbass_channels': None}]
     if 'tone' in goals or 'validate' in goals:
         caps.append(_cap('System Sum', 'everything playing', goal='tone', peak='stability' in goals))
+        if 'validate' not in goals:                   # validate brings its own run 1 / run 2
+            # One run caps every filter at Q 4 and measures no repeatability.
+            caps.append(_cap('System Sum 2', 'a second full-system run, same path and duration: '
+                             'the pair measures repeatability and lets the fit use filters '
+                             'narrower than Q 4', goal='repeatability'))
         caps.append(_cap('Ambient moving', 'generator OFF, the same mic movement and duration',
                          goal='noise floor'))
     if 'lr' in goals:
@@ -143,7 +148,7 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
         safety.append('undo the temporary T1 delay before anything else: the tune file must not keep it')
     if 'stability' in goals and not any(c.get('save') for c in caps):
         caps.append(_cap('System Sum', 'everything playing', goal='stability', peak=True))
-    if 'repeat' in goals:
+    if 'repeat' in goals and not any(c['name'] == 'System Sum 2' for c in caps):
         caps.append(_cap('System Sum 2', 'a second full-system run, same path and duration',
                          goal='repeatability'))
     if 'frames' in goals:

@@ -305,6 +305,94 @@ def heldout_tuning_quality_case(n_cars=6):
     }
 
 
+def _narrow_peak_car(rng, freqs):
+    """_synthetic_car plus one to three narrow resonances every seat shares
+    (Q 4-8, +3..7 dB). Real cabins have them; the broad-fault generator
+    (Q 0.8-3) does not, so it cannot tell a fit that sees them from one that
+    smears them."""
+    fault, position = _synthetic_car(rng, freqs)
+    peaks = [(float(10 ** rng.uniform(np.log10(60.0), np.log10(8000.0))),
+              float(rng.uniform(4.0, 8.0)), float(rng.uniform(3.0, 7.0)))
+             for _ in range(int(rng.integers(1, 4)))]
+    return fault + tunelib.cascade_db(freqs, peaks), position, peaks
+
+
+def narrow_peaks_single_run_case(n_cars=8):
+    """One moving-mic run through pipeline.propose, on cars with narrow peaks.
+
+    This is the path most tunes take, end to end: the capture is written as a
+    REW text export (the power mean of 24 mic positions) and read back by
+    `propose`, so the lens, the gates, the parked boosts and the final checks
+    are all exercised. What `propose` would write (its kept bands) is scored,
+    level-free, at eight positions it never saw. A narrow peak counts as
+    "clear" when the capture itself shows it 4 dB or more above target at 1/6
+    octave (one sitting in a broad dip is not a fault to cut), and as
+    "reduced" when the kept bands cut 2 dB or more at its frequency. Floors
+    sit below measured performance: a change that stops the single-run path
+    seeing narrow peaks, or lets it harm unseen seats, fails here."""
+    import os
+    import tempfile
+
+    import measure
+    import pipeline
+    freqs = np.geomspace(20.0, 20000.0, int(round(np.log2(1000.0) * 96)) + 1)
+    band = (60.0, 16000.0)
+    target = measure.load_target(pipeline.ASSETS_DEFAULT_TARGET, freqs)
+    mids = (freqs >= 300.0) & (freqs <= 3000.0)
+
+    def score(dev):
+        return tunelib.audibility_score(freqs, dev - float(np.median(dev[mids])), band=band)
+    held_gains, seat_gains, cuts_at_peaks, n_bands = [], [], [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        for car in range(n_cars):
+            rng = np.random.default_rng(9100 + car)
+            fault, position, peaks = _narrow_peak_car(rng, freqs)
+            run = 10.0 * np.log10(np.mean([10.0 ** ((fault + position()) / 10.0)
+                                           for _ in range(24)], axis=0))
+            held = [fault + position() for _ in range(8)]
+            path = os.path.join(tmp, 'System Sum %d.txt' % car)
+            with open(path, 'w', encoding='utf-8') as fh:
+                fh.write('* RTA moving-mic capture, pink noise, 64 averages\n* Freq(Hz) SPL(dB)\n')
+                fh.writelines('%.3f %.3f\n' % (a, b) for a, b in zip(freqs, target + 80.0 + run))
+            report = pipeline.propose(pipeline.build_parser().parse_args([
+                'propose', '--measurement', path, '--capture', 'mmm', '--target', 'default',
+                '--dsp-rate', '96000', '--out', os.devnull]))
+            kept = [(b['f_hz'], b['q'], b['gain_db']) for b in report['proposal']['bands']]
+            eq = tunelib.cascade_db(freqs, kept)
+            gains = [score(h) - score(h + eq) for h in held]
+            held_gains.append(float(np.mean(gains)))
+            seat_gains.extend(gains)
+            n_bands.append(len(kept))
+            seen = tunelib.resolution_smooth(freqs, run - float(np.median(run[mids])))
+            for F, _Q, _G in peaks:
+                at = int(np.argmin(np.abs(freqs - F)))
+                if band[0] <= F <= 8000.0 and seen[at] >= 4.0:
+                    cuts_at_peaks.append(float(-eq[at]))
+    mean_held = round(float(np.mean(held_gains)), 3)
+    worst_held = round(float(np.min(held_gains)), 3)
+    clear = len(cuts_at_peaks)
+    hit_rate = round(sum(c >= 2.0 for c in cuts_at_peaks) / float(clear), 3) if clear else 1.0
+    return {
+        "id": "narrow_peaks_single_run",
+        "metrics": {
+            "mean_unseen_position_gain_db": mean_held,
+            "worst_car_unseen_position_gain_db": worst_held,
+            "worst_seat_gain_db": round(float(np.min(seat_gains)), 3),
+            "clear_narrow_peaks": clear,
+            "clear_narrow_peaks_reduced_fraction": hit_rate,
+            "mean_cut_at_clear_peaks_db": round(float(np.mean(cuts_at_peaks)), 2) if clear else 0.0,
+            "mean_bands_kept": round(float(np.mean(n_bands)), 2),
+        },
+        "guards": [
+            make_guard("unseen seats improve on average", mean_held, ">=", 0.65),
+            make_guard("no car is made worse at unseen seats", worst_held, ">=", -0.05),
+            make_guard("no unseen seat is made clearly worse",
+                       round(float(np.min(seat_gains)), 3), ">=", -0.4),
+            make_guard("clear narrow peaks are reduced", hit_rate, ">=", 0.85),
+        ],
+    }
+
+
 CASE_RUNNERS = [
     stable_peaks_case,
     wandering_nulls_case,
@@ -312,6 +400,7 @@ CASE_RUNNERS = [
     confidence_blocked_lr_matching_case,
     worst_position_harm_case,
     heldout_tuning_quality_case,
+    narrow_peaks_single_run_case,
 ]
 
 

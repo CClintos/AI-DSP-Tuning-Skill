@@ -2869,6 +2869,59 @@ def validate_peq_band(F, Q, G):
     return True
 
 
+def merge_near_duplicates(freqs, bands, fs=FS, max_oct=1.0 / 12.0, max_q_ratio=1.25, tol_db=0.25,
+                          boost_cap_db=3.25):
+    """Replace two same-sign bands that sit on top of each other with one.
+
+    The sequential fitters cap each band (+3 dB boost) and then add a second
+    band at the same place for the rest: two filters and two slots for one
+    bump, and each half is judged as a smaller change than the pair makes. A
+    pair within max_oct of each other, with Q within max_q_ratio, is replaced
+    by one band (gains summed and rounded to 0.25 dB, centre weighted by gain,
+    Q searched) when that band stays within tol_db of the pair's response
+    everywhere, the cut is inside the hardware limit (-15 dB) and a boost is
+    inside boost_cap_db -- what limit_stacked_boosts allows the cascade (+3 dB
+    plus its 0.25 dB rounding slack). A pair of boosts that adds up to more is
+    left for limit_stacked_boosts, which keeps one and parks the other; merged
+    into one band it would be refused whole. Returns (bands, merges) in the
+    input order."""
+    f = np.asarray(freqs, dtype=float)
+    bands = [(float(F), float(Q), float(G)) for F, Q, G in bands]
+    merges = []
+    i = 0
+    while i < len(bands):
+        merged_here = False
+        for j in range(i + 1, len(bands)):
+            (F1, Q1, G1), (F2, Q2, G2) = bands[i], bands[j]
+            if (G1 * G2 <= 0.0 or abs(np.log2(F1 / F2)) > max_oct
+                    or max(Q1, Q2) / min(Q1, Q2) > max_q_ratio):
+                continue
+            G = round((G1 + G2) * 4.0) / 4.0
+            if not -15.0 <= G <= boost_cap_db:
+                continue
+            w1, w2 = abs(G1), abs(G2)
+            F = float(2.0 ** ((w1 * np.log2(F1) + w2 * np.log2(F2)) / (w1 + w2)))
+            pair = cascade_db(f, [bands[i], bands[j]], fs=fs)
+            best = None
+            for Q in np.linspace(0.6 * min(Q1, Q2), 1.6 * max(Q1, Q2), 41):
+                Q = float(min(15.0, max(0.5, Q)))
+                err = float(np.max(np.abs(pair - cascade_db(f, [(F, Q, G)], fs=fs))))
+                if best is None or err < best[0]:
+                    best = (err, Q)
+            if best[0] > tol_db:
+                continue
+            new = (round(F, 1), round(best[1], 2), G)
+            merges.append({'from': [bands[i], bands[j]], 'to': new,
+                           'max_difference_db': round(best[0], 3)})
+            bands[i] = new
+            del bands[j]
+            merged_here = True
+            break
+        if not merged_here:
+            i += 1
+    return bands, merges
+
+
 def limit_stacked_boosts(freqs, bands, cap_db=3.0, band=(20.0, 20000.0), slack_db=0.25,
                          dev_db=None):
     """Split a proposal into the bands to keep and the boosts that stack.

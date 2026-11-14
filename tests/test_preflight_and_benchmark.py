@@ -156,11 +156,11 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(
             {"stable_peaks", "wandering_nulls", "level_offsets",
              "confidence_blocked_lr_matching", "worst_position_harm",
-             "heldout_tuning_quality"},
+             "heldout_tuning_quality", "narrow_peaks_single_run"},
             {case["id"] for case in report["cases"]},
         )
-        self.assertEqual(6, report["summary"]["total"])
-        self.assertEqual(6, report["summary"]["passed"])
+        self.assertEqual(7, report["summary"]["total"])
+        self.assertEqual(7, report["summary"]["passed"])
         self.assertEqual(0, report["summary"]["failed"])
         for case in report["cases"]:
             self.assertTrue(case["passed"], case)

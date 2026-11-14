@@ -21,9 +21,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "helix-rew-tuner" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import finish  # noqa: E402
+import judging  # noqa: E402
 import measure  # noqa: E402
 import mmm  # noqa: E402
 import pipeline  # noqa: E402
+import planner  # noqa: E402
 import tunelib  # noqa: E402
 
 
@@ -245,12 +248,106 @@ class LevelFirstReadingTest(unittest.TestCase):
         self.assertEqual(report["treble_balance"]["verdict"], "treble_heavy")
         self.assertTrue(any(n.startswith("3-16 kHz") for n in report["notes"]))
         self.assertTrue(any(n.startswith("tilt:") for n in report["notes"]))
+        # 1.29: the one-line reading no longer says "darker" beside that note
+        measured = report["tilt"]["measured"]
+        self.assertTrue(measured["read"].startswith("not one tilt"), measured["read"])
+        self.assertIn("darker", measured["full_band_read"])
 
     def test_one_treble_peak_is_not_a_level_error(self):
         dev = tunelib.peaking_db(F, 8000.0, 3.0, 6.0)
         self.assertEqual(tunelib.treble_balance(F, dev)["verdict"], "balanced")
         self.assertEqual(tunelib.treble_balance(F, np.full(len(F), 3.0))["verdict"], "treble_heavy")
         self.assertEqual(tunelib.treble_balance(F, np.full(len(F), -3.0))["verdict"], "treble_light")
+
+
+# ---- 1.29.0: the follow-up gaps ---------------------------------------------
+
+class JudgeShowsBothViewsTest(unittest.TestCase):
+    LIVE = np.ones(len(F), dtype=bool)
+
+    def test_a_narrow_bass_fix_is_not_reverted_on_a_tie(self):
+        before = tunelib.peaking_db(F, 56.0, 6.0, 6.0)      # one bass note 6 dB hot, then fixed
+        card = judging.scorecard(F, before, np.zeros(len(F)), self.LIVE, 0.5)
+        self.assertEqual(card["verdict"], "tie")            # the ERB view cannot tell them apart
+        self.assertEqual(card["resolution_view"]["verdict"], "improved")
+        self.assertIn("sub", card["resolution_view"]["bands_improved"])
+        self.assertIn("ab-make", card["tie_action"])
+
+    def test_no_change_keeps_the_plain_tie(self):
+        dev = tunelib.peaking_db(F, 800.0, 2.0, 3.0)
+        card = judging.scorecard(F, dev, dev, self.LIVE, 0.5)
+        self.assertEqual((card["verdict"], card["resolution_view"]["verdict"]), ("tie", "tie"))
+        self.assertEqual(card["tie_action"], "keep the existing tune, or the simpler candidate")
+        self.assertNotIn("lens_conflict", card)
+
+    def test_verify_reports_the_target_error_in_both_views(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after = Path(tmp) / "before.txt", Path(tmp) / "after.txt"
+            write_mmm(before, on_target([(120.0, 6.0, 6.0)], seed=1))
+            write_mmm(after, on_target([], seed=2))
+            report = pipeline.verify(parse(
+                "verify", "--before", str(before), "--after", str(after), "--bands", "120,6,-6",
+                "--capture", "mmm", "--target", "default", "--dsp-rate", "96000"))
+        error = report["target_error_db"]
+        self.assertLess(error["change"], -0.1)
+        self.assertLess(error["resolution_change"], -0.1)
+        self.assertEqual(round(error["resolution_after"] - error["resolution_before"], 3),
+                         error["resolution_change"])
+        self.assertIn("resolution_view", report["candidate_judging"])
+
+
+class DuplicateBandsTest(unittest.TestCase):
+    def test_two_boosts_on_one_spot_become_one(self):
+        pair = [(70.6, 3.95, 1.75), (70.6, 3.93, 1.5)]
+        out, merges = tunelib.merge_near_duplicates(F, pair + [(3000.0, 2.0, -2.0)])
+        self.assertEqual(len(out), 2)
+        self.assertEqual((out[0][2], out[1]), (3.25, (3000.0, 2.0, -2.0)))
+        self.assertEqual(len(merges), 1)
+        same = tunelib.cascade_db(F, pair) - tunelib.cascade_db(F, [out[0]])
+        self.assertLess(float(np.max(np.abs(same))), 0.1)
+
+    def test_different_filters_are_left_alone(self):
+        for bands in ([(100.0, 2.0, -3.0), (200.0, 2.0, -3.0)],      # an octave apart
+                      [(500.0, 3.0, 2.0), (500.0, 3.0, -2.0)],       # opposite signs
+                      [(1000.0, 2.0, -4.0), (1000.0, 6.0, -4.0)],    # different widths
+                      [(63.0, 4.0, -9.0), (63.0, 4.0, -8.0)],        # sum is past the -15 dB limit
+                      [(65.0, 2.0, 3.0), (65.0, 2.0, 3.0)]):         # +6 dB: left to the stacked-boost limit
+            self.assertEqual(tunelib.merge_near_duplicates(F, bands), (bands, []))
+
+    def test_propose_returns_no_near_identical_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "System Sum.txt"
+            write_mmm(path, on_target([(56.0, 6.0, 4.0), (71.0, 6.0, -4.0)], seed=7))
+            report = pipeline.propose(parse(
+                "propose", "--measurement", str(path), "--capture", "mmm", "--target", "default",
+                "--dsp-rate", "96000", "--fit-band", "30", "300"))
+        rows = sum((report["proposal"][k] for k in ("bands", "needs_trial", "rejected")), [])
+        for i, a in enumerate(rows):
+            for b in rows[i + 1:]:
+                twin = (a["gain_db"] * b["gain_db"] > 0 and abs(np.log2(a["f_hz"] / b["f_hz"])) <= 1 / 12
+                        and max(a["q"], b["q"]) / min(a["q"], b["q"]) <= 1.25)
+                self.assertFalse(twin, (a, b))
+
+
+class CapturePlanRepeatTest(unittest.TestCase):
+    def test_the_default_plan_asks_for_a_second_full_system_run(self):
+        names = [c["name"] for c in planner.plan(["tone", "lr", "bass"])["captures"]]
+        self.assertEqual(names[:2], ["System Sum", "System Sum 2"])
+        for goals in (["all"], ["tone", "repeat"], ["repeat"]):
+            names = [c["name"] for c in planner.plan(goals)["captures"]]
+            self.assertEqual(names.count("System Sum 2"), 1, goals)
+
+
+class FinishPhaseSplitTest(unittest.TestCase):
+    def test_finish_sees_an_inverted_side(self):
+        db, live = np.full(len(F), 70.0), np.ones(len(F), dtype=bool)
+        phase = ImagingPhaseOffsetTest._phase
+        split = finish.phase_split_check(F, db, db, live, phase(2.0, 180.0), phase(2.0))
+        self.assertGreaterEqual(len(split), 3)
+        self.assertEqual(finish.phase_split_check(F, db, db, live, phase(2.0), phase(2.0)), [])
+        # the third-octave image reading alone still calls that pair focused
+        bands, _cue = finish.image_balance(F, db, db, live, phase(2.0, 180.0), phase(2.0), live)
+        self.assertEqual({b["focus"] for b in bands if b.get("focus")}, {"focused"})
 
 
 if __name__ == "__main__":

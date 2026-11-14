@@ -1262,6 +1262,15 @@ def analyze(args):
     if not getattr(args, 'solo_band', None):
         report['treble_balance'] = tunelib.treble_balance(freqs, dev_db, support)
         report['tilt']['vs_target'] = tunelib.tilt_vs_target(freqs, sess['basis_db'], target_db)
+        if report['tilt']['vs_target']['conflict']:
+            # the single-slope reading would send the tilt choice the wrong way
+            vs, measured = report['tilt']['vs_target'], report['tilt']['measured']
+            measured['full_band_read'] = measured['read']
+            measured['read'] = ('not one tilt: the full-band slope is steered by the level below '
+                                '%.0f Hz, and above it the response is %s than the target -- read '
+                                'vs_target, bass_balance and treble_balance; do not choose a target '
+                                'tilt from this number'
+                                % (vs['top_from_hz'], 'BRIGHTER' if vs['top_db_per_oct'] > 0 else 'DARKER'))
         for note in (_treble_note(report['treble_balance']),
                      _both_ends_note(report['bass_balance'], report['treble_balance']),
                      _tilt_note(report['tilt']['vs_target'])):
@@ -1634,6 +1643,14 @@ def propose(args):
             notes.append('single position: the fit cannot tell a real feature from '
                          'a seat-specific one, and held-out validation needs 3+ '
                          'positions -- capture them (or MMM) before trusting narrow bands')
+    if not band_validation:
+        # (the 3+ position path keeps its bands: each carries its own held-out record)
+        bands, merges = tunelib.merge_near_duplicates(freqs, bands, fs=fs)
+        for m in merges:
+            notes.append('merged two near-identical bands (%s) into %.1f Hz Q%.2f %+.2f dB: the '
+                         'same response within %.2f dB in one slot, and judged as the one change it is'
+                         % (' and '.join('%.1f Hz Q%.2f %+.2f dB' % tuple(b) for b in m['from']),
+                            m['to'][0], m['to'][1], m['to'][2], m['max_difference_db']))
     bands, stacked = tunelib.limit_stacked_boosts(freqs, bands, band=band, dev_db=dev_db)
     bands, limited = audible.enforce_ceiling(freqs, bands, evidence_kw.get('boost_ceiling_db'))
     if lens == 'resolution':
@@ -2591,11 +2608,13 @@ def verify(args):
     covered = freqs[live]
     band = (max(60.0, float(covered[0])), min(PROPOSE_FIT_BAND[1], float(covered[-1])))
 
-    def target_error(x):
+    def target_error(x, lens='erb'):
         anchor = tunelib.target_anchor_offset(freqs, x, target, confidence=live.astype(float))
-        return tunelib.audibility_score(freqs, x - target - anchor, band=band, mask=live)
+        return tunelib.audibility_score(freqs, x - target - anchor, band=band, mask=live, lens=lens)
 
     te_b, te_a = target_error(b_db), target_error(a_db)
+    # the fitter works at 1/6 octave: a narrow fix (one bass note) barely moves the ERB figure
+    tr_b, tr_a = target_error(b_db, 'resolution'), target_error(a_db, 'resolution')
     shared_anchor = tunelib.validated_anchor_offset(
         freqs, b_db, target, confidence=live.astype(float))
     decision = judging.scorecard(freqs, b_db - target - shared_anchor,
@@ -2609,7 +2628,9 @@ def verify(args):
             'level_offset_db': result['level_offset_db'],
             'trace_changed': result['trace_changed'],
             'target_error_db': {'before': round(te_b, 3), 'after': round(te_a, 3),
-                                'change': round(te_a - te_b, 3)},
+                                'change': round(te_a - te_b, 3),
+                                'resolution_before': round(tr_b, 3), 'resolution_after': round(tr_a, 3),
+                                'resolution_change': round(tr_a - tr_b, 3)},
             'candidate_judging': decision,
             'counts': counts, 'bands': result['bands'],
             'notes': notes + result['notes'],

@@ -191,6 +191,19 @@ def image_balance(freqs, left_db, right_db, live, left_phase=None, right_phase=N
     return out, time_cue
 
 
+def phase_split_check(freqs, left_db, right_db, reach, left_phase, right_phase):
+    """Are the two sides in phase with each other? Octave bands, as `imaging` uses.
+
+    image_balance works in third-octave slices, too narrow to tell a phase
+    offset from a delay (the fit has too little frequency span to separate
+    them), so one inverted side passed as "focused". Returns
+    tunelib.image_pull's phase_split rows: empty when the sides agree."""
+    rows = tunelib.band_itd_ild(freqs, np.where(reach, tunelib.erb_smooth(freqs, left_db), np.nan),
+                                np.where(reach, tunelib.erb_smooth(freqs, right_db), np.nan),
+                                left_phase, right_phase)
+    return tunelib.image_pull(rows)['phase_split']
+
+
 IMAGING_ADVICE = {
     'smeared': 'heard in more than one place: find which side is hot at the widest swing '
                '(lr-match / stereo-propose for level, imaging for time) and correct that slice '
@@ -446,6 +459,14 @@ def finish_cmd(args):
             band = capture_audit.load_capture(path)['passband']
             played |= (GRID >= band[0]) & (GRID <= band[1]) if band else live
         bands, time_cue = image_balance(GRID, ldb, rdb, live, lph, rph, played)
+        split = phase_split_check(GRID, ldb, rdb, live & played, lph, rph) if time_cue else []
+        if split:
+            report['summary'].append(
+                'left and right are out of phase with each other beyond what their arrival times '
+                'explain (%s): a polarity, Phase-setting, all-pass or crossover difference between '
+                'the sides. No delay or level trim fixes it -- check wiring and those settings first'
+                % ', '.join('%.0f-%.0f Hz %+.0f deg' % (b['f_lo'], b['f_hi'], b['phase_offset_deg'])
+                            for b in split))
         for b in bands:
             advice = IMAGING_ADVICE.get(b.get('focus'))
             if advice:
@@ -456,7 +477,7 @@ def finish_cmd(args):
             elif b.get('centre', '').startswith('pulled'):
                 report['summary'].append('%s band %s (%.1f dB): a level or time job for imaging / '
                                          'centre_steering' % (b['instrument'], b['centre'], b['mean_pull_db']))
-        report['imaging'] = {'bands': bands, 'time_cue': time_cue,
+        report['imaging'] = {'bands': bands, 'time_cue': time_cue, 'phase_split': split,
                              'notes': ['pull: +1 is fully left, -1 fully right (16 dB or 1 ms is a full '
                                        'shift); focus is the spread of the band\'s third-octave slices',
                                        'level only: MMM captures carry no time cue -- timed sweeps of each '

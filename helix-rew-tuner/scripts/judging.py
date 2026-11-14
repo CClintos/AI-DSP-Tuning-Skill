@@ -55,9 +55,12 @@ def scorecard(freqs, before_dev, after_dev, support, tolerance_db=0.5):
         if covered:
             b = tunelib.audibility_score(f, before, band=(lo, hi), mask=sel)
             a = tunelib.audibility_score(f, after, band=(lo, hi), mask=sel)
+            fine_b = tunelib.audibility_score(f, before, band=(lo, hi), mask=sel, lens='resolution')
+            fine_a = tunelib.audibility_score(f, after, band=(lo, hi), mask=sel, lens='resolution')
             row.update(before_db=round(b, 4), after_db=round(a, 4),
                        improvement_db=round(b - a, 4),
-                       status='regressed' if a - b > tolerance else 'within_margin')
+                       status='regressed' if a - b > tolerance else 'within_margin',
+                       resolution_improvement_db=round(fine_b - fine_a, 4))
         rows.append(row)
     live = np.asarray(support, bool) & (f >= 20) & (f <= 16000)
     if np.count_nonzero(live) < 8:
@@ -68,12 +71,39 @@ def scorecard(freqs, before_dev, after_dev, support, tolerance_db=0.5):
     # A narrow-peak improvement must not hide a broad tonal regression, or vice versa.
     component_regression = [k for k in ('tonal', 'resonance') if a[k] - b[k] > tolerance]
     gain = b['total'] - a['total']
-    return {'verdict': ('regressed' if regression or component_regression else
-                        'improved' if gain > tolerance else 'tie'),
-            'margin_db': tolerance, 'before': b, 'after': a,
-            'component_regressions': component_regression, 'bands': rows,
-            'tie_action': 'keep the existing tune, or the simpler candidate',
-            'scope': 'tonal magnitude only; scores are heuristics, not listening probabilities'}
+    verdict = ('regressed' if regression or component_regression else
+               'improved' if gain > tolerance else 'tie')
+    # The fitters work at 1/6 octave; this verdict is read at ERB, which
+    # averages a narrow fix (one bass note, one resonance) into its
+    # neighbours. Report the 1/6-octave view beside it, with the same margin,
+    # so a real narrow fix is not reverted on a "tie". The verdict is unchanged.
+    fine_b = tunelib.audibility_score(f, before, band=(20, 16000), mask=live, lens='resolution')
+    fine_a = tunelib.audibility_score(f, after, band=(20, 16000), mask=live, lens='resolution')
+    fine = [r for r in rows if 'resolution_improvement_db' in r]
+    worse = [r['name'] for r in fine if -r['resolution_improvement_db'] > tolerance]
+    better = [r['name'] for r in fine if r['resolution_improvement_db'] > tolerance]
+    fine_verdict = ('regressed' if worse else
+                    'improved' if fine_b - fine_a > tolerance or better else 'tie')
+    tie_action = 'keep the existing tune, or the simpler candidate'
+    if verdict == 'tie' and fine_verdict == 'improved':
+        tie_action = ('the timbre (ERB) view cannot tell these apart, but the 1/6-octave view '
+                      'improved%s: a narrow fix such as one bass note or one resonance. Do not '
+                      'revert on this tie -- settle it by ear with the blind A/B (ab-make)'
+                      % (' in ' + ', '.join(better) if better else ''))
+    out = {'verdict': verdict,
+           'margin_db': tolerance, 'before': b, 'after': a,
+           'component_regressions': component_regression, 'bands': rows,
+           'tie_action': tie_action,
+           'resolution_view': {'lens': '1/6 octave', 'verdict': fine_verdict,
+                               'before_db': round(fine_b, 4), 'after_db': round(fine_a, 4),
+                               'improvement_db': round(fine_b - fine_a, 4),
+                               'bands_improved': better, 'bands_regressed': worse},
+           'scope': 'tonal magnitude only; scores are heuristics, not listening probabilities'}
+    if verdict == 'improved' and fine_verdict == 'regressed':
+        out['lens_conflict'] = ('the timbre (ERB) view improved but the 1/6-octave view got worse '
+                                'in %s: look there for a new narrow peak or an over-filled dip '
+                                'before keeping this' % ', '.join(worse))
+    return out
 
 
 def compression(freqs, low_db, high_db, step_db, support, tolerance_db=0.75):
