@@ -166,6 +166,9 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
                          _cap('%s EQ' % label, 'crossover and PEQ on', goal='xo')]
                 steps.append('xo-check (PEQ only): pipeline.py xo-check --xo "%s XO" --eq "%s EQ" '
                              '--afpx <tune> --channel %d --dsp-rate <confirmed rate>' % (label, label, c['index']))
+                steps.append('acoustic-xo: pipeline.py acoustic-xo --capture "%s EQ" --afpx <tune> '
+                             '--channel %d --dsp-rate <confirmed rate> --floor <the other solos>'
+                             % (label, c['index']))
                 continue
             section = 'lp' if c.get('lp_hz') else None
             if section:
@@ -176,6 +179,9 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
                 steps.append('xo-check: pipeline.py xo-check --raw "%s RAW" --xo "%s XO" --eq "%s EQ" '
                              '--section lp --afpx <tune> --channel %d --dsp-rate <confirmed rate>'
                              % (label, label, label, c['index']))
+                steps.append('acoustic-xo: pipeline.py acoustic-xo --capture "%s EQ" --afpx <tune> '
+                             '--channel %d --dsp-rate <confirmed rate> --floor <the other solos>'
+                             % (label, c['index']))
         if not chans:
             rows.append(_cap('<driver> RAW / XO / EQ', 'per driver: low-pass bypassed (high-pass kept), '
                              'crossover on, crossover and PEQ on', goal='xo'))
