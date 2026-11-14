@@ -949,6 +949,20 @@ boost a skirt: that undoes the crossover and spends the driver's excursion
 where the neighbour is already playing at full level. Crossovers themselves
 are still never written.
 
+`pipeline.py acoustic-xo` (1.30) does this from one solo capture. It builds
+the driver's own target (the house curve inside the passband, the crossover's
+ideal slope outside it), anchors the level inside the passband, and judges the
+skirt from 1 to 18 dB down that slope. Verdicts per section: `on_slope`;
+`shallow_skirt` (2 dB or more above the slope somewhere: a cuts-only proposal,
+at most two bands, with the excess it should leave); `falls_faster` (median
+3 dB or more below: nothing is proposed, and the advice is alignment first,
+then moving that corner by the measured error in PC-Tool); `noise_limited`.
+Cabin noise is the trap: a solo 12 dB above its noise read as a 9 dB shallow
+skirt. A stopband that stays flat (under 6 dB/oct) where the slope is 18 to
+40 dB down is treated as noise, and bins less than 10 dB above it (or above
+`--floor`) are not judged. The intended slope is the tune's own crossover
+unless `--hp/--lp` say otherwise.
+
 
 **A found delay can now be written directly** (`afpx.write_delay_samples`,
 verified by `afpx.verify_delay_write`) instead of only ever being a
@@ -2522,6 +2536,15 @@ no repeatability; on the real capture one run proposed 636 Hz Q4 -5.25 where
 two proposed 633 Hz Q6 -7, and a 56/71 Hz peak-and-dip pair was only fixable
 with two. `next` already fits both runs jointly when it finds them.
 
+**Guided capture (1.30).** `rew_api.py capture-run --plan plan.json --out-dir
+captures` walks the plan in REW: it names the capture, waits for Enter,
+watches the RTA's running sample count for the drop an averaging reset makes,
+times the pass and saves it under the plan's name, with a `capture_id` so
+repeats count as independent passes. It sends nothing to REW: the generator,
+the levels and the reset stay with the person. A pass whose count only grew
+(the average still holds the previous setup) is refused, as is an average
+identical to the last one saved.
+
 **Near-identical bands are merged (1.29).** The fitters cap one band at
 +3 dB and then put a second band on the same spot for the rest (seen as
 70.6 Hz Q3.95 +1.75 and Q3.93 +1.5). `propose` now replaces such a pair with
@@ -2609,6 +2632,25 @@ choice the same way. Both are cheap to remove:
    someone else loading the files.
 4. `pipeline.py ab-result --key ab1/.ab_key.json --choices ...` reveals which
    was which, gives the chance probability, and appends to `ab1/ab_log.json`.
+
+**The match is a loudness figure, not a power sum (1.30).** Until 1.29 the
+predicted change was an audibility-weighted power sum. A power sum is
+dominated by wherever the level is highest (in a car, the bass), while
+loudness adds compressed contributions across the ear's bands, of which the
+bass fills few. Checked against ISO 532-1 (Zwicker stationary loudness,
+diffuse field; pink programme through the default target at 80 dB) on nine
+typical changes, the old figure was off by 0.76 dB rms and 1.56 dB at worst:
+a +4 dB bass shelf read +1.85 dB louder where ISO 532-1 gives +0.29, a broad
+-6 dB cut at 137 Hz read -2.34 dB where it gives -1.13, and +2 dB of presence
+at 2.2 kHz read +0.27 where it gives +0.58. A blind A/B matched with it
+played bass-cut candidates about 1 dB too loud and bass-up variants too
+quiet. `loudness.equal_loudness_change_db` (ISO 226 loudness level per ERB
+band, summed in sones) was within 0.11 dB of ISO 532-1 on all nine and moves
+0.1 dB or less between 70 and 90 dB. `propose`, `refine`, `voice-variants`
+and `voice-match` now report it; `propose` keeps the old figure as
+`prediction.level_change_energy_db`. It is a model checked against a
+standard, not a listening test: `voice-match` on real captures and the A/B
+itself still have the last word.
 
 Six or more decided choices are needed before a preference means anything. A
 candidate that measures better but is not preferred blind is not kept on the

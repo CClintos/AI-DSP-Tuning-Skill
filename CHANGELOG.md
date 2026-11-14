@@ -2,6 +2,33 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.30.0
+
+The three items 1.29.0 left open (`docs/audits/2026-11-12-external-review.md`).
+
+- **The A/B level match is a loudness figure.** The predicted loudness change
+  was an audibility-weighted power sum, which the bass dominates. Against
+  ISO 532-1 (Zwicker, diffuse field) on nine typical changes it was off by
+  0.76 dB rms and 1.56 dB at worst (+4 dB bass shelf: +1.85 dB against +0.29;
+  -6 dB at 137 Hz Q0.5: -2.34 against -1.13; +2 dB at 2.2 kHz: +0.27 against
+  +0.58), so a matched A/B played bass-cut candidates about 1 dB too loud.
+  `loudness.equal_loudness_change_db` (ISO 226 loudness level per ERB band,
+  summed in sones) is within 0.11 dB of ISO 532-1 on all nine. `propose`,
+  `refine`, `voice-variants` and `voice-match` report it; `propose` keeps the
+  old figure as `prediction.level_change_energy_db`.
+  `tunelib.loudness_change_db` is unchanged and still aligns capture levels.
+- **`acoustic-xo`: a driver's acoustic roll-off against its crossover's
+  slope.** From one solo capture: the acoustic -6 dB point, the slope the
+  roll-off fits, and the skirt against the ideal slope down to 18 dB. A skirt
+  above the slope gets a cuts-only proposal; one below it is never boosted;
+  crossovers are never written. Cabin noise in the stopband is detected and
+  not judged. `--out-target` writes the driver's target. `capture-plan --goal
+  xo` lists the command per driver.
+- **`rew_api.py capture-run`: guided capture.** Walks a capture plan in REW
+  and saves each capture under its name, timed from the averaging reset it
+  sees in the RTA's sample count. Still GET only: it never starts a signal or
+  changes REW. `capture-plan` gives the command as `guided_capture`.
+
 ## 1.29.0
 
 Follow-up to the 1.28.0 review (`docs/audits/2026-11-12-external-review.md`).
