@@ -933,7 +933,16 @@ class AutomaticFlowTest(unittest.TestCase):
         left, right = str(REAL / "Front Left Mid.txt"), str(REAL / "Front Right Mid.txt")
         default = pipeline.lr_match(parse("lr-match", "--left", left, "--right", right, "--target", "default"))
         self.assertEqual(default["trim"]["side"], "left")
-        self.assertEqual(self.run_listed(target)["trim"]["side"], "right")
+        self.assertTrue(any("reaches outside the passband this pair shares" in n for n in default["notes"]))
+        listed = self.run_listed(target)
+        self.assertEqual(listed["trim"]["side"], "right")
+        self.assertFalse(any("reaches outside the passband" in n for n in listed["notes"]))
+        # two solos of one driver are not two sides: the trim is that driver's, not the whole side's
+        self.assertEqual((default["meta"]["scope"], listed["meta"]["scope"]), ("driver_pair", "driver_pair"))
+        self.assertTrue(any("that driver's channel on the louder side only" in n for n in listed["notes"]))
+        self.assertFalse(any("every channel of the louder side" in n for n in listed["notes"]))
+        self.assertIn("that driver's channels only", [row["why"] for row in report["run"]
+                                                      if row["command"] == target][0])
         result = self.run_listed(image)
         self.assertEqual((result["mode"], result["trim"]["side"]), ("image", "right"))
         self.assertEqual(len(result["cuts"]), 2)
@@ -972,7 +981,11 @@ class AutomaticFlowTest(unittest.TestCase):
             target, image = self.commands(report, "lr-match")
             self.assertNotIn("--band", target + image)
             self.assertIn("Front Both", image.split("--confirm")[1])
-            self.assertEqual(self.run_listed(image)["meta"]["band_hz"], [300.0, 6000.0])
+            out = self.run_listed(image)
+            self.assertEqual(out["meta"]["band_hz"], [300.0, 6000.0])
+            self.assertEqual((out["meta"]["scope"], out["meta"]["pair_passband_hz"]), ("whole_sides", None))
+            self.assertTrue(any("every channel of the louder side" in n for n in out["notes"]))
+            self.assertFalse(any("reaches outside the passband" in n for n in out["notes"]))
 
     # ---------------------------------------------------------------- acoustic-xo
     def test_each_driver_solo_is_checked_against_its_crossover_once_the_tune_is_given(self):
@@ -997,10 +1010,13 @@ class AutomaticFlowTest(unittest.TestCase):
                                        "Front Right Mid": 3, "Subwoofer": 4})
             # two groups a "Mid" could be, with different crossovers: the user names the channel
             tune3 = write_tune(Path(tmp) / "three.afpx", self.THREE_WAY)
-            lines = self.commands(planner.next_steps([str(REAL)], afpx_path=tune3, dsp_rate=96000.0),
-                                  "acoustic-xo")
+            three = planner.next_steps([str(REAL)], afpx_path=tune3, dsp_rate=96000.0)
+            lines = self.commands(three, "acoustic-xo")
             self.assertEqual(sorted("<channel>" in c for c in lines), [False, False, False, True, True])
             self.assertTrue(all("Mid" in c for c in lines if "<channel>" in c))
+            for row in three["run"]:
+                if row["command"] in lines:             # the reader is told where the channel came from
+                    self.assertIn("ask)" if "<channel>" in row["command"] else "confirm it)", row["why"])
 
     def test_the_channel_is_filled_in_only_when_the_tune_leaves_no_choice(self):
         def chan(index, role, hp, lp):
@@ -1030,10 +1046,13 @@ class AutomaticFlowTest(unittest.TestCase):
                               ("ch0 tweeter EQ", 70.0 + _lr4_db(f, 2600.0, "hp"))):
                 rew_text(Path(tmp) / (name + ".txt"), f, np.maximum(spl, 20.0), name, averages=140)
             tune = write_tune(Path(tmp) / "three.afpx", self.THREE_WAY)     # no single "midbass" crossover
-            lines = self.commands(planner.next_steps([tmp], afpx_path=tune, dsp_rate=96000.0), "acoustic-xo")
+            report = planner.next_steps([tmp], afpx_path=tune, dsp_rate=96000.0)
+            lines = self.commands(report, "acoustic-xo")
             got = {Path(self.words(c)[self.words(c).index("--capture") + 1]).stem:
                    self.words(c)[self.words(c).index("--channel") + 1] for c in lines}
             self.assertEqual(got, {"ch3 midbass EQ": "3", "ch0 tweeter EQ": "0"})      # the EQ stage only
+            self.assertTrue(all("capture's name" in row["why"] for row in report["run"]
+                                if row["command"] in lines))
 
     def test_an_unreadable_tune_costs_the_hints_not_the_list(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1133,6 +1152,31 @@ class AutomaticFlowTest(unittest.TestCase):
             self.assertTrue(all("--dsp-rate 48000" in c for c in self.commands(filled, name)), name)
         self.assertIn("--dsp-rate 48000", [c for c in self.commands(filled, "lr-match") if "image" in c][0])
         self.assertEqual(len(asked["run"]), len(filled["run"]))
+        with self.assertRaisesRegex(ValueError, "confirmed internal DSP rate"):
+            planner.next_steps([str(REAL)], dsp_rate=0.0)
+
+    def test_a_set_that_cannot_be_compared_says_what_puts_it_right(self):
+        # one tweeter solo was exported with 1/48-octave smoothing: a new export, not a new capture
+        blocked = planner.next_steps([str(REAL)])["blocked"]
+        (row,) = [b for b in blocked if "Both Tweeters" in b["what"]]
+        self.assertIn("lr-match", row["what"])
+        self.assertIn("different smoothing (1/48 octave, none)", row["why"])
+        self.assertIn("no new capture is needed", row["why"])
+        self.assertNotIn("playback level", row["why"])
+        # a playback level that moved is a different fault with a different remedy
+        with tempfile.TemporaryDirectory() as tmp:
+            f = measure.common_grid(10.0, 23000.0, 96)
+            side = 75.0 + _lr4_db(f, 80.0, "hp")
+            for name, spl, dba in (("Front L", side, 62.0), ("Front R", side + 0.5, 62.0),
+                                   ("Front Both", side + 9.0, 71.0)):
+                rew_text(Path(tmp) / (name + ".txt"), f, spl, name, averages=140, dba=dba, dbc=dba + 3,
+                         unw=dba + 4, rms=dba + 4.2)
+            report = planner.next_steps([tmp])
+            (row,) = [b for b in report["blocked"] if "Front Both" in b["what"]]
+            self.assertIn("playback level was not held", row["why"])
+            self.assertIn("capture the three again", row["why"])
+            self.assertNotIn("smoothing", row["why"])
+            self.assertEqual(self.commands(report, "lr-match"), [])
 
     def test_the_answer_says_what_to_do_with_the_list(self):
         order = planner.next_steps([str(REAL)])["order"]
@@ -1175,16 +1219,37 @@ class AutomaticFlowTest(unittest.TestCase):
         self.assertLess(error["shelf_then_peq"], error["shelf_alone"])
         self.assertAlmostEqual(then["gain_over_peq_alone_db"], error["peq_alone"] - error["shelf_then_peq"],
                                delta=0.001)
-        self.assertGreaterEqual(then["gain_over_peq_alone_db"], pipeline.SHELF_ROUTE_MIN_GAIN_DB)
-        self.assertEqual(then["route"], "shelf_first")
+        # The two routes are judged like any two candidates: on this capture the shelf route is
+        # predicted about 0.13 dB closer, inside the report's 0.5 dB margin, so they tie and the
+        # simpler one stands. The shelf is offered, not urged.
+        self.assertEqual(then["margin_db"], report["judging"]["margin_db"])
+        self.assertTrue(0.0 < then["gain_over_peq_alone_db"] < then["margin_db"], then)
+        self.assertEqual(then["route"], "peq_alone")
         notes = [n for n in report["notes"] if n.startswith("top end: one high shelf")]
         self.assertEqual(len(notes), 1)
-        self.assertIn("Shelf first is the better route", notes[0])
+        self.assertIn("The shelf is optional here", notes[0])
         self.assertIn("not for writing", notes[0])
         self.assertNotIn("--shelf-first previews", notes[0])
-        # the same finding where the bands alone do as well: the shelf is offered, not urged
-        even = dict(then, route="peq_alone")
-        self.assertIn("The shelf is optional here", pipeline._shelf_note(report["shelf_check"], even))
+        self.assertNotIn("Write the shelf alone", notes[0])
+
+    def test_the_shelf_route_is_urged_only_past_the_judging_margin(self):
+        # Two bands allowed, two peaks to cut and a top end 6 dB hot: without the shelf the
+        # budget is spent on the peaks and the top stays hot; with it everything is covered.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "System Sum.txt"
+            write_mmm(path, on_target([(120.0, 2.0, 6.0), (636.0, 5.0, 6.0)], seed=3)
+                      + tunelib.high_shelf_db(EXPORT_F, 7000.0, 0.7, 6.0))
+            report = pipeline.propose_cmd(parse("propose", "--measurement", str(path), "--capture", "mmm",
+                                                "--target", "default", "--dsp-rate", "96000",
+                                                "--max-bands", "2"))
+        then = report["shelf_check"]["then_peq"]
+        self.assertGreater(then["gain_over_peq_alone_db"], then["margin_db"])
+        self.assertEqual(then["route"], "shelf_first")
+        (note,) = [n for n in report["notes"] if n.startswith("top end: one high shelf")]
+        self.assertIn("Shelf first is the better route", note)
+        self.assertIn("Write the shelf alone, re-capture", note)
+        self.assertIn("not for writing", note)
+        self.assertNotIn("preview_only", report["proposal"])         # the bands alone stay writable
 
     def test_no_shelf_no_preview_and_an_asked_for_preview_is_not_nested(self):
         with tempfile.TemporaryDirectory() as tmp:

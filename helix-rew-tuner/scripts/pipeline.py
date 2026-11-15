@@ -1175,8 +1175,8 @@ def _both_ends_note(bass, treble):
 def _shelf_note(check, then=None):
     """The shelf-before-trim verdict, said plainly (tunelib.high_shelf_check).
     then: propose_cmd's preview of the PEQ that would follow the shelf -- with
-    it the note also says whether the shelf-first route is worth a capture
-    session."""
+    it the note also says whether the shelf-first route beats the bands alone
+    by more than the report's own judging margin, or ties with them."""
     if not check or check['verdict'] == 'not_needed':
         return None
     s = check['score_db']
@@ -1196,15 +1196,19 @@ def _shelf_note(check, then=None):
         e = then['target_error_db']
         if then['route'] == 'shelf_first':
             return found + ('Shelf first is the better route (predicted): the PEQ fitted after it reaches '
-                            '%.2f dB, against %.2f dB for the bands below without the shelf. Write the '
-                            'shelf alone, re-capture, then run propose again -- shelf_check.then_peq '
-                            'previews that PEQ and is not for writing'
-                            % (e['shelf_then_peq'], e['peq_alone']))
+                            '%.2f dB, against %.2f dB for the bands below without the shelf -- %.2f dB '
+                            'closer, more than the %.1f dB margin this report judges by. Write the shelf '
+                            'alone, re-capture, then run propose again -- shelf_check.then_peq previews '
+                            'that PEQ and is not for writing'
+                            % (e['shelf_then_peq'], e['peq_alone'], then['gain_over_peq_alone_db'],
+                               then['margin_db']))
         return found + ('The shelf is optional here (predicted): the PEQ fitted after it reaches %.2f dB, '
-                        'against %.2f dB for the bands below without it -- under %.1f dB apart, so the '
-                        'bands below do the same job without another capture session '
-                        '(shelf_check.then_peq is the preview, not for writing)'
-                        % (e['shelf_then_peq'], e['peq_alone'], SHELF_ROUTE_MIN_GAIN_DB))
+                        'against %.2f dB for the bands below without it -- %.2f dB apart, inside the '
+                        '%.1f dB margin this report judges by, so the two routes tie and the bands below '
+                        'are the simpler one: no extra capture session (shelf_check.then_peq is the '
+                        'preview, not for writing)'
+                        % (e['shelf_then_peq'], e['peq_alone'], then['gain_over_peq_alone_db'],
+                           then['margin_db']))
     return ('top end: the whole range above about %s is high, so a tweeter LEVEL trim of about %+.1f dB '
             '(modelled) takes the target error from %.2f to %.2f dB and a shelf does no better: lower '
             'both tweeter channels equally (output trim), re-capture, then fit bells to what is left'
@@ -1937,13 +1941,6 @@ def propose(args):
     }
 
 
-# Shelf first costs one more capture session. It is called the better route
-# only where shelf-then-PEQ is predicted this much closer to the target than
-# the PEQ alone: the floor mmm-compare already uses for a target-error
-# difference. An engineering floor, not an audibility limit.
-SHELF_ROUTE_MIN_GAIN_DB = 0.1
-
-
 def propose_cmd(args):
     """`pipeline.py propose`: propose(), plus -- where its shelf check calls for
     a shelf -- the PEQ that would follow that shelf, as shelf_check['then_peq'].
@@ -1952,8 +1949,19 @@ def propose_cmd(args):
     so it is a preview and nothing in it may be written. It is there so the
     choice between "the bands alone, now" and "the shelf, a re-capture, then
     bands" comes with the predicted result of each, without anyone having to
-    know that --shelf-first exists. propose() itself is unchanged: the
-    benchmark and the held-out tests call it directly."""
+    know that --shelf-first exists.
+
+    The two routes are two candidates, and they are judged the way this report
+    judges any candidate (judging.scorecard): shelf first costs one more
+    filter and one more capture session, so it is called the better route only
+    where shelf-then-PEQ is predicted closer to the target than the PEQ alone
+    by MORE than the report's own margin (0.5 dB, or twice the measured
+    repeatability when that is larger). Inside the margin the routes tie and
+    the simpler one, the PEQ alone, stands. A decision margin, not an
+    audibility limit.
+
+    propose() itself is unchanged: the benchmark and the held-out tests call
+    it directly."""
     report = propose(args)
     check = report.get('shelf_check')
     if not check or check['verdict'] != 'shelf_first' or getattr(args, 'shelf_first', False):
@@ -1971,6 +1979,7 @@ def propose_cmd(args):
     alone = report['prediction']['score_after_db']
     after_shelf = preview['prediction']['score_after_db']
     gain = round(alone - after_shelf, 3)
+    margin = float(report['judging']['margin_db'])
     before = _shelf_note(check)
     check['then_peq'] = {
         'preview_only': True,
@@ -1980,7 +1989,8 @@ def propose_cmd(args):
                             'shelf_alone': preview['prediction']['score_before_db'],
                             'shelf_then_peq': after_shelf},
         'gain_over_peq_alone_db': gain,
-        'route': 'shelf_first' if gain >= SHELF_ROUTE_MIN_GAIN_DB else 'peq_alone',
+        'margin_db': margin,
+        'route': 'shelf_first' if gain > margin else 'peq_alone',
     }
     note = _shelf_note(check, check['then_peq'])
     if before in report['notes']:
@@ -3036,13 +3046,31 @@ def lr_match(args):
     else:
         result = tunelib.lr_match_cuts(freqs[live], left[live], right[live], band=band,
                                        flag_db=args.flag_db, target_db=target[live])
-    notes = result['notes'] + ['captures must share one MMM path and playback level; the trim goes on every '
-             'channel of the louder side (output_trim, attenuation only), each cut on the '
-             'driver of that side that plays its frequency',
-             'image balance is a listening decision too: confirm with a centred mono vocal, '
-             'and re-capture both halves after writing']
+    # Two solos of one driver group (told from their names and levels) are
+    # not two sides: what they say holds for that driver's channels only.
+    import mmm
+    try:
+        pair = mmm.shared_passband([args.left, args.right])
+    except (ValueError, OSError, KeyError):
+        pair = None
+    if pair:
+        where = ('these two are one driver pair (playing %.0f-%.0f Hz, by their names and levels): the '
+                 "trim goes on that driver's channel on the louder side only (output_trim, attenuation "
+                 'only), and so does each cut' % pair)
+    else:
+        where = ('the trim goes on every channel of the louder side (output_trim, attenuation only), each '
+                 'cut on the driver of that side that plays its frequency')
+    notes = result['notes'] + ['captures must share one MMM path and playback level; ' + where,
+                               'image balance is a listening decision too: confirm with a centred mono '
+                               'vocal, and re-capture both halves after writing']
+    if pair and (band[0] < pair[0] or band[1] > pair[1]):
+        notes.append('the band %.0f-%.0f Hz reaches outside the passband this pair shares (%.0f-%.0f Hz): a '
+                     'stopband inside the band can put the trim on the wrong side -- pass --band inside the '
+                     'passband (`next` prints it)' % (band + pair))
     result.update({'meta': {'left': args.left, 'right': args.right, 'target': str(target_path),
-                            'band_hz': [round(band[0], 1), round(band[1], 1)]},
+                            'band_hz': [round(band[0], 1), round(band[1], 1)],
+                            'scope': 'driver_pair' if pair else 'whole_sides',
+                            'pair_passband_hz': [round(pair[0], 1), round(pair[1], 1)] if pair else None},
                    'notes': notes, 'predicted_not_measured': True})
     return result
 

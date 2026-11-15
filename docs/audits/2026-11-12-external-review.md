@@ -279,6 +279,92 @@ excess of the range it lowers in full, and that case reads `not_needed`.
 - The shelf check covers the top end only, and models a level trim.
 - acoustic-xo judges one driver at a time.
 
+## Follow-up, 1.33.0 (2026-11-15)
+
+The newer tools were reachable only by someone who knew their names. `next`
+now lists them, `propose` attaches the shelf preview by itself, and the
+report carries the order to act in.
+
+### What `next` lists for the 2026-07-14 folder
+
+| Given | Listed and run as printed |
+|---|---|
+| The folder alone | analyze, propose, listening-level, coherence (midranges), lr-match target and image (midranges, 150-1399 Hz), finish |
+| Plus a tune and `--dsp-rate` | the same, and acoustic-xo for the four left/right solos and the sub; refine waits for `<channels>` |
+
+The tune in the second row was made up for the test (two-way and a sub, with
+crossovers the real car may not have), so its acoustic-xo verdicts say
+nothing about the car. The tweeter set is not compared at all: one of the
+three files was exported with 1/48-octave smoothing. `blocked` now says so,
+and that a new export is enough.
+
+### The band a driver pair is matched in
+
+| Midrange solos | Band | Trim | Cuts | Mismatch, dB |
+|---|---|---|---|---|
+| target mode (1.32.0 line) | 300-6000 Hz, the default | left -1.15 dB | right 1437 Hz Q6.6 -4.00; right 309 Hz Q6.7 -2.50 | 2.78 to 2.58 |
+| target mode (1.33.0 line) | 150-1399 Hz | right -0.71 dB | right 271 Hz Q5.9 -2.25 | 3.09 to 3.02 |
+| image mode (1.33.0 line) | 150-1399 Hz | right -1.22 dB | left 155 Hz Q8.0 -4.75; right 645 Hz Q7.5 -3.50 | 3.61 to 3.10 |
+
+REW's level notes put the right midrange 1.0 dB A above the left (59.2
+against 58.2). The default band reaches past 3 kHz, where both are in
+their stopband, and the trim came out on the other side. The mismatch
+figures are not comparable between rows: each is taken over its own band
+after its own trim.
+
+Correction to 1.32.0. The three image-mode cuts reported then (3.45 to
+2.75 dB) used a 150-2000 Hz band chosen by hand. The third, left 809 Hz Q 8,
+was kept because the confirming captures showed that peak by 1.4 dB against
+a trend that ran into the roll-off. With the band ending at 1700 Hz they
+show it by 0.9 dB and at 1399 Hz by 0.3 dB, under the 1.0 dB a narrow cut
+needs. Two cuts remain.
+
+### The shelf route on the real capture
+
+| Route, predicted target error in dB | As `next` prints it (5 bands) | `--max-bands 8` (the 1.32.0 figures) |
+|---|---|---|
+| As measured | 3.80 | 3.80 |
+| PEQ alone | 1.53 | 1.39 |
+| Shelf alone | 3.56 | 3.56 |
+| Shelf, then PEQ | 1.40 | 1.01 |
+| Gain of the shelf route | 0.13 | 0.38 |
+| `route` | `peq_alone` | `peq_alone` |
+
+Both gains are inside the 0.5 dB margin the report judges candidates by, so
+the shelf is reported as optional. 1.32.0's note said to write it first. A
+first version of this release used a 0.1 dB floor and called 0.13 dB "the
+better route"; that floor is what `mmm-compare` uses only once repeatability
+has been measured, and one run resolves 0.5 dB. The route goes to the shelf
+when the band budget is short: with two bands, two peaks and a top end 6 dB
+hot, 1.29 dB against 0.30 dB.
+
+### Found on the way
+
+- `finish --sub` was given `Sub Midbass Both` when a `Sub` capture existed
+  as well (it came first in the list). It is now given the sub alone, or
+  nothing.
+- `lr-match` told the reader to put the trim on every channel of the louder
+  side even when its two captures were one driver's solos. It now reports
+  `meta.scope` and says the trim is that driver's; a band that leaves the
+  pair's passband draws a warning.
+- A sweep exported by `rew_api.py export` has no Format line and was listed
+  as a moving-mic capture. It is now known by its stated timing reference.
+- With sweeps at several mic positions, `imaging` took the last one
+  listed. It now takes position 1.
+
+### Still open
+
+- Nothing in this release has been run on a car or heard.
+- `bass-optimize` and `acoustic-xo` are listed from names. A capture named
+  outside the plan's pattern is not placed, and the channel is a guess
+  unless the name carries it or the tune leaves no choice.
+- Preferring image mode's cuts over target mode's rests on one pair of
+  solos.
+- `next` does not set the band budget: `propose` runs at its default five
+  bands whatever the tune has free.
+- The list is run by the agent, one command at a time. There is no single
+  command that runs it all and merges the findings.
+
 ## Not reviewed
 
 The `.afpx` writer, `bass-trials`, `mmm-align` internals, the timing

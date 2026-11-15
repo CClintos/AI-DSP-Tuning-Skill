@@ -10,7 +10,7 @@ description: >-
   after a tune change; or prepare for EMMA sound-quality judging. Not for
   home or studio room EQ, and not for writing other brands' DSP files.
 metadata:
-  version: "1.32.0"
+  version: "1.33.0"
 ---
 
 # Helix / REW car-audio tuner
@@ -23,7 +23,7 @@ not confirmed edit by edit.
 
 | The user wants | Read first | Then |
 |---|---|---|
-| A tune, EQ proposal, timing, imaging or bass decision, or a re-measure check | `references/core_workflow.md` in full | Follow it step by step. |
+| A tune, EQ proposal, timing, imaging or bass decision, or a re-measure check | `references/core_workflow.md` in full | Follow it step by step. With captures in hand, `pipeline.py next --captures <them>` lists every command they can feed: run those, then act in the `order` it gives. |
 | To write any change to an `.afpx` | core_workflow, `references/tune_plan_schema.md`, `references/afpx_format.md` | `pipeline.py plan`, confirm each edit, `pipeline.py apply`. |
 | Anything with a `.pct6` | `references/pct6_format.md` in full, then core_workflow | Beta: no-password saves only. |
 | Anything with an Alpine `.jssh` | `references/alpine_jssh_format.md` in full, then core_workflow | Beta: run its real-file preflight before any write. |

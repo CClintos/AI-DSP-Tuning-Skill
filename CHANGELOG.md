@@ -2,6 +2,52 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.33.0
+
+- **`next` is the whole first step.** Handed captures and no instructions,
+  `pipeline.py next` now lists by itself: `lr-match` in both modes for each
+  left, right, both set (image mode with the pair together and the full
+  system as its confirming captures); `acoustic-xo` for every driver solo
+  once `--afpx` is given; `bass-optimize` for timed sweeps named by mic
+  position (`Sub P1`, `Left Mid P1`, `Right Mid P1`, ...). `--dsp-rate`
+  writes the confirmed rate into every listed command that takes one. A new
+  `order` in the report says what to act on first: levels and each driver
+  alone, then timing, then system tone on a capture made after those. Bands
+  proposed before an earlier step changes anything are a preview.
+- **A driver pair is matched inside the passband the two share** (one octave
+  inside each -20 dB edge that is a crossover skirt, never above 16 kHz). On
+  the 2026-07-14 midrange solos the default 300-6000 Hz band took in the
+  stopband: target mode put the trim on the left (-1.15 dB) and a cut at
+  1437 Hz, in the roll-off, while the level notes say the right is 1.0 dB A
+  louder. Inside 150-1399 Hz both modes trim the right. Image mode proposes
+  2 cuts there (left 155 Hz, right 645 Hz; mismatch 3.61 to 3.10 dB). The
+  third cut 1.32.0 reported (left 809 Hz) came from a hand-picked band that
+  reached into the roll-off and is no longer proposed. `lr-match` now says
+  when its two captures are one driver pair (`meta.scope`): the trim then
+  goes on that driver's channel, not on every channel of the side, and a
+  band that leaves the pair's passband draws a warning.
+- **`propose` rules the shelf route itself.** When `shelf_check` reads
+  `shelf_first`, the command also fits the PEQ that would follow the shelf
+  and attaches it as `shelf_check.then_peq`, with the predicted target error
+  of each route. The shelf is urged only when shelf-then-PEQ beats the PEQ
+  alone by more than the report's judging margin (0.5 dB); inside it the
+  routes tie and the shelf is optional. On the real capture, as `next`
+  prints the command: 1.53 dB for the PEQ alone, 1.40 dB with the shelf
+  first, so optional. 1.32.0 said to write the shelf first whenever it beat
+  a level trim. The preview is never written; `--shelf-first` still returns
+  it as the whole report.
+- **A set that cannot be compared says what puts it right.** `blocked` now
+  names mixed export smoothing (a new export, not a new capture) or a
+  playback level that moved (capture the three again).
+- **Found while wiring this in.** `finish` was handed `Sub Midbass Both` as
+  the sub when a `Sub` capture was there too. Sweeps exported by `rew_api.py
+  export` were read as moving-mic captures. With sweeps at several mic
+  positions, `imaging` is now given position 1. `capture-plan` mentions
+  `--goal bass3` when it was not asked for.
+- Nothing here has been run on a car or heard. The `acoustic-xo` and
+  `bass-optimize` lines were exercised with made-up tunes and synthetic
+  sweeps only.
+
 ## 1.32.0
 
 - **`lr-match --mode image`: one-sided cuts for image focus.** Target mode

@@ -43,17 +43,23 @@ directory (the folder holding `SKILL.md` and `requirements.txt`).
 ### `pipeline.py` — the entry point for analysis, proposals and writes
 
 **Start here with captures:** `pipeline.py next --captures <files, folders or
-session.mdat> [--afpx <tune>]` audits them and lists the commands that apply,
-with their arguments filled in. Before a capture session, `pipeline.py
-capture-plan --goal ... [--afpx <tune>]` gives the capture list, names, REW
-settings and limits. Both only read.
+session.mdat> [--afpx <tune>] [--dsp-rate <confirmed rate>]` audits them and
+lists every command they can feed, with the arguments filled in. Run each
+listed command that has no `<placeholder>` (none of them touches a tune),
+then act on what they report in the order the report's `order` gives
+(§From captures to a tune,). A user who hands over measurements and asks for
+a tune needs to know none of the commands: this list is the session. Intake
+still comes first for anything shown as settled: per driver, per side and
+every proposal wait for the confirmed channel map and seat (step 1). Before a
+capture session, `pipeline.py capture-plan --goal ... [--afpx <tune>]` gives
+the capture list, names, REW settings and limits. Both only read.
 
 | Command | Use it for | Read first |
 |---|---|---|
-| `next` | Audit whatever was captured (text exports, `file.mdat::name`, a whole `.mdat`, a folder; WAVs and `ab_log.json` too) and list the applicable commands with arguments, what is blocked and why, and what is missing. | §Capture audit |
+| `next` | Audit whatever was captured (text exports, `file.mdat::name`, a whole `.mdat`, a folder; WAVs and `ab_log.json` too) and list the applicable commands with arguments, what is blocked and why, and what is missing. By itself it lists `lr-match` in both modes for each left, right, both set (a driver pair inside the passband the two share; image mode with its confirming captures), `acoustic-xo` for each driver solo when `--afpx` is given, `bass-optimize` for timed sweeps named by mic position, and writes `--dsp-rate` into every command that takes a rate. `order` says which findings to act on first. | §From captures to a tune |
 | `capture-plan` | Before capturing: the named capture list for `--goal tone lr bass xo stability repeat frames validate` (or `all`), REW settings, averages for the capture length, the mic's level ceiling, the T1 delay for `mmm-align` and the RAW/XO/EQ sequence with its safety limits. The tone plan lists a second full-system run (`System Sum 2`): one run caps every filter at Q 4 and measures no repeatability. `guided_capture` gives the `rew_api.py capture-run` line that walks the list in REW and saves each capture under its name (it only reads from REW). `--goal bass3` (by name only) lists the fifteen timed sweeps `bass-optimize` needs. | §Capture audit |
 | `analyze` | One JSON report: tilt (with `vs_target`: full band against 1 kHz and up), flagged deviation regions, `bass_balance`, `treble_balance`, `emma_bands`. Adds `spatial_consistency` with `--positions`, the interference audit and `crossover_confidence` with `--solo-a --solo-b --together --pair-band LO HI`, the gate floor with `--gate-ms`, and a per-dip `boost_gate` verdict when `--measurement` carries phase (`--trust-band LO HI` sets the passband). `--target default` uses the bundled curve. Writes nothing. | §The boost gate |
-| `propose` | A deterministic PEQ proposal from the same inputs (`--fit-band LO HI`, `--max-bands N`, `--dsp-rate` with the confirmed rate: without it bands are modelled at 96 kHz and the report says so). With 3+ positions it validates itself leave-one-position-out: each band carries APPLY, REVIEW or DO NOT APPLY, and DO NOT APPLY bands land in `rejected`. `--sittings` withholds a whole sitting per fold; `--session-tune <afpx>` enforces the car's recorded guards. Writes nothing. On a full-system capture it reports `shelf_check`: whether one high-shelf cut on the tweeter channels does more for the top end than a level trim. `--shelf-first` previews the PEQ on top of that shelf (marked `preview_only`: write the shelf alone and re-capture first). | §Multi-position variance |
+| `propose` | A deterministic PEQ proposal from the same inputs (`--fit-band LO HI`, `--max-bands N`, `--dsp-rate` with the confirmed rate: without it bands are modelled at 96 kHz and the report says so). With 3+ positions it validates itself leave-one-position-out: each band carries APPLY, REVIEW or DO NOT APPLY, and DO NOT APPLY bands land in `rejected`. `--sittings` withholds a whole sitting per fold; `--session-tune <afpx>` enforces the car's recorded guards. Writes nothing. On a full-system capture it reports `shelf_check`: whether one high-shelf cut on the tweeter channels does more for the top end than a level trim. When the verdict is `shelf_first` the command also fits the PEQ that would follow the shelf and attaches it as `shelf_check.then_peq`, with the predicted target error of each route and `route`: `shelf_first` only when shelf-then-PEQ is predicted closer to the target than the PEQ alone by more than the report's judging margin (0.5 dB, or twice the measured repeatability), otherwise `peq_alone` -- the routes tie and the shelf is optional. That is a preview and is never written. `--shelf-first` returns the preview as the whole report (marked `preview_only`). | §Multi-position variance |
 | `refine` | Every session after the first: keeps, relaxes, re-fits or removes the PEQ bank the measurement was taken through, and adds only where a residual is real (`--afpx --channels --dsp-rate`; guards come from the `--afpx` sidecar). Writes nothing. | §Refine the tune you have |
 | `plan` / `apply` | The only AFPX write route (step 5). | `references/tune_plan_schema.md` |
 | `session check` / `session save` | Read or record the intake sidecar (step 1). | — |
@@ -70,7 +76,7 @@ settings and limits. Both only read.
 | `probe` | What-if before writing: delay, polarity, Phase angle, all-pass, PEQ or crossover candidates scored at every junction they touch (`--spec probe.json`). With `pairs` and `positions` in the spec, a candidate must not worsen any junction, L/R balance or position. Crossover what-ifs are advisory only. | §A channel hands over twice |
 | `ab-make` / `ab-result` | Blind, loudness-matched A/B of two tunes. | §Judge by ear only at matched loudness |
 | `mmm-compare` | Rank MMM captures of different settings over one band (default `balanced`). For a close final touch-up, add `--repeat A2.txt --candidate-repeat trial=B2.txt`: both candidate runs must beat both baseline runs, using the same anchor and the worse repeat disagreement. | §MMM-first tuning |
-| `lr-match` | Left/right tonal match from half-system captures (`--target <curve>`). Corrects only target-supported excess and never copies a dip onto the good side. `--mode image` evens out the left/right balance band by band instead: cuts only, on the louder side, where that side has a peak of its own (judged against its own trend, no target anchor), with tone checked on the sum. `--confirm <the pair together, the full system>` allows a cut narrower than Q 4 where one of those captures shows the same peak. What is left is classed quiet-side dip, loud-side peak or broad balance, never forced. | §MMM-first tuning |
+| `lr-match` | Left/right tonal match from half-system captures (`--target <curve>`). Corrects only target-supported excess and never copies a dip onto the good side. `--mode image` evens out the left/right balance band by band instead: cuts only, on the louder side, where that side has a peak of its own (judged against its own trend, no target anchor), with tone checked on the sum. `--confirm <the pair together, the full system>` allows a cut narrower than Q 4 where one of those captures shows the same peak. What is left is classed quiet-side dip, loud-side peak or broad balance, never forced. `next` lists both modes with `--band` and `--confirm` filled in: use one set of cuts per pair (image mode's when it proposes any, otherwise target mode's), never both. Two solos of one driver are reported as `meta.scope: driver_pair`: their trim and cuts go on that driver's channels only, not on the whole side, and a `--band` that leaves the pair's passband draws a warning. | §MMM-first tuning |
 | `verify` | Did a written change land? Before vs after captures, `--dsp-rate`; use `--capture mmm` for repeated full moving-mic passes. `target_error_db` and `candidate_judging` carry the 1/6-octave view beside the ERB one (`resolution_*`, `resolution_view`). | §MMM-first tuning |
 | `voice-variants` | Single-filter voicing variants of a finished tune, for a blind A/B: bass, treble, presence, height (near 8 kHz) and distance (near 4 kHz). | §MMM-first tuning |
 | `emma-volume` / `noise-check` | EMMA's 6 dB-louder balance check / system noise (off vs on, playing silence). | §Preparing for EMMA |
@@ -80,8 +86,8 @@ settings and limits. Both only read.
 | `mmm-align` | Junction delay/polarity predicted from four MMM captures (A, B, both, both with a known extra delay on B; or the flip form). Confirm a `candidate` with an `mmm-compare` capture, then plan it as a phase-only edit. | §Four-capture MMM alignment |
 | `stability` | Bass stability below 250 Hz from one run's RTA peak trace (REW "Save both"). | §Bass stability from the peak trace |
 | `xo-check` | The crossover and PEQ the DSP applied, from RAW/XO/EQ captures, against the `.afpx` (or stated `--hp/--lp/--peq`). | §What the DSP actually applied |
-| `acoustic-xo` | One driver's ACOUSTIC roll-off against the slope its crossover was chosen for, from its solo capture (`--afpx --channel`, or `--hp/--lp HZ,SLOPE`): where the acoustic -6 dB point landed, the slope the roll-off fits, and how far the skirt sits above or below the ideal slope down to 18 dB. A skirt above the slope gets a cuts-only proposal; one below it is never boosted; crossovers are never written. Pass the session's other solos as `--floor`: cabin noise in a stopband reads as a shallow skirt. `--out-target` writes the driver's own target for `propose --target`. | §Cut a shallow acoustic skirt |
-| `bass-optimize` | The sub and both midbasses solved together: timed sweeps of each alone at several fixed mic positions (`--sub`, `--left`, `--right`, one file per position in the same order). Searches the sub's polarity and delay and one all-pass for the setting where the three add closest to their in-phase maximum at every position; recommends the simplest that is within 0.2 dB of the best, and what to type into PC-Tool. `--sub-lp`/`--mid-hp` also score nearby corners. Writes nothing, proposes no EQ. | §Three sources below 200 Hz |
+| `acoustic-xo` | One driver's ACOUSTIC roll-off against the slope its crossover was chosen for, from its solo capture (`--afpx --channel`, or `--hp/--lp HZ,SLOPE`): where the acoustic -6 dB point landed, the slope the roll-off fits, and how far the skirt sits above or below the ideal slope down to 18 dB. A skirt above the slope gets a cuts-only proposal; one below it is never boosted; crossovers are never written. Pass the session's other solos as `--floor`: cabin noise in a stopband reads as a shallow skirt. `--out-target` writes the driver's own target for `propose --target`. `next --afpx <tune>` lists it for every driver solo. | §Cut a shallow acoustic skirt |
+| `bass-optimize` | The sub and both midbasses solved together: timed sweeps of each alone at several fixed mic positions (`--sub`, `--left`, `--right`, one file per position in the same order). Searches the sub's polarity and delay and one all-pass for the setting where the three add closest to their in-phase maximum at every position; recommends the simplest that is within 0.2 dB of the best, and what to type into PC-Tool. `--sub-lp`/`--mid-hp` also score nearby corners. Writes nothing, proposes no EQ. `next` lists it when the sweeps are named by position (`Sub P1`, `Left Mid P1`, `Right Mid P1`, ...). | §Three sources below 200 Hz |
 | `listening-level` / `road-noise` | Voicing options for your listening level (ISO 226) and for road noise (a passenger's capture). Blind A/B options, never corrections. | §Voicing for the listening level and the road |
 | `prefs` | Your preferred voicing, with uncertainty, and the next A/B pair, from `ab_log.json`. | §Learning the listener's voicing |
 | `frames` | One MMM run's within-pass consistency, robust mean and peak trace, from a WAV recording or `rew_api.py rta-frames`. Separate full passes establish repeatability. | §Frame-level MMM |
@@ -101,7 +107,7 @@ stability), `--capture-profile` (recorded REW setup) and, rarely,
 
 | Decision | Timed sweeps (phase) | MMM captures only |
 |---|---|---|
-| Sub/midbass delay and polarity | `junction`, `probe`, `bass-trials` | `mmm-align`, then `mmm-compare` to confirm |
+| Sub/midbass delay and polarity | `junction`, `probe`, `bass-trials`; `bass-optimize` for the sub and both midbasses together | `mmm-align`, then `mmm-compare` to confirm |
 | Is a dip a cancellation? | analyze's `boost_gate`, interference audit | `--cancel-check`, `coherence` |
 | L/R balance | `imaging` | `lr-match`, `stereo-propose` |
 | Tone / PEQ | `propose` (3+ positions) | `propose` / `refine` with `--capture mmm` |
@@ -294,7 +300,8 @@ Nothing here is hardcoded. Before analyzing, confirm with the user:
   repeat run is optional, never a prerequisite: it adds repeatability checks
   for small changes. Before they capture, offer `pipeline.py capture-plan`
   (with the tune, if there is one); after, run `pipeline.py next` on what they
-  captured and show the user the audit before analysing (§Capture audit,). A
+  captured and show the user the audit before analysing (§Capture audit,),
+  then run what it lists and act in its `order` (§From captures to a tune,). A
   whole `.mdat` session can be passed as it is.
 - **Otherwise, ask for 3+ mic positions before any EQ proposal** — it
   is the single biggest lever on how good the tune ends up. From one sweep the
@@ -438,8 +445,10 @@ car.
 **Order, when a tune needs both EQ and timing:** driver-local EQ the solos
 justify first, re-measure, then polarity/delay/all-pass on the corrected
 drivers, then broad system tone — EQ moves phase, so the reverse order undoes
-the alignment (§Tune order,). Any phase-domain change to a channel with two
-neighbours must be checked at BOTH of its junctions (§A channel hands over
+the alignment (§Tune order,). `pipeline.py next` prints this order next to
+the commands that feed each step, and bands proposed before an earlier step's
+change are a preview, not a write. Any phase-domain change to a channel with
+two neighbours must be checked at BOTH of its junctions (§A channel hands over
 twice,).
 
 - **If the measurement was taken through a tune that already has PEQ in it
