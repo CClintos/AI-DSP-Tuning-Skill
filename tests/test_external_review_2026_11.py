@@ -9,6 +9,8 @@ change the tone", and an inverted left/right pair read as a stable image.
 """
 
 import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,7 +22,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "helix-rew-tuner" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(ROOT / "tests"))
 
+import afpx  # noqa: E402
 import bassopt  # noqa: E402
 import finish  # noqa: E402
 import judging  # noqa: E402
@@ -31,6 +35,7 @@ import pipeline  # noqa: E402
 import planner  # noqa: E402
 import rew_api  # noqa: E402
 import tunelib  # noqa: E402
+from test_capture_intelligence import _lr4_db, rew_text  # noqa: E402
 
 
 F = measure.common_grid(20.0, 20000.0, 96)
@@ -864,6 +869,352 @@ class ShelfBeforeTrimTest(unittest.TestCase):
         self.assertEqual(report["shelf_check"]["verdict"], "not_needed")
         self.assertNotIn("preview_only", report["proposal"])
         self.assertTrue(any("--shelf-first ignored" in n for n in report["notes"]))
+
+
+def write_tune(path, crossovers, slope=24):
+    """A minimal .afpx: one channel per (high-pass Hz, low-pass Hz) pair, either may be None."""
+    def channel(hp, lp):
+        fils = []
+        if hp:
+            fils.append('<Fil T="16" F="%.2f" Q="0.7" G="-%d" dF="%d" FN="1" I="0" FilBy="0"/>' % (hp, slope, hp))
+        if lp:
+            fils.append('<Fil T="15" F="%.2f" Q="0.7" G="-%d" dF="%d" FN="2" I="0" FilBy="0"/>' % (lp, slope, lp))
+        fils += ['<Fil T="1" F="25.00" Q="1" G="0" dF="25" FN="12" I="0" FilBy="0"/>',
+                 '<Fil T="1" F="20000.00" Q="1" G="0" dF="20000" FN="13" I="0" FilBy="0"/>']
+        return ('<OC ON="1" CINV="0">' + "".join(fils) + '<Vol T="15" L="1.0" i="0"/>'
+                '<T PM="1" P="0" T="0"/></OC>')
+    afpx._encode_unchecked("<ATF>" + "".join(channel(hp, lp) for hp, lp in crossovers) + "</ATF>", str(path))
+    return str(path)
+
+
+class AutomaticFlowTest(unittest.TestCase):
+    """`next` lists the newer tools by itself, with arguments that run as
+    printed, so a session handed captures and no instructions still uses them."""
+
+    TWO_WAY = ((2600, None), (2600, None), (80, 2600), (80, 2600), (20, 80), (20, 80))
+    THREE_WAY = ((2600, None), (2600, None), (300, 2600), (300, 2600), (80, 300), (80, 300), (20, 80), (20, 80))
+
+    @staticmethod
+    def commands(report, name):
+        return [row["command"] for row in report["run"] if row["command"].startswith("pipeline.py %s " % name)]
+
+    @staticmethod
+    def words(command):
+        return [w.strip("\"'") for w in shlex.split(command, posix=False)]
+
+    def run_listed(self, command):
+        words = self.words(command)
+        args = pipeline.build_parser().parse_args(words[1:] + ["--out", os.devnull])
+        return {"lr-match": pipeline.lr_match, "acoustic-xo": mmm.acoustic_xo_cmd,
+                "bass-optimize": bassopt.bass_optimize_cmd, "propose": pipeline.propose_cmd}[words[1]](args)
+
+    @staticmethod
+    def band_of(command):
+        words = AutomaticFlowTest.words(command)
+        i = words.index("--band")
+        return float(words[i + 1]), float(words[i + 2])
+
+    # ---------------------------------------------------------------- left/right
+    def test_a_driver_pair_is_matched_inside_the_passband_it_shares(self):
+        report = planner.next_steps([str(REAL)])
+        target, image = self.commands(report, "lr-match")
+        self.assertNotIn("--mode image", target)
+        self.assertIn("--mode image", image)
+        for cmd in (target, image):
+            lo, hi = self.band_of(cmd)                  # -20 dB at 75 and 2797 Hz: one octave in at the top
+            self.assertEqual(lo, 150.0)
+            self.assertTrue(1300.0 < hi < 1500.0, hi)
+            self.assertNotIn("Tweeter", cmd)            # that set mixes export smoothing: nothing is compared
+        confirm = image.split("--confirm")[1]
+        self.assertIn("Both Mids", confirm)
+        self.assertIn("System Sum", confirm)
+        # Why the band is passed: on its default 300-6000 Hz the midranges' stopband decides the
+        # trim, and it lands on the side the level notes say is the QUIETER one.
+        left, right = str(REAL / "Front Left Mid.txt"), str(REAL / "Front Right Mid.txt")
+        default = pipeline.lr_match(parse("lr-match", "--left", left, "--right", right, "--target", "default"))
+        self.assertEqual(default["trim"]["side"], "left")
+        self.assertEqual(self.run_listed(target)["trim"]["side"], "right")
+        result = self.run_listed(image)
+        self.assertEqual((result["mode"], result["trim"]["side"]), ("image", "right"))
+        self.assertEqual(len(result["cuts"]), 2)
+        self.assertEqual([c["side"] for c in near(result["cuts"], 155.0, 0.1)], ["left"])
+        self.assertEqual([c["side"] for c in near(result["cuts"], 645.0, 0.1)], ["right"])
+        self.assertLess(result["wrms_after_db"], result["wrms_before_db"] - 0.3)
+        self.assertLess(result["sum_tone"]["roughness_after_db"], result["sum_tone"]["roughness_before_db"])
+
+    def test_the_pair_band_rules(self):
+        def cap(lo, hi, first=10.0, last=23369.0):
+            return {"passband": None if lo is None else (float(lo), float(hi)), "freqs": np.array([first, last])}
+        self.assertEqual(planner._pair_band(cap(75, 3029), cap(75, 2797)), (150.0, 1398.5))
+        # the top of the data is not a crossover skirt: no inset there, only the 16 kHz ceiling
+        self.assertEqual(planner._pair_band(cap(1176, 23369), cap(1126, 23369)), (2352.0, 16000.0))
+        self.assertIsNone(planner._pair_band(cap(None, None), cap(75, 3000)))       # whole sides
+        self.assertEqual(planner._pair_band(cap(50, 400), cap(50, 400)), (100.0, 200.0))
+        self.assertEqual(planner._pair_band(cap(100, 300), cap(100, 300)), (100.0, 300.0))
+
+    def session(self, root, names):
+        f = measure.common_grid(10.0, 23000.0, 96)
+        side = 75.0 + _lr4_db(f, 80.0, "hp")
+        sub = 80.0 + _lr4_db(f, 80.0, "lp")
+        spl = {"Front L": side, "Front R": side + 0.5, "Front Both": side + 3.2,
+               "System Sum": 10 * np.log10(10 ** ((side + 3.2) / 10) + 10 ** (sub / 10)),
+               "Sub": np.maximum(sub, 20.0), "Midbass Both": side + 3.2,
+               "Sub Midbass Both": 10 * np.log10(10 ** ((side + 3.2) / 10) + 10 ** (sub / 10))}
+        for name in names:
+            dba = 62.0 if name in ("Front L", "Front R") else 65.0
+            rew_text(Path(root) / (name + ".txt"), f, spl[name], name, averages=140, dba=dba,
+                     dbc=dba + 3, unw=dba + 4, rms=dba + 4.2)
+
+    def test_whole_sides_keep_the_commands_own_band(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.session(tmp, ("Front L", "Front R", "Front Both", "System Sum"))
+            report = planner.next_steps([tmp])
+            target, image = self.commands(report, "lr-match")
+            self.assertNotIn("--band", target + image)
+            self.assertIn("Front Both", image.split("--confirm")[1])
+            self.assertEqual(self.run_listed(image)["meta"]["band_hz"], [300.0, 6000.0])
+
+    # ---------------------------------------------------------------- acoustic-xo
+    def test_each_driver_solo_is_checked_against_its_crossover_once_the_tune_is_given(self):
+        bare = planner.next_steps([str(REAL)])
+        self.assertEqual(self.commands(bare, "acoustic-xo"), [])
+        self.assertTrue(any("acoustic-xo" in s and "--afpx" in s for s in bare["info"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = write_tune(Path(tmp) / "car.afpx", self.TWO_WAY)
+            asked = self.commands(planner.next_steps([str(REAL)], afpx_path=tune), "acoustic-xo")
+            self.assertEqual(len(asked), 5)             # four left/right solos and the sub; never a pair
+            self.assertTrue(all("<confirmed rate>" in c and "<channel>" not in c for c in asked))
+            channel = {}
+            for cmd in self.commands(planner.next_steps([str(REAL)], afpx_path=tune, dsp_rate=96000.0),
+                                     "acoustic-xo"):
+                self.assertNotIn("<", cmd)
+                words = self.words(cmd)
+                self.assertNotIn(words[words.index("--capture") + 1], words[words.index("--floor"):])
+                out = self.run_listed(cmd)
+                self.assertTrue(out["sections"])
+                channel[Path(out["meta"]["capture"]).stem] = out["meta"]["channel"]
+            self.assertEqual(channel, {"Front Left Tweeter": 0, "Front Right Tweeter": 1, "Front Left Mid": 2,
+                                       "Front Right Mid": 3, "Subwoofer": 4})
+            # two groups a "Mid" could be, with different crossovers: the user names the channel
+            tune3 = write_tune(Path(tmp) / "three.afpx", self.THREE_WAY)
+            lines = self.commands(planner.next_steps([str(REAL)], afpx_path=tune3, dsp_rate=96000.0),
+                                  "acoustic-xo")
+            self.assertEqual(sorted("<channel>" in c for c in lines), [False, False, False, True, True])
+            self.assertTrue(all("Mid" in c for c in lines if "<channel>" in c))
+
+    def test_the_channel_is_filled_in_only_when_the_tune_leaves_no_choice(self):
+        def chan(index, role, hp, lp):
+            return {"index": index, "inferred_role": role, "hp_hz": hp, "hp_slope_db_oct": 24.0 if hp else None,
+                    "lp_hz": lp, "lp_slope_db_oct": 24.0 if lp else None}
+        mid = {"role": {"driver": "mid", "side": "left"}, "passband": (75.0, 2797.0)}
+        right = {"role": {"driver": "mid", "side": "right"}, "passband": (75.0, 2797.0)}
+        two_way = [chan(0, "tweeter", 2600.0, None), chan(1, "tweeter", 2600.0, None),
+                   chan(2, "midbass/mid", 80.0, 2600.0), chan(3, "midbass/mid", 80.0, 2600.0)]
+        self.assertEqual(planner._tune_channel(two_way, mid), (2, 2))
+        self.assertEqual(planner._tune_channel(two_way, right), (3, 2))
+        three_way = two_way[:2] + [chan(2, "midrange", 300.0, 2600.0), chan(3, "midrange", 300.0, 2600.0),
+                                   chan(4, "midbass/mid", 80.0, 300.0), chan(5, "midbass/mid", 80.0, 300.0)]
+        self.assertIsNone(planner._tune_channel(three_way, mid))
+        uneven = two_way[:3] + [chan(3, "midbass/mid", 100.0, 2600.0)]
+        self.assertIsNone(planner._tune_channel(uneven, mid))
+        # a crossover that passes nothing the capture plays is not this driver's
+        self.assertIsNone(planner._tune_channel([chan(0, "midbass/mid", 80.0, 60.0)], mid))
+        self.assertIsNone(planner._tune_channel([chan(0, "midbass/mid", None, None)], mid))
+        self.assertIsNone(planner._tune_channel(None, mid))
+
+    def test_a_capture_named_for_its_channel_needs_no_guess(self):
+        f = measure.common_grid(10.0, 23000.0, 96)
+        mid = 75.0 + _lr4_db(f, 80.0, "hp") + _lr4_db(f, 2600.0, "lp")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, spl in (("ch3 midbass XO", mid), ("ch3 midbass EQ", mid),
+                              ("ch0 tweeter EQ", 70.0 + _lr4_db(f, 2600.0, "hp"))):
+                rew_text(Path(tmp) / (name + ".txt"), f, np.maximum(spl, 20.0), name, averages=140)
+            tune = write_tune(Path(tmp) / "three.afpx", self.THREE_WAY)     # no single "midbass" crossover
+            lines = self.commands(planner.next_steps([tmp], afpx_path=tune, dsp_rate=96000.0), "acoustic-xo")
+            got = {Path(self.words(c)[self.words(c).index("--capture") + 1]).stem:
+                   self.words(c)[self.words(c).index("--channel") + 1] for c in lines}
+            self.assertEqual(got, {"ch3 midbass EQ": "3", "ch0 tweeter EQ": "0"})      # the EQ stage only
+
+    def test_an_unreadable_tune_costs_the_hints_not_the_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "not_a_tune.afpx"
+            bad.write_text("this is not a tune")
+            report = planner.next_steps([str(REAL)], afpx_path=str(bad))
+        self.assertTrue(any(s.startswith("could not read") for s in report["info"]))
+        self.assertTrue(all("<channel>" in c for c in self.commands(report, "acoustic-xo")))
+        self.assertTrue(self.commands(report, "propose"))
+
+    # ---------------------------------------------------------------- bass-optimize
+    @staticmethod
+    def write_bass3(root, style, positions=3, sub_late_ms=3.0):
+        """The fifteen-sweep set under the names capture-plan --goal bass3 gives, with REW's own
+        text-export header or the one rew_api.py export writes."""
+        scene = BassOptimizeTest.scene(sub_late_ms=sub_late_ms, positions=positions)
+        keep = (F >= 20.0) & (F <= 2000.0)
+        for key, label in (("sub", "Sub"), ("left", "Left Mid"), ("right", "Right Mid")):
+            for i, h in enumerate(scene[key], 1):
+                title = "%s P%d" % (label, i)
+                rows = ["%.4f %.3f %.3f" % (f, 70.0 + 20 * np.log10(abs(x)), np.degrees(np.angle(x)))
+                        for f, x in zip(F[keep], h[keep])]
+                if style == "rew":
+                    head = ["* Measurement data measured by REW V5.40 beta 127",
+                            "* Source: UMIK-1  Gain: 18dB, Primary, volume: 1.000",
+                            "* Format: 256k Log Swept Sine, 1 sweep at -12.0 dBFS using an acoustic timing "
+                            "reference",
+                            "* Dated: Nov 14, 2026, 8:34:16 PM", "* Measurement: " + title, "* Smoothing: None",
+                            "* Frequency Step: 96 ppo", "* Start Frequency: 20 Hz", "*",
+                            "* Freq(Hz) SPL(dB) Phase(degrees)"]
+                else:
+                    head = ["* REW API export: %s (0000-%d)" % (title, i), "* smoothing None, unit SPL",
+                            "* timing reference: Acoustic", "* Freq(Hz) SPL(dB) Phase(degrees)"]
+                (Path(root) / (title + ".txt")).write_text("\n".join(head + rows) + "\n")
+
+    def test_position_sweeps_get_a_bass_optimize_line(self):
+        for style in ("rew", "api"):
+            with self.subTest(header=style), tempfile.TemporaryDirectory() as tmp:
+                self.write_bass3(tmp, style)
+                self.session(tmp, ("System Sum",))
+                asked = planner.next_steps([tmp])
+                self.assertIn("<confirmed rate>", self.commands(asked, "bass-optimize")[0])
+                tune = write_tune(Path(tmp) / "car.afpx", self.TWO_WAY)
+                report = planner.next_steps([tmp], afpx_path=tune, dsp_rate=96000.0)
+                (line,) = self.commands(report, "bass-optimize")
+                words = self.words(line)
+                for flag, label in (("--sub", "Sub"), ("--left", "Left Mid"), ("--right", "Right Mid")):
+                    start = words.index(flag) + 1
+                    self.assertEqual([Path(w).stem for w in words[start:start + 3]],
+                                     ["%s P%d" % (label, n) for n in (1, 2, 3)])
+                self.assertEqual(words[words.index("--sub-lp") + 1], "80,24")
+                self.assertEqual(words[words.index("--mid-hp") + 1], "80,24")
+                out = self.run_listed(line)
+                self.assertEqual(out["positions"], 3)
+                self.assertAlmostEqual(out["recommended"]["settings"]["sub_delay_ms"], -3.0, delta=0.1)
+                # a timed sweep at a fixed spot is not a moving-mic solo: it is no noise floor, no
+                # side for `finish`, and the image is read at the head centre
+                rest = [row["command"] for row in report["run"] if row["command"] != line]
+                self.assertFalse(any("--noise-floor" in c or "--left" in c for c in rest
+                                     if not c.startswith("pipeline.py imaging")))
+                (image,) = self.commands(report, "imaging")
+                self.assertIn("Left Mid P1", image)
+                self.assertIn("Right Mid P1", image)
+
+    def test_a_position_with_a_sweep_missing_is_left_out_and_said(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write_bass3(tmp, "rew")
+            (Path(tmp) / "Right Mid P2.txt").unlink()
+            report = planner.next_steps([tmp], dsp_rate=96000.0)
+            words = self.words(self.commands(report, "bass-optimize")[0])
+            self.assertEqual([Path(w).stem for w in words[words.index("--sub") + 1:words.index("--left")]],
+                             ["Sub P1", "Sub P3"])
+            self.assertTrue(any(b["what"] == "bass-optimize at mic position 2" and "Right Mid P2" in b["why"]
+                                for b in report["blocked"]))
+            # a sub-and-midbass sweep is not the sub alone
+            for name in ("Sub", "Left Mid", "Right Mid"):
+                for p in (1, 3):
+                    (Path(tmp) / ("%s P%d.txt" % (name, p))).unlink()
+            os.replace(Path(tmp) / "Sub P2.txt", Path(tmp) / "Sub Midbass P2.txt")
+            text = (Path(tmp) / "Sub Midbass P2.txt").read_text().replace("Measurement: Sub P2",
+                                                                          "Measurement: Sub Midbass P2")
+            (Path(tmp) / "Sub Midbass P2.txt").write_text(text)
+            again = planner.next_steps([tmp], dsp_rate=96000.0)
+            self.assertEqual(self.commands(again, "bass-optimize"), [])
+            self.assertTrue(all("Sub Midbass" not in b["why"] for b in again["blocked"]))
+
+    # ---------------------------------------------------------------- the rest of the list
+    def test_the_confirmed_rate_is_written_into_every_command_that_takes_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = write_tune(Path(tmp) / "car.afpx", self.TWO_WAY)
+            asked = planner.next_steps([str(REAL)], afpx_path=tune)
+            self.assertTrue(any("<confirmed rate>" in row["command"] for row in asked["run"]))
+            self.assertNotIn("--dsp-rate", self.commands(asked, "propose")[0])
+            filled = planner.next_steps([str(REAL)], afpx_path=tune, dsp_rate=48000.0)
+        self.assertFalse(any("<confirmed rate>" in row["command"] for row in filled["run"]))
+        for name in ("propose", "refine", "acoustic-xo"):
+            self.assertTrue(all("--dsp-rate 48000" in c for c in self.commands(filled, name)), name)
+        self.assertIn("--dsp-rate 48000", [c for c in self.commands(filled, "lr-match") if "image" in c][0])
+        self.assertEqual(len(asked["run"]), len(filled["run"]))
+
+    def test_the_answer_says_what_to_do_with_the_list(self):
+        order = planner.next_steps([str(REAL)])["order"]
+        self.assertIn("placeholder", order[0])
+        self.assertTrue(any("Tune order" in s for s in order))
+        text = " ".join(order)
+        for tool in ("shelf_check", "bass_balance", "acoustic-xo", "lr-match", "bass-optimize", "mmm-align",
+                     "propose", "verify", "finish"):
+            self.assertIn(tool, text)
+        self.assertLess(text.index("acoustic-xo"), text.index("bass-optimize"))      # driver-local EQ first
+        self.assertLess(text.index("bass-optimize"), text.index("system tone"))      # system tone last
+        self.assertTrue(any("bass3" in n for n in planner.plan(["tone", "bass"])["notes"]))
+        self.assertFalse(any("bass3" in n for n in planner.plan(["bass3"])["notes"]))
+
+    def test_finish_is_given_the_sub_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.session(tmp, ("System Sum", "Sub", "Midbass Both", "Sub Midbass Both"))
+            words = self.words(self.commands(planner.next_steps([tmp]), "finish")[0])
+            self.assertEqual(Path(words[words.index("--sub") + 1]).stem, "Sub")
+            (Path(tmp) / "Sub.txt").unlink()
+            self.assertNotIn("--sub", self.words(self.commands(planner.next_steps([tmp]), "finish")[0]))
+
+    # ---------------------------------------------------------------- propose
+    REAL_PROPOSE = ("propose", "--measurement", str(REAL / "System Sum.txt"), "--capture", "mmm", "--target",
+                    "default", "--dsp-rate", "96000", "--cancel-check", str(REAL / "Front Left Mid.txt"),
+                    str(REAL / "Front Right Mid.txt"), str(REAL / "Both Mids.txt"))
+
+    def test_the_propose_command_previews_the_peq_that_would_follow_the_shelf(self):
+        plain = pipeline.propose(parse(*self.REAL_PROPOSE))
+        self.assertNotIn("then_peq", plain["shelf_check"])          # the function itself is unchanged
+        report = pipeline.propose_cmd(parse(*self.REAL_PROPOSE))
+        self.assertEqual(report["proposal"], plain["proposal"])     # ... and so is the proposal
+        self.assertNotIn("preview_only", report["proposal"])
+        then = report["shelf_check"]["then_peq"]
+        self.assertTrue(then["preview_only"] and then["bands"])
+        error = then["target_error_db"]
+        self.assertEqual(error["peq_alone"], report["prediction"]["score_after_db"])
+        self.assertAlmostEqual(error["now"], report["prediction"]["score_before_db"], delta=0.005)
+        self.assertAlmostEqual(error["shelf_alone"], report["shelf_check"]["score_db"]["with_shelf"], delta=0.005)
+        self.assertLess(error["shelf_then_peq"], error["shelf_alone"])
+        self.assertAlmostEqual(then["gain_over_peq_alone_db"], error["peq_alone"] - error["shelf_then_peq"],
+                               delta=0.001)
+        self.assertGreaterEqual(then["gain_over_peq_alone_db"], pipeline.SHELF_ROUTE_MIN_GAIN_DB)
+        self.assertEqual(then["route"], "shelf_first")
+        notes = [n for n in report["notes"] if n.startswith("top end: one high shelf")]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Shelf first is the better route", notes[0])
+        self.assertIn("not for writing", notes[0])
+        self.assertNotIn("--shelf-first previews", notes[0])
+        # the same finding where the bands alone do as well: the shelf is offered, not urged
+        even = dict(then, route="peq_alone")
+        self.assertIn("The shelf is optional here", pipeline._shelf_note(report["shelf_check"], even))
+
+    def test_no_shelf_no_preview_and_an_asked_for_preview_is_not_nested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "System Sum.txt"
+            write_mmm(path, on_target([(636.0, 5.0, 6.0)], seed=3))
+            args = ("propose", "--measurement", str(path), "--capture", "mmm", "--target", "default",
+                    "--dsp-rate", "96000")
+            report = pipeline.propose_cmd(parse(*args))
+            self.assertEqual(report["shelf_check"]["verdict"], "not_needed")
+            self.assertNotIn("then_peq", report["shelf_check"])
+            hot = Path(tmp) / "Hot Sum.txt"
+            write_mmm(hot, on_target([(636.0, 5.0, 6.0)], seed=3) + tunelib.high_shelf_db(EXPORT_F, 7000.0, 0.7, 5.0))
+            asked = pipeline.propose_cmd(parse(*(args[:2] + (str(hot),) + args[3:] + ("--shelf-first",))))
+            self.assertTrue(asked["proposal"]["preview_only"])
+            self.assertNotIn("then_peq", asked["shelf_check"])
+
+    def test_the_command_line_runs_what_next_prints(self):
+        def cli(*argv):
+            run = subprocess.run([sys.executable, str(SCRIPTS / "pipeline.py"), *argv], text=True,
+                                 capture_output=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return __import__("json").loads(run.stdout)
+        report = cli("next", "--captures", str(REAL), "--dsp-rate", "96000")
+        self.assertIn("order", report)
+        ran = cli(*self.words(self.commands(report, "propose")[0])[1:])
+        self.assertEqual(ran["meta"]["dsp_sample_rate_hz"], 96000.0)
+        self.assertIn("then_peq", ran["shelf_check"])
+        image = cli(*self.words([c for c in self.commands(report, "lr-match") if "--mode image" in c][0])[1:])
+        self.assertEqual(image["mode"], "image")
+        self.assertFalse(any("no --dsp-rate" in n for n in image["notes"]))
 
 
 if __name__ == "__main__":

@@ -242,7 +242,12 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
             'junctions': juncs,
             'notes': ['name each capture exactly as listed: the audit and `next` read the names',
                       'nothing here changes the tune; delays and bypasses are set by hand in '
-                      'PC-Tool and set back']}
+                      'PC-Tool and set back'] +
+                     ([] if 'bass3' in goals else
+                      ['optional, by name only: --goal bass3 adds %d timed sweeps (the sub and each midbass '
+                       'alone at %d fixed mic positions) for bass-optimize, which solves the three '
+                       'together -- offer it when the bass is the complaint'
+                       % (3 * BASS3_POSITIONS, BASS3_POSITIONS)])}
 
 
 def capture_plan_cmd(args):
@@ -259,6 +264,97 @@ _PEAK = re.compile(r'\bpeak\b', re.I)
 _T1 = re.compile(r'\bT1\s*([\d.]+)\s*ms\b', re.I)
 _ROAD = re.compile(r'\b(road|driving|cruise|cruising)\b', re.I)
 _CH = re.compile(r'\bch(\d+)\b', re.I)
+_POS = re.compile(r'\bP(\d+)\b', re.I)
+_OTHER_DRIVER = re.compile(r'\b(mid|mids|midbass|midbasses|midrange|woofers?|doors?|tweeters?|front)\b', re.I)
+
+# A left/right pair of one driver group is compared inside the passband both
+# share: this far inside each -20 dB edge that is a crossover skirt (at or
+# inside the crossover point for 24 dB/oct and steeper), and never above
+# PAIR_BAND_TOP_HZ. Left to its default band, lr-match read the midranges'
+# stopband on the 2026-07-14 solos and put the trim on the other side.
+PAIR_BAND_INSET_OCT = 1.0
+PAIR_BAND_TOP_HZ = 16000.0
+IMAGE_BAND_MIN_OCT = 2.0       # image mode reads each side against its own trend: it needs this much band
+# afpx.infer_role names for each capture-name driver
+_TUNE_ROLES = {'sub': ('sub',), 'tweeter': ('tweeter',), 'midbass': ('midbass/mid',),
+               'mid': ('midbass/mid', 'midrange')}
+# What to do with the list, for a session that is handed captures and no
+# instructions. The order is the methodology's ("Tune order", "MMM-first
+# tuning"); the commands only supply the findings.
+ORDER = ('run every command in `run` that has no <placeholder>; fill a placeholder only with what the '
+         'user confirmed (the DSP rate: pass --dsp-rate to `next` and it is filled in; a channel: ask)',
+         'then act on what they report in this order, skipping a step with nothing to change, '
+         're-capturing after each write (methodology.md, "Tune order"):',
+         '1. levels and each driver alone (these may share one file): the top-end shelf or tweeter trim '
+         '(propose: shelf_check) and the bass level (bass_balance); acoustic-xo skirt cuts; lr-match cuts',
+         '2. timing, never in a file with EQ: bass-optimize or mmm-align (delay, polarity, all-pass)',
+         '3. system tone, last: the bands propose gives on a capture made AFTER steps 1 and 2 (refine once '
+         'the tune holds PEQ), then verify and finish. Bands proposed before a step 1 or 2 change were '
+         'fitted to a response that change replaces: show them as a preview, do not write them')
+
+
+def _timed_sweep(cap):
+    """A sweep measurement: REW's Format line says so, or -- an export without
+    one, as rew_api.py writes -- the header states a timing reference, which
+    an RTA capture never has."""
+    kind = (cap['rew']['format'] or {}).get('kind')
+    return kind == 'sweep' or (kind is None and cap['header'].get('timing_reference') is True)
+
+
+def _head_centre(cap):
+    """A sweep with no position number, or position 1 (capture-plan's head centre)."""
+    m = _POS.search(cap['name'])
+    return not m or int(m.group(1)) == 1
+
+
+def _pair_band(a, b):
+    """(lo, hi) Hz where a left/right pair of one driver group plays at full
+    level, or None for whole sides (no passband: the command's own band)."""
+    if not (a['passband'] and b['passband']):
+        return None
+    lo, hi = max(a['passband'][0], b['passband'][0]), min(a['passband'][1], b['passband'][1])
+    first = max(float(a['freqs'][0]), float(b['freqs'][0]))
+    last = min(float(a['freqs'][-1]), float(b['freqs'][-1]))
+    inset = 2.0 ** PAIR_BAND_INSET_OCT
+    # an edge at the end of the data is the end of the measurement, not a skirt
+    lo_in = lo if lo <= first * 1.01 else lo * inset
+    hi_in = min(hi if hi >= last * 0.99 else hi / inset, PAIR_BAND_TOP_HZ)
+    if hi_in <= lo_in:                      # under two octaves of passband: compare all of it
+        lo_in, hi_in = lo, min(hi, PAIR_BAND_TOP_HZ)
+    return (lo_in, hi_in) if hi_in > lo_in else None
+
+
+def _has_section(chan):
+    return any(chan.get(k + '_hz') and chan.get(k + '_slope_db_oct') and 20.0 < float(chan[k + '_hz']) < 20000.0
+               for k in ('hp', 'lp'))
+
+
+def _tune_channel(chans, cap):
+    """The tune channel a driver solo was played through, when the tune leaves
+    no choice that matters: every channel that could be this driver has ONE
+    crossover, and the capture plays where that crossover passes. Returns
+    (index, how many channels share it) or None (the user names the channel)."""
+    role = cap['role']
+    cands = [c for c in chans or [] if c.get('inferred_role') in _TUNE_ROLES.get(role['driver'], ())]
+    xo = {(c.get('hp_hz'), c.get('hp_slope_db_oct'), c.get('lp_hz'), c.get('lp_slope_db_oct')) for c in cands}
+    if len(xo) != 1 or not _has_section(cands[0]):
+        return None
+    lo, hi = cap['passband']
+    hp, lp = cands[0].get('hp_hz'), cands[0].get('lp_hz')
+    if (hp and float(hp) >= hi) or (lp and float(lp) <= lo):
+        return None
+    pick = cands[1] if role['side'] == 'right' and len(cands) == 2 else cands[0]
+    return pick['index'], len(cands)
+
+
+def _shared_section(chans, role, kind):
+    """'HZ,SLOPE' of the one crossover section every channel of that role has, or None."""
+    found = {(c.get(kind + '_hz'), c.get(kind + '_slope_db_oct')) for c in chans or []
+             if c.get('inferred_role') == role}
+    if len(found) != 1:
+        return None
+    hz, slope = next(iter(found))
+    return '%g,%g' % (hz, slope) if hz and slope and 20.0 < float(hz) < 20000.0 else None
 
 
 def _expand_inputs(paths):
@@ -304,7 +400,10 @@ def _spec_by_name(caps):
     return out
 
 
-def next_steps(paths, afpx_path=None, target='default'):
+def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
+    """dsp_rate: the CONFIRMED internal rate. It is written into every listed
+    command that takes one; without it the commands that cannot run without a
+    rate carry a <confirmed rate> placeholder."""
     files, wavs, logs, sheets = _expand_inputs(paths)
     if not files and not wavs and not logs and not sheets:
         raise ValueError('no captures found in %s' % ', '.join(paths))
@@ -321,8 +420,18 @@ def next_steps(paths, afpx_path=None, target='default'):
 
     def p(cap):
         return _q(show[cap['path']])
-    rta = [c for c in caps if (c['rew']['format'] or {}).get('kind') in ('rta', None)]
-    sweeps = [c for c in caps if (c['rew']['format'] or {}).get('kind') == 'sweep']
+    rate_opt = (' --dsp-rate %g' % dsp_rate) if dsp_rate else ''
+    chans = None
+    if afpx_path:
+        try:
+            import afpx
+            chans = afpx.channels(afpx.decode(afpx_path))
+        except Exception as exc:              # `next` only reads: an unreadable tune costs the channel hints
+            info.append('could not read %s (%s): channels and crossovers are left for you to fill in'
+                        % (afpx_path, exc))
+    sweeps = [c for c in caps if _timed_sweep(c)]
+    timed = {id(c) for c in sweeps}
+    rta = [c for c in caps if id(c) not in timed and (c['rew']['format'] or {}).get('kind') in ('rta', None)]
     peaks = [c for c in rta if _PEAK.search(c['name'])]
     plain = [c for c in rta if c not in peaks]
     ambient = [c for c in plain if c['role']['ambient'] and not _ROAD.search(c['name'])]
@@ -357,7 +466,9 @@ def next_steps(paths, afpx_path=None, target='default'):
                             'why': ', '.join(problems[base['name']])})
         common = '%s --target %s --capture mmm%s%s%s%s' % (source, target, amb_arg, floor_args, cancel, peak_arg)
         add('analyze ' + common, 'tone, bass balance and the cancellation map of the full system')
-        add('propose ' + common, 'a PEQ proposal from the same evidence (writes nothing)')
+        add('propose ' + common + rate_opt,
+            'a PEQ proposal from the same evidence (writes nothing). Its shelf_check says whether a '
+            'top-end shelf or a tweeter level trim comes first, with the PEQ that would follow the shelf')
         if afpx_path:
             add('refine --afpx %s --channels <channels> --dsp-rate <confirmed rate> %s'
                 % (_q(afpx_path), common), 'when the capture was made through a tune that already has PEQ')
@@ -378,8 +489,42 @@ def next_steps(paths, afpx_path=None, target='default'):
         add('coherence --a %s --b %s --together %s%s' % (p(a), p(b), p(both), floor),
             'where alignment can change the tone between these two, and where only EQ can')
         if a['role']['driver'] in ('full', None, 'mid', 'tweeter', 'midbass') and a['role']['side'] == 'left':
-            add('lr-match --left %s --right %s --target %s' % (p(a), p(b), target),
-                'left/right tonal match from the two halves')
+            pair = _pair_band(a, b)
+            band_arg = (' --band %.0f %.0f' % pair) if pair else ''
+            add('lr-match --left %s --right %s --target %s%s' % (p(a), p(b), target, band_arg),
+                'left/right tonal match from the two halves' +
+                (' (inside the passband the two share)' if pair else ''))
+            if pair is None or pair[1] >= pair[0] * 2.0 ** IMAGE_BAND_MIN_OCT:
+                confirm = [both] + [c for c in full[:1] if c not in (a, b, both)]
+                add('lr-match --mode image --left %s --right %s --target %s%s --confirm %s%s'
+                    % (p(a), p(b), target, band_arg, ' '.join(p(c) for c in confirm), rate_opt),
+                    'left/right balance band by band: cuts only, on the louder side where it has a peak '
+                    'of its own; %s confirm%s a cut narrower than Q 4. For this pair take these cuts '
+                    'when it proposes any, otherwise the target-mode ones above -- never both'
+                    % (' and '.join(c['name'] for c in confirm), 's' if len(confirm) == 1 else ''))
+    # each driver alone against the slope its crossover was chosen for
+    drivers = [c for c in solos if c['role']['stage'] in (None, 'EQ') and not _T1.search(c['name'])
+               and (_CH.search(c['name']) or c['role']['side'] in ('left', 'right')
+                    or c['role']['driver'] == 'sub' and c['role']['side'] is None
+                    and not _OTHER_DRIVER.search(c['name']))]
+    if drivers and afpx_path:
+        for c in drivers:
+            named = _CH.search(c['name'])           # capture-plan's "ch2 midbass EQ" says its channel
+            hit = None if named else _tune_channel(chans, c)
+            others = [o for o in solos if o is not c] + ambient[:1]
+            add('acoustic-xo --capture %s --afpx %s --channel %s --dsp-rate <confirmed rate>%s'
+                % (p(c), _q(afpx_path), int(named.group(1)) if named else hit[0] if hit else '<channel>',
+                   (' --floor ' + ' '.join(p(o) for o in others)) if others else ''),
+                "this driver's acoustic roll-off against the slope its crossover was chosen for; a skirt "
+                'above the slope gets a cuts-only proposal' +
+                (' (channel %d is read from the tune: %s; confirm it)'
+                 % (hit[0], 'the only channel with this driver\'s crossover' if hit[1] == 1 else
+                    '%s channels that could be this driver share one crossover, so the verdict does not '
+                    'depend on which it is' % ('both' if hit[1] == 2 else 'all %d' % hit[1])) if hit else ''))
+    elif drivers:
+        info.append('acoustic-xo checks each driver solo (%s) against the slope its crossover was chosen '
+                    'for: pass --afpx <the tune these captures were made through> to have it listed, or '
+                    'run it with --hp/--lp HZ,SLOPE' % ', '.join(c['name'] for c in drivers[:8]))
     t1 = [c for c in plain if _T1.search(c['name'])]
     for d in t1:
         base_name = _T1.sub('', d['name']).strip()
@@ -391,8 +536,8 @@ def next_steps(paths, afpx_path=None, target='default'):
         tau = float(_T1.search(d['name']).group(1))
         if together and sub and mb:
             hz = 250.0 / tau
-            add('mmm-align --a %s --b %s --together %s --together-delayed %s --tau1-ms %g --band %.0f %.0f'
-                % (p(sub), p(mb), p(together), p(d), tau, hz / 1.6, hz * 1.6),
+            add('mmm-align --a %s --b %s --together %s --together-delayed %s --tau1-ms %g --band %.0f %.0f%s'
+                % (p(sub), p(mb), p(together), p(d), tau, hz / 1.6, hz * 1.6, rate_opt),
                 'sub/midbass delay and polarity from the four captures (a prediction to confirm)')
         else:
             blocked.append({'what': 'mmm-align with %s' % d['name'],
@@ -424,8 +569,36 @@ def next_steps(paths, afpx_path=None, target='default'):
                 cmd += ' --floor ' + ' '.join(p(c) for c in solos[:4])
             add(cmd, 'the crossover and PEQ the DSP actually applied on %s' % label)
     if sweeps:
-        by_driver = {}
+        # the sub and both midbasses, one timed sweep each at every mic position ("Sub P1",
+        # "Left Mid P1", "Right Mid P1", ... as capture-plan --goal bass3 names them)
+        spots = {}
         for c in sweeps:
+            m, r = _POS.search(c['name']), c['role']
+            slot = ('sub' if r['driver'] == 'sub' and r['side'] is None and not _OTHER_DRIVER.search(c['name'])
+                    else r['side'] if r['driver'] in ('mid', 'midbass') and r['side'] in ('left', 'right')
+                    else None)
+            if m and slot:
+                spots.setdefault(int(m.group(1)), {})[slot] = c
+        whole = [n for n in sorted(spots) if len(spots[n]) == 3]
+        for n in sorted(spots):
+            if len(spots[n]) < 3:
+                blocked.append({'what': 'bass-optimize at mic position %d' % n,
+                                'why': 'needs the sub, the left midbass and the right midbass there ("Sub P%d", '
+                                       '"Left Mid P%d", "Right Mid P%d"): found only %s'
+                                       % (n, n, n, ', '.join(c['name'] for c in spots[n].values()))})
+        if whole:
+            lp, hp = _shared_section(chans, 'sub', 'lp'), _shared_section(chans, 'midbass/mid', 'hp')
+            add('bass-optimize --sub %s --left %s --right %s --dsp-rate <confirmed rate>%s'
+                % (' '.join(p(spots[n]['sub']) for n in whole), ' '.join(p(spots[n]['left']) for n in whole),
+                   ' '.join(p(spots[n]['right']) for n in whole),
+                   (' --sub-lp %s --mid-hp %s' % (lp, hp)) if lp and hp else ''),
+                'the sub and both midbasses solved together over %d mic position%s: polarity, then delay, '
+                'then one all-pass (a prediction to enter by hand and re-capture; no EQ)%s'
+                % (len(whole), '' if len(whole) == 1 else 's',
+                   '; the crossover corners are read from the tune, to score nearby ones as well'
+                   if lp and hp else ''))
+        by_driver = {}
+        for c in sorted(sweeps, key=_head_centre):  # position 1 (the head centre) wins: an image is read there
             by_driver.setdefault(c['role']['driver'], {})[c['role']['side']] = c
         for driver, sides in sorted(by_driver.items(), key=lambda kv: str(kv[0])):
             if 'left' in sides and 'right' in sides:
@@ -443,8 +616,12 @@ def next_steps(paths, afpx_path=None, target='default'):
     # finishing touches after the curve, from whatever this set holds
     lefts = [c for c in solos if c['role']['side'] == 'left' and c['role']['stage'] in (None, 'EQ')]
     rights = [c for c in solos if c['role']['side'] == 'right' and c['role']['stage'] in (None, 'EQ')]
-    sub_solo = next((c for c in plain if c['role']['driver'] == 'sub' and c['role']['side'] in (None, 'both')
-                     and c['role']['stage'] in (None, 'EQ') and not _T1.search(c['name'])), None)
+    subs = [c for c in plain if c['role']['driver'] == 'sub' and c['role']['side'] in (None, 'both')
+            and c['role']['stage'] in (None, 'EQ') and not _T1.search(c['name'])]
+    # the sub ALONE: "Sub Midbass Both" also reads as a sub by name, and its midbass would be
+    # reported as sub leakage
+    subs.sort(key=lambda c: (bool(_OTHER_DRIVER.search(c['name'])), c['role']['side'] is not None))
+    sub_solo = subs[0] if subs and not _OTHER_DRIVER.search(subs[0]['name']) else None
     bass_irs = [c for c in sweeps if c['role']['driver'] in ('sub', 'midbass')][:4]
     parts = []
     if full:
@@ -469,10 +646,13 @@ def next_steps(paths, afpx_path=None, target='default'):
         missing.append('a cancel-check set (left, right, both): summation coherence and boost evidence')
     if not ambient and not solos:
         missing.append('a moving ambient capture or band-limited solos: the noise floor')
+    if dsp_rate:
+        for row in run:
+            row['command'] = row['command'].replace('<confirmed rate>', '%g' % dsp_rate)
     return {'audit': {'table': report['table'],
                       'problems': [f['text'] for f in report['set']['flags'] if f['level'] == 'problem'] +
                                   ['%s: %s' % (n, ', '.join(c)) for n, c in problems.items() if c]},
-            'run': run, 'info': info, 'blocked': blocked,
+            'run': run, 'order': list(ORDER), 'info': info, 'blocked': blocked,
             'missing': missing + (['run `pipeline.py capture-plan` for a capture list that unlocks the '
                                    'rest'] if missing else []),
             'notes': ['commands are suggestions from the file names and headers: confirm the drivers, '
@@ -482,4 +662,4 @@ def next_steps(paths, afpx_path=None, target='default'):
 
 
 def next_cmd(args):
-    return next_steps(args.captures, args.afpx, args.target)
+    return next_steps(args.captures, args.afpx, args.target, getattr(args, 'dsp_rate', None))
