@@ -62,6 +62,7 @@ before correcting, and prefer doing less.**
 - [MMM-first tuning](#mmm-first-tuning-the-short-path-for-tone-bass-level-and-lr-balance)
 - [Single-run MMM intelligence](#single-run-mmm-intelligence-what-one-capture-set-can-still-tell-you)
   - [Capture audit](#capture-audit-read-what-every-capture-already-says)
+  - [From captures to a tune](#from-captures-to-a-tune-what-next-lists-and-the-order-to-act-on-it)
   - [The moving-mic noise floor](#the-moving-mic-noise-floor)
   - [Summation coherence](#summation-coherence-from-the-cancel-check-triple)
   - [Four-capture MMM alignment](#four-capture-mmm-alignment)
@@ -2070,7 +2071,9 @@ setups are not compared by accident.
   difference (aiming, placement, level). On the 2026-07-14 midbass solos
   target mode proposed 2 cuts and took the 1/6-octave mismatch from 3.40 to
   3.03 dB; image mode with the confirming captures proposed 3 and took it
-  from 3.45 to 2.75 dB.
+  from 3.45 to 2.75 dB. Those figures used a 150-2000 Hz band chosen by
+  hand, which reaches into the roll-off; inside the passband the pair shares
+  it is 2 cuts and 3.61 to 3.10 dB (§From captures to a tune).
 - *Bass selection.* `mmm-compare` defaults to `--objective balanced`: judge
   target error in the handover relative to `--reference-band 300 3000`, with
   guards against worse shape, new holes/humps and significant output loss.
@@ -2196,6 +2199,107 @@ SPL) and why. `analyze`, `propose` and `refine` record the same automatic
 capture profile (`capture.auto_profile`) and add a note when the captures
 they were given differ in any of those settings; only what the files cannot
 say is left to ask: the noise type, mic aim, engine state, seat and path.
+
+### From captures to a tune: what `next` lists, and the order to act on it
+
+`pipeline.py next --captures <everything> [--afpx <tune>] [--dsp-rate
+<confirmed rate>]` is the whole first step for a session that is handed
+captures and no instructions. It runs the audit above and lists every command
+the captures can feed, with arguments that run as printed. Since 1.33 it
+lists these by itself:
+
+- **Left/right, in both modes.** For each consistent left, right, both set:
+  `lr-match` in target mode, and in image mode with the pair together and the
+  full system as `--confirm`. A pair of one driver group is compared inside
+  the passband the two share: one octave inside each -20 dB edge that is a
+  crossover skirt, never above 16 kHz (`--band`). Whole sides keep the
+  command's 300-6000 Hz. Image mode is listed when that leaves two octaves.
+  What a driver pair says holds for that driver: `lr-match` reports
+  `meta.scope: driver_pair`, and the trim goes on that driver's channel on
+  the louder side, not on every channel of the side.
+  Use ONE set of cuts per pair: image mode's when it proposes any, otherwise
+  target mode's. Each set and its trim were sized on the response without
+  the other, so the two together are unchecked, and where they land on the
+  same peak they cut it twice. A set whose captures do not match (mixed
+  export smoothing, a playback level that moved) is not compared at all:
+  `blocked` says which of the two it was and what puts it right, and for
+  mixed smoothing that is a new export, not a new capture.
+- **Each driver alone.** With `--afpx`, `acoustic-xo` for every left or right
+  solo and for the sub alone, the session's other solos as `--floor`. The
+  channel is filled in when the capture's name carries it (`ch2 midbass EQ`)
+  or when every tune channel that could be that driver has one and the same
+  crossover, so the verdict does not depend on which of them it is. Otherwise
+  it is left as `<channel>` for the user to name.
+- **The sub and both midbasses.** Timed sweeps named `Sub P1`, `Left Mid P1`,
+  `Right Mid P1`, ... (`capture-plan --goal bass3`) become one `bass-optimize`
+  line over the mic positions that are complete; an incomplete position goes
+  under `blocked`. A sweep is known by REW's Format line or, in a `rew_api.py
+  export`, by its stated timing reference. It is never used as a moving-mic
+  solo, and an image is read from position 1 (the head centre).
+- **The shelf route.** When `propose` (the command) finds `shelf_first`, it
+  also fits the PEQ on the response as predicted with the shelf in place and
+  attaches it as `shelf_check.then_peq`, with the target error now, after the
+  PEQ alone, after the shelf alone and after the shelf then the PEQ. The two
+  routes are two candidates and are judged as any two are: the shelf costs a
+  filter and a capture session, so `route` is `shelf_first` only when
+  shelf-then-PEQ is predicted closer to the target than the PEQ alone by
+  more than the report's judging margin (`margin_db`: 0.5 dB, or twice the
+  measured repeatability when that is larger). Inside the margin the routes
+  tie, `route` is `peq_alone` and the shelf is optional: a broad bell near
+  the top of the band has done the shelf's job. Nothing in `then_peq` is
+  written; it shows what a second capture session is expected to buy.
+- **The rate.** `--dsp-rate` is written into every listed command that takes
+  one. Without it, a command that cannot run without a rate carries
+  `<confirmed rate>`. The rate is still the user's to confirm.
+
+`order`, in the same report, is the Tune order above applied to that list.
+Run every command without a placeholder, then act on the findings step by
+step, skipping a step with nothing to change and re-capturing after each
+write:
+
+1. **Levels and each driver alone**, which may share one file: the top end
+   as `shelf_check` rules it (a tweeter level trim, or the shelf when `route`
+   is `shelf_first`), the bass level (`bass_balance`), `acoustic-xo` skirt
+   cuts, `lr-match` cuts. One cut per peak: where two of these cut the same
+   driver at the same place, keep one.
+2. **Timing**, never in a file with EQ: `bass-optimize` or `mmm-align`.
+3. **System tone last**: `propose` on a capture made after steps 1 and 2
+   (`refine` once the tune holds PEQ), then `verify` and `finish`.
+
+Bands proposed before a step 1 or 2 change were fitted to a response that
+change replaces. Show them as a preview of step 3; write them only when
+steps 1 and 2 change nothing.
+
+Why a driver pair gets its own band. On the 2026-07-14 midrange solos the
+default 300-6000 Hz band takes in the stopband above 3 kHz: target mode put
+the trim on the LEFT (-1.15 dB) and a cut at 1437 Hz, in the roll-off. The
+level notes say the right is 1.0 dB A louder, and inside the shared passband
+(150-1399 Hz) both modes trim the right. The band also sets the trend image
+mode judges against. Run out to 2000 Hz by hand (1.32), image mode kept a
+third cut, left 809 Hz Q 8, as confirmed by 1.4 dB. With the band ending at
+1700 Hz the confirming captures show that peak by 0.9 dB, and at 1399 Hz by
+0.3 dB, under the 1.0 dB a narrow cut needs: the pair's level falls about
+3 dB between 1.4 and 1.7 kHz, and a trend taken across that fall sits lower.
+Inside the passband image mode proposes two cuts (left 155 Hz, right 645 Hz)
+and takes the 1/6-octave mismatch from 3.61 to 3.10 dB and the roughness of
+the sum from 2.19 to 1.89 dB; target mode proposes one (right 271 Hz) and
+takes its mismatch from 3.09 to 3.02 dB.
+
+What the shelf route came to on the same capture. As `next` prints it (five
+bands, the midranges as the cancel check), the PEQ alone is predicted to
+reach 1.53 dB and the shelf then the PEQ 1.40 dB: 0.13 dB apart, a tie, so
+the shelf is reported as optional. With eight bands allowed (the 1.32
+figures) it was 1.39 against 1.01 dB, still inside the margin. The route
+goes to the shelf where the band budget is short: two bands, two peaks and a
+top end 6 dB hot gave 1.29 dB for the PEQ alone and 0.30 dB with the shelf
+first.
+
+Limits. Names decide what is listed: a capture this cannot place is not
+used, and a guess at a channel is marked as one. The band rule, the
+two-octave minimum and the route margin are engineering choices, not
+audibility limits, and preferring image mode's cuts rests on one pair of
+solos. Every figure above is a prediction from magnitude captures; none has
+been confirmed by a re-capture or by ear.
 
 ### The moving-mic noise floor
 
@@ -2771,8 +2875,12 @@ or `not_needed`. On the 2026-07-14 capture the excess was 6-12 kHz while
 PEQ fit reached 1.01 dB instead of 1.39 where the cancel check let a boost in,
 and 1.93 instead of 1.97 with cuts only. `--shelf-first` shows that fit as a
 preview: its bands were fitted on a predicted response, the report is marked
-`preview_only` and `verify` refuses it. Write the shelf alone (tweeter
-channels, end shelf slot), re-capture, and run `propose` on the new capture.
+`preview_only` and `verify` refuses it. Since 1.33 the command attaches that
+preview itself and rules between the two routes (§From captures to a tune):
+only where the shelf route wins by more than the judging margin is the
+advice to write the shelf alone (tweeter channels, end shelf slot),
+re-capture, and run `propose` on the new capture. Both pairs of figures
+above are inside that margin, so on this capture the shelf is optional.
 
 ## Stopping is a valid, and often correct, outcome
 

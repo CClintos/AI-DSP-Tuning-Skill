@@ -285,8 +285,10 @@ ORDER = ('run every command in `run` that has no <placeholder>; fill a placehold
          'user confirmed (the DSP rate: pass --dsp-rate to `next` and it is filled in; a channel: ask)',
          'then act on what they report in this order, skipping a step with nothing to change, '
          're-capturing after each write (methodology.md, "Tune order"):',
-         '1. levels and each driver alone (these may share one file): the top-end shelf or tweeter trim '
-         '(propose: shelf_check) and the bass level (bass_balance); acoustic-xo skirt cuts; lr-match cuts',
+         '1. levels and each driver alone (these may share one file): the top end as propose rules it '
+         '(shelf_check: a tweeter level trim, or the shelf when shelf first is the better route) and the '
+         'bass level (bass_balance); acoustic-xo skirt cuts; lr-match cuts. One cut per peak: where two '
+         'of these cut the same driver at the same place, keep one',
          '2. timing, never in a file with EQ: bass-optimize or mmm-align (delay, polarity, all-pass)',
          '3. system tone, last: the bands propose gives on a capture made AFTER steps 1 and 2 (refine once '
          'the tune holds PEQ), then verify and finish. Bands proposed before a step 1 or 2 change were '
@@ -404,6 +406,8 @@ def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
     """dsp_rate: the CONFIRMED internal rate. It is written into every listed
     command that takes one; without it the commands that cannot run without a
     rate carry a <confirmed rate> placeholder."""
+    if dsp_rate is not None and not dsp_rate > 0:
+        raise ValueError('--dsp-rate is the confirmed internal DSP rate in Hz, for example 96000')
     files, wavs, logs, sheets = _expand_inputs(paths)
     if not files and not wavs and not logs and not sheets:
         raise ValueError('no captures found in %s' % ', '.join(paths))
@@ -448,8 +452,22 @@ def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
     triple_rows = [t for t in report['set']['triples'] if t.get('consistent') is not False]
     bad_triples = [t for t in report['set']['triples'] if t.get('consistent') is False]
     for t in bad_triples:
-        blocked.append({'what': 'cancel check %s' % ' / '.join(t['files']),
-                        'why': 'its captures do not share one playback level or export setting'})
+        why = []
+        if t.get('smoothing_mismatch'):
+            why.append('they were exported with different smoothing (%s): export the three again from REW '
+                       'with one smoothing setting, or hand over the saved .mdat session, which is read '
+                       'unsmoothed -- no new capture is needed' % ', '.join(t['smoothing_mismatch']))
+        off = [c for c in t.get('checks') or [] if c.get('consistent') is False]
+        if off:
+            why.append('the playback level was not held: together they read %+.1f dB against the sum of '
+                       'the two halves -- capture the three again without touching the volume'
+                       % off[0]['difference_db'])
+        first = by_name[t['files'][0]][0]['role']
+        matched = first['driver'] in ('full', None, 'mid', 'tweeter', 'midbass') and first['side'] == 'left'
+        blocked.append({'what': 'cancel check%s for %s' % (', coherence and lr-match' if matched else
+                                                           ' and coherence', ' / '.join(t['files'])),
+                        'why': '; '.join(why) or 'its captures do not share one playback level or export '
+                                                 'setting'})
     cancel = ''.join(' --cancel-check %s' % ' '.join(p(by_name[n][0]) for n in t['files'])
                      for t in triple_rows)
     if full:
@@ -493,14 +511,16 @@ def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
             band_arg = (' --band %.0f %.0f' % pair) if pair else ''
             add('lr-match --left %s --right %s --target %s%s' % (p(a), p(b), target, band_arg),
                 'left/right tonal match from the two halves' +
-                (' (inside the passband the two share)' if pair else ''))
+                (" (one driver pair, inside the passband the two share: its trim and cuts go on that "
+                 "driver's channels only)" if pair else ''))
             if pair is None or pair[1] >= pair[0] * 2.0 ** IMAGE_BAND_MIN_OCT:
                 confirm = [both] + [c for c in full[:1] if c not in (a, b, both)]
                 add('lr-match --mode image --left %s --right %s --target %s%s --confirm %s%s'
                     % (p(a), p(b), target, band_arg, ' '.join(p(c) for c in confirm), rate_opt),
                     'left/right balance band by band: cuts only, on the louder side where it has a peak '
-                    'of its own; %s confirm%s a cut narrower than Q 4. For this pair take these cuts '
-                    'when it proposes any, otherwise the target-mode ones above -- never both'
+                    'of its own; %s confirm%s a cut narrower than Q 4. One set of cuts per pair: these '
+                    'when it proposes any, otherwise the target-mode ones above -- never both (each set '
+                    'was sized without the other)'
                     % (' and '.join(c['name'] for c in confirm), 's' if len(confirm) == 1 else ''))
     # each driver alone against the slope its crossover was chosen for
     drivers = [c for c in solos if c['role']['stage'] in (None, 'EQ') and not _T1.search(c['name'])
@@ -520,7 +540,9 @@ def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
                 (' (channel %d is read from the tune: %s; confirm it)'
                  % (hit[0], 'the only channel with this driver\'s crossover' if hit[1] == 1 else
                     '%s channels that could be this driver share one crossover, so the verdict does not '
-                    'depend on which it is' % ('both' if hit[1] == 2 else 'all %d' % hit[1])) if hit else ''))
+                    'depend on which it is' % ('both' if hit[1] == 2 else 'all %d' % hit[1])) if hit else
+                 " (the channel is the one in the capture's name)" if named else
+                 ' (the tune leaves more than one answer for which channel this is: ask)'))
     elif drivers:
         info.append('acoustic-xo checks each driver solo (%s) against the slope its crossover was chosen '
                     'for: pass --afpx <the tune these captures were made through> to have it listed, or '

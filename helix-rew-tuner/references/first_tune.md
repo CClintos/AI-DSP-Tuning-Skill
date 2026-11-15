@@ -110,9 +110,10 @@ system capture alone cannot justify a driver's own EQ or a timing change. The
 has the details.
 
 Then hand the files, a folder or the whole `.mdat` to `pipeline.py next
---captures <them>`. It audits each capture from its own header (length,
-movement noise, mic clipping, smoothing, mixed settings, triples played at
-different levels) and lists the commands that apply, with arguments filled in.
+--captures <them> --afpx <the tune loaded during them>`. It audits each
+capture from its own header (length, movement noise, mic clipping, smoothing,
+mixed settings, triples played at different levels) and lists the commands
+that apply, with arguments filled in, and the order to act on what they find.
 
 **Ready when:** each capture is named, the tune loaded during it is known, the
 audit shows no problem that blocks it, and the ambient capture exists.
