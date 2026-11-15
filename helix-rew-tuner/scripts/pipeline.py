@@ -1172,8 +1172,11 @@ def _both_ends_note(bass, treble):
     return None
 
 
-def _shelf_note(check):
-    """The shelf-before-trim verdict, said plainly (tunelib.high_shelf_check)."""
+def _shelf_note(check, then=None):
+    """The shelf-before-trim verdict, said plainly (tunelib.high_shelf_check).
+    then: propose_cmd's preview of the PEQ that would follow the shelf -- with
+    it the note also says whether the shelf-first route is worth a capture
+    session."""
     if not check or check['verdict'] == 'not_needed':
         return None
     s = check['score_db']
@@ -1183,11 +1186,25 @@ def _shelf_note(check):
         versus = ('no tweeter level trim helps (1 dB of trim: %.2f dB)' % s['level_trim_of_1db']
                   if not trim.get('helps') else
                   'the best level trim, about %+.1f dB, reaches %.2f dB' % (trim['gain_db'], s['with_level_trim']))
-        return ('top end: one high shelf does more than a level trim -- %+.1f dB at %g Hz (Q %g) on the '
-                'channels that play above it (the tweeters, end shelf slot) takes the target error from '
-                '%.2f to %.2f dB; %s (modelled). Write the shelf alone, re-capture, then run propose '
-                'again; --shelf-first previews the PEQ on top of it'
-                % (hs['gain_db'], hs['f_hz'], hs['q'], s['now'], s['with_shelf'], versus))
+        found = ('top end: one high shelf does more than a level trim -- %+.1f dB at %g Hz (Q %g) on the '
+                 'channels that play above it (the tweeters, end shelf slot) takes the target error from '
+                 '%.2f to %.2f dB; %s (modelled). '
+                 % (hs['gain_db'], hs['f_hz'], hs['q'], s['now'], s['with_shelf'], versus))
+        if then is None:
+            return found + ('Write the shelf alone, re-capture, then run propose again; --shelf-first '
+                            'previews the PEQ on top of it')
+        e = then['target_error_db']
+        if then['route'] == 'shelf_first':
+            return found + ('Shelf first is the better route (predicted): the PEQ fitted after it reaches '
+                            '%.2f dB, against %.2f dB for the bands below without the shelf. Write the '
+                            'shelf alone, re-capture, then run propose again -- shelf_check.then_peq '
+                            'previews that PEQ and is not for writing'
+                            % (e['shelf_then_peq'], e['peq_alone']))
+        return found + ('The shelf is optional here (predicted): the PEQ fitted after it reaches %.2f dB, '
+                        'against %.2f dB for the bands below without it -- under %.1f dB apart, so the '
+                        'bands below do the same job without another capture session '
+                        '(shelf_check.then_peq is the preview, not for writing)'
+                        % (e['shelf_then_peq'], e['peq_alone'], SHELF_ROUTE_MIN_GAIN_DB))
     return ('top end: the whole range above about %s is high, so a tweeter LEVEL trim of about %+.1f dB '
             '(modelled) takes the target error from %.2f to %.2f dB and a shelf does no better: lower '
             'both tweeter channels equally (output trim), re-capture, then fit bells to what is left'
@@ -1918,6 +1935,59 @@ def propose(args):
                       'write only user-confirmed bands via pipeline.py plan/apply, '
                       'then re-measure'),
     }
+
+
+# Shelf first costs one more capture session. It is called the better route
+# only where shelf-then-PEQ is predicted this much closer to the target than
+# the PEQ alone: the floor mmm-compare already uses for a target-error
+# difference. An engineering floor, not an audibility limit.
+SHELF_ROUTE_MIN_GAIN_DB = 0.1
+
+
+def propose_cmd(args):
+    """`pipeline.py propose`: propose(), plus -- where its shelf check calls for
+    a shelf -- the PEQ that would follow that shelf, as shelf_check['then_peq'].
+
+    That second fit runs on the response as PREDICTED with the shelf in place,
+    so it is a preview and nothing in it may be written. It is there so the
+    choice between "the bands alone, now" and "the shelf, a re-capture, then
+    bands" comes with the predicted result of each, without anyone having to
+    know that --shelf-first exists. propose() itself is unchanged: the
+    benchmark and the held-out tests call it directly."""
+    report = propose(args)
+    check = report.get('shelf_check')
+    if not check or check['verdict'] != 'shelf_first' or getattr(args, 'shelf_first', False):
+        return report
+    try:
+        preview = propose(argparse.Namespace(**dict(vars(args), shelf_first=True)))
+    except ValueError as exc:
+        report['notes'].append('the PEQ that would follow the shelf could not be previewed: %s' % exc)
+        return report
+    if not preview['proposal'].get('preview_only'):
+        return report
+
+    def slim(rows):
+        return [{k: b[k] for k in ('f_hz', 'q', 'gain_db', 'kind') if k in b} for b in rows]
+    alone = report['prediction']['score_after_db']
+    after_shelf = preview['prediction']['score_after_db']
+    gain = round(alone - after_shelf, 3)
+    before = _shelf_note(check)
+    check['then_peq'] = {
+        'preview_only': True,
+        'bands': slim(preview['proposal']['bands']),
+        'needs_trial': slim(preview['proposal']['needs_trial']),
+        'target_error_db': {'now': check['score_db']['now'], 'peq_alone': alone,
+                            'shelf_alone': preview['prediction']['score_before_db'],
+                            'shelf_then_peq': after_shelf},
+        'gain_over_peq_alone_db': gain,
+        'route': 'shelf_first' if gain >= SHELF_ROUTE_MIN_GAIN_DB else 'peq_alone',
+    }
+    note = _shelf_note(check, check['then_peq'])
+    if before in report['notes']:
+        report['notes'][report['notes'].index(before)] = note
+    else:
+        report['notes'].append(note)
+    return report
 
 
 def source_audit(args):
@@ -3600,6 +3670,8 @@ def build_parser():
                     help='files, folders or .mdat files (WAV recordings and ab_log.json are picked up too)')
     nx.add_argument('--afpx', help='the tune the captures were made through')
     nx.add_argument('--target', default='default')
+    nx.add_argument('--dsp-rate', type=float,
+                    help='the CONFIRMED internal DSP rate: written into every listed command that takes one')
     nx.add_argument('--out')
 
     ca = sub.add_parser('capture-audit', help='what each capture can feed, read from its own header')
@@ -3895,7 +3967,7 @@ def _dispatch(args):
         import trust as trust_mod
         import stereo_refine
         import bassopt
-        report = {'analyze': analyze, 'propose': propose, 'source-audit': source_audit,
+        report = {'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
                   'imaging': imaging, 'junction': junction, 'probe': probe,
                   'refine': refine, 'ab-make': ab_make,
                   'ab-result': ab_result, 'mmm-compare': mmm_compare,
