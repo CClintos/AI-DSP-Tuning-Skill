@@ -1968,8 +1968,10 @@ def propose_cmd(args):
         return report
     try:
         preview = propose(argparse.Namespace(**dict(vars(args), shelf_first=True)))
-    except ValueError as exc:
-        report['notes'].append('the PEQ that would follow the shelf could not be previewed: %s' % exc)
+    except (ValueError, ArithmeticError, LookupError) as exc:
+        # the preview is advice on top of a proposal that already stands: its failure must not cost the report
+        report['notes'].append('the PEQ that would follow the shelf could not be previewed (%s: %s)'
+                               % (type(exc).__name__, exc))
         return report
     if not preview['proposal'].get('preview_only'):
         return report

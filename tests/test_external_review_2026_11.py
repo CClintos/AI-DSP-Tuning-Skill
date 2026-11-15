@@ -1266,6 +1266,23 @@ class AutomaticFlowTest(unittest.TestCase):
             self.assertTrue(asked["proposal"]["preview_only"])
             self.assertNotIn("then_peq", asked["shelf_check"])
 
+    def test_a_preview_that_cannot_be_fitted_leaves_the_proposal_standing(self):
+        plain = pipeline.propose(parse(*self.REAL_PROPOSE))
+        real = pipeline.propose
+
+        def refuses_the_preview(args):
+            if getattr(args, "shelf_first", False):
+                raise ValueError("tilt too steep with the shelf in place")
+            return real(args)
+        pipeline.propose = refuses_the_preview
+        try:
+            report = pipeline.propose_cmd(parse(*self.REAL_PROPOSE))
+        finally:
+            pipeline.propose = real
+        self.assertEqual(report["proposal"], plain["proposal"])
+        self.assertNotIn("then_peq", report["shelf_check"])
+        self.assertTrue(any("could not be previewed (ValueError: tilt too steep" in n for n in report["notes"]))
+
     def test_the_command_line_runs_what_next_prints(self):
         def cli(*argv):
             run = subprocess.run([sys.executable, str(SCRIPTS / "pipeline.py"), *argv], text=True,
