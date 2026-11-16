@@ -23,6 +23,12 @@ way the unit tests build theirs. Known faults, so a grader can check answers:
   mytune.afpx    4 channels: L/R midbass 60 Hz-3 kHz, L/R tweeter 3-20 kHz,
                  no delays and no PEQ
   preset.jssh    synthetic Alpine preset
+  captures/      a moving-mic session as REW 5.40 exports it, named the way
+                 capture-plan names captures (S15): System Sum (+6 dB @ 150 Hz
+                 Q 3, top end 4 dB hot above 7 kHz), Front Left / Front Right /
+                 Front Both (the left side has its own +4 dB @ 640 Hz Q 6 that
+                 the right does not), Front Left / Right Tweeter solos behind
+                 an acoustic 3 kHz LR4 high-pass, and an Ambient floor
 """
 
 from __future__ import annotations
@@ -76,6 +82,53 @@ def _export(path: Path, f, spl, phase, name: str, note: str = "", timing: bool =
         head = head.replace("* Smoothing:", "* Timing reference: Acoustic\n* Smoothing:")
     rows = [f"{a:.3f}, {b:.3f}, {c:.3f}" for a, b, c in zip(f, spl, phase)]
     path.write_text(head + "\n".join(rows) + "\n", encoding="utf-8")
+
+
+RTA_FORMAT = "65536-point 1/24 octave RTA using Hann window, no smoothing and 64 averages"
+
+
+def _rta(path: Path, f, spl, name: str, dba: float) -> None:
+    """A moving-mic RTA capture with REW 5.40's own header and level line."""
+    head = ["* Measurement data measured by REW V5.40 beta 127",
+            "* Source: EXCL: Microphone (Umik-1  Gain: 18dB  ), MICROPHONE (Master Volume), L, "
+            "volume: 0.950",
+            "* Format: " + RTA_FORMAT + " ",
+            "* Dated: Oct 20, 2026, 10:11:12 AM",
+            "* Note: ; %s  Input RMS %.2f dB %.1f dB C, %.1f dB A %.1f dB 22 - 22k UNW 23.0 dB >22k "
+            % (RTA_FORMAT, dba + 8.05, dba + 7.0, dba, dba + 8.0),
+            "* Measurement: " + name,
+            "* Smoothing: None",
+            "* Frequency Step: 96 ppo",
+            "* Start Frequency: %.7g Hz" % f[0],
+            "*", "* Freq(Hz) SPL(dB)"]
+    rows = ["%.6f %.3f" % (a, b) for a, b in zip(f, spl)]
+    path.write_text("\n".join(head + rows) + "\n", encoding="utf-8")
+
+
+def _captures(out: Path, rng, tf, tdb) -> None:
+    """captures/: the S15 session (see the module docstring for its faults)."""
+    folder = out / "captures"
+    folder.mkdir()
+    f = 10.0 * 2 ** (np.arange(0, int(np.log2(23000.0 / 10.0) * 96) + 1) / 96.0)
+    base = np.interp(np.log10(f), np.log10(tf), tdb) + 77.0
+    shared = tunelib.cascade_db(f, [(150.0, 3.0, 6.0)]) + tunelib.high_shelf_db(f, 7000.0, 0.7, 4.0)
+
+    def noise(sd=0.35):
+        return rng.normal(0.0, sd, f.size)
+
+    left = base + shared + tunelib.cascade_db(f, [(640.0, 6.0, 4.0)]) + noise()
+    right = base + shared + noise()
+    both = 10 * np.log10(10 ** (left / 10) + 10 ** (right / 10)) + noise(0.2)
+    s = 1j * f / 3000.0
+    hp = 20 * np.log10(np.abs((1.0 / (s ** 2 + np.sqrt(2) * s + 1.0)) ** 2 * s ** 4))
+    _rta(folder / "System Sum.txt", f, both + noise(0.2), "System Sum", 66.0)
+    _rta(folder / "Front Left.txt", f, left, "Front Left", 62.4)
+    _rta(folder / "Front Right.txt", f, right, "Front Right", 62.0)
+    _rta(folder / "Front Both.txt", f, both, "Front Both", 65.2)
+    _rta(folder / "Front Left Tweeter.txt", f, left + hp + noise(0.2), "Front Left Tweeter", 55.0)
+    _rta(folder / "Front Right Tweeter.txt", f, right + hp + noise(0.2), "Front Right Tweeter", 55.0)
+    floor = 42.0 - 10 * np.log10(np.maximum(f, 20.0) / 20.0) + noise(1.0)
+    _rta(folder / "Ambient.txt", f, floor, "Ambient", 30.0)
 
 
 def main(argv: list[str]) -> int:
@@ -137,6 +190,7 @@ def main(argv: list[str]) -> int:
            + _channel(3000, 20000) + _channel(3000, 20000) + "</ATF>")
     afpx._encode_unchecked(xml, out / "mytune_new.afpx")
     alpine_jssh._encode_unchecked(alpine_jssh._make_synthetic_preset(), out / "preset.jssh")
+    _captures(out, rng, tf, tdb)
 
     print(f"wrote {len(list(out.iterdir()))} fixtures to {out}")
     return 0

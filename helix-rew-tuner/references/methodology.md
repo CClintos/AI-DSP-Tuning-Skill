@@ -2247,7 +2247,20 @@ lists these by itself:
   measured repeatability when that is larger). Inside the margin the routes
   tie, `route` is `peq_alone` and the shelf is optional: a broad bell near
   the top of the band has done the shelf's job. Nothing in `then_peq` is
-  written; it shows what a second capture session is expected to buy.
+  written; it shows what a second capture session is expected to buy. Once
+  the shelf alone is written and re-captured, `verify --report <that report>
+  --written shelf` checks it landed. A shelf is judged where it acts (every
+  frequency it moves by at least half its gain, up to the top of the
+  capture), not in the narrow window around a bell's centre.
+- **The band budget.** Given the tune, `next` lists the proposal with
+  `--slots-from`: a band goes on every channel whose crossover passes its
+  frequency, and the proposal is refitted with fewer bands until each of
+  those channels has a free PEQ slot for every band it plays. It is never
+  given more bands than `--max-bands` (5): on the 2026-07-14 capture eight
+  bands were predicted 0.14 dB closer than five, a tie inside the 0.5 dB
+  margin. Where a channel with no free slot plays a band, fewer bands do not
+  help: the proposal stands and `slot_check` says it cannot be written as it
+  is (free slots, or use `refine`, which re-fits the bands already there).
 - **The rate.** `--dsp-rate` is written into every listed command that takes
   one. Without it, a command that cannot run without a rate carries
   `<confirmed rate>`. The rate is still the user's to confirm.

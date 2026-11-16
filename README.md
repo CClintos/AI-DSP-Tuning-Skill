@@ -133,7 +133,7 @@ The full Helix filter set, each used for what it's good at:
 ## Install
 
 `SKILL.md`'s frontmatter carries a `metadata.version` field (currently
-`1.33.0`) so you can tell whether an already-installed copy is current — open
+`1.34.0`) so you can tell whether an already-installed copy is current — open
 your installed `SKILL.md` and compare its version against this repo's; if
 it's older, redownload/re-copy per below. There's no auto-update; this skill
 has no persistent connection back to GitHub once installed.
@@ -204,7 +204,8 @@ captures. Afterwards, point the agent at the files or the session `.mdat`
 (`pipeline.py next --captures <folder>`): it audits them and runs what they
 support, in the order a tune is built. From 1.33.0 that covers left/right
 matching, each driver against its crossover when you hand over the tune as
-well, and the sub with both midbasses when the timed sweeps exist. Short captures, mic-handling noise and mixed settings were the commonest
+well, and the sub with both midbasses when the timed sweeps exist. From
+1.34.0 the EQ it proposes fits the PEQ slots your tune has free. Short captures, mic-handling noise and mixed settings were the commonest
 problems in real sessions, and the plan prevents them.
 
 ## Exporting your measurements from REW

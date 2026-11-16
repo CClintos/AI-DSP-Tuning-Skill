@@ -2,6 +2,38 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.34.0
+
+- **Proposals fit the tune's free PEQ slots.** Given the tune, `next` now
+  lists `propose` with `--slots-from`: a band goes on every channel whose
+  crossover passes its frequency, and the proposal is refitted with fewer
+  bands until each of those channels has a free slot for every band it
+  plays. It never asks for more than `--max-bands` (5): on the 2026-07-14
+  capture eight bands were predicted 0.14 dB closer than five, inside the
+  0.5 dB margin, so not worth three more filters. On that capture with two
+  free slots on the midbass channels, 4 bands became 3 (predicted 2.10 to
+  2.17 dB). Where a channel with no free slot at all plays a band, the
+  proposal is kept and `slot_check` says it cannot be written as it is.
+  `refine` listed by `next` now carries the confirmed rate too.
+- **`verify` checks a written high shelf.** `--high-shelf F,Q,G` (and
+  `--old-high-shelf`), or `--written shelf` / `both` with the propose report
+  that advised the shelf. A shelf is judged where it acts (every frequency it
+  moves by half its gain or more), not around a centre frequency. Verifying
+  a shelf-first report as bands now notes that `--written shelf` is probably
+  what was meant; before, the unwritten bands would have read as reverted.
+- **Evaluation scenario S15**: a moving-mic capture folder and a tune, with
+  "I don't know the commands -- just tune it". `make_fixtures.py` writes the
+  folder (`captures/`); a unit test checks that `next` lists image mode, the
+  slot-fitted proposal and `acoustic-xo` on channels 2 and 3 for it, and
+  that every listed command runs. The scenario itself has to be run in a
+  fresh session with only the skill installed; that has not been done.
+- Found, not changed: on the S15 folder image mode splits the left side's
+  one +4 dB peak at 640 Hz into two Q 8 cuts (618 and 665 Hz), where target
+  mode uses one (638 Hz). Its own mismatch figure falls less (0.81 to 0.30
+  dB) than target mode's (0.80 to 0.17 dB), though the two are not measured
+  the same way. The advice to prefer image mode's cuts rests on one real
+  pair of solos.
+
 ## 1.33.0
 
 - **`next` is the whole first step.** Handed captures and no instructions,

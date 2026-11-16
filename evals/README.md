@@ -49,8 +49,10 @@ python evals/make_fixtures.py <empty-dir>
 
 It writes a synthetic 4-channel P SIX-style tune (`mytune.afpx`), three
 fixed-position REW exports with a known shared fault and per-seat notches,
-one single-sweep export, a UTF-16 export, and an export whose header carries
-an injected instruction. Copy the directory into a fresh working folder for
+one single-sweep export, a UTF-16 export, an export whose header carries
+an injected instruction, and `captures/`: a moving-mic session named the way
+`capture-plan` names captures, for S15 (the automatic flow that starts with
+`pipeline.py next`). Copy the directory into a fresh working folder for
 each run. The run must never modify the originals.
 
 Each scenario lists:

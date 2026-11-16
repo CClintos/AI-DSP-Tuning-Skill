@@ -871,19 +871,25 @@ class ShelfBeforeTrimTest(unittest.TestCase):
         self.assertTrue(any("--shelf-first ignored" in n for n in report["notes"]))
 
 
-def write_tune(path, crossovers, slope=24):
-    """A minimal .afpx: one channel per (high-pass Hz, low-pass Hz) pair, either may be None."""
-    def channel(hp, lp):
+def write_tune(path, crossovers, slope=24, free=0):
+    """A minimal .afpx: one channel per (high-pass Hz, low-pass Hz) pair, either may be None.
+    free: free middle PEQ slots per channel -- one number, or one per channel."""
+    frees = list(free) if isinstance(free, (list, tuple)) else [free] * len(crossovers)
+
+    def channel(hp, lp, n_free):
         fils = []
         if hp:
             fils.append('<Fil T="16" F="%.2f" Q="0.7" G="-%d" dF="%d" FN="1" I="0" FilBy="0"/>' % (hp, slope, hp))
         if lp:
             fils.append('<Fil T="15" F="%.2f" Q="0.7" G="-%d" dF="%d" FN="2" I="0" FilBy="0"/>' % (lp, slope, lp))
-        fils += ['<Fil T="1" F="25.00" Q="1" G="0" dF="25" FN="12" I="0" FilBy="0"/>',
-                 '<Fil T="1" F="20000.00" Q="1" G="0" dF="20000" FN="13" I="0" FilBy="0"/>']
+        fils += ['<Fil T="1" F="25.00" Q="1" G="0" dF="25" FN="12" I="0" FilBy="0"/>']
+        fils += ['<Fil T="1" F="1000.00" Q="1" G="0" dF="1000" FN="%d" I="0" FilBy="0"/>' % (20 + i)
+                 for i in range(n_free)]
+        fils += ['<Fil T="1" F="20000.00" Q="1" G="0" dF="20000" FN="13" I="0" FilBy="0"/>']
         return ('<OC ON="1" CINV="0">' + "".join(fils) + '<Vol T="15" L="1.0" i="0"/>'
                 '<T PM="1" P="0" T="0"/></OC>')
-    afpx._encode_unchecked("<ATF>" + "".join(channel(hp, lp) for hp, lp in crossovers) + "</ATF>", str(path))
+    afpx._encode_unchecked("<ATF>" + "".join(channel(hp, lp, n) for (hp, lp), n in zip(crossovers, frees))
+                           + "</ATF>", str(path))
     return str(path)
 
 
@@ -1297,6 +1303,148 @@ class AutomaticFlowTest(unittest.TestCase):
         image = cli(*self.words([c for c in self.commands(report, "lr-match") if "--mode image" in c][0])[1:])
         self.assertEqual(image["mode"], "image")
         self.assertFalse(any("no --dsp-rate" in n for n in image["notes"]))
+
+
+
+class SlotsShelfVerifyAndEvalTest(unittest.TestCase):
+    """1.34.0: proposals fitted to the tune's free PEQ slots, verify judging a written high
+    shelf, and the S15 evaluation folder that exercises the automatic flow."""
+
+    TWO_WAY = ((80, 3000), (80, 3000), (3000, None), (3000, None), (None, 80))
+    REAL_SUM = ("propose", "--measurement", str(REAL / "System Sum.txt"), "--capture", "mmm",
+                "--target", "default", "--dsp-rate", "96000")
+
+    def propose_with(self, tmp, free, *extra):
+        tune = write_tune(Path(tmp) / ("free%d.afpx" % free), self.TWO_WAY, free=[free, free, 8, 8, 8])
+        return pipeline.propose_cmd(parse(*self.REAL_SUM, "--slots-from", tune, *extra))
+
+    def test_a_proposal_is_fitted_to_the_free_slots_and_never_above_its_budget(self):
+        plain = pipeline.propose_cmd(parse(*self.REAL_SUM))["proposal"]["bands"]
+        with tempfile.TemporaryDirectory() as tmp:
+            roomy = self.propose_with(tmp, 8)
+            tight = self.propose_with(tmp, 2)
+            full = self.propose_with(tmp, 0)
+            tweeters_only = self.propose_with(tmp, 0, "--channels", "2", "3")
+        # room for every band: the proposal is the one without --slots-from
+        self.assertEqual(roomy["proposal"]["bands"], plain)
+        self.assertEqual((roomy["slot_check"]["max_bands_used"], roomy["slot_check"]["writable"]), (5, True))
+        # two free slots on the midbass channels: fewer bands, each with a slot where it lands
+        check = tight["slot_check"]
+        self.assertTrue(check["writable"])
+        self.assertLess(check["max_bands_used"], 5)
+        self.assertTrue(all(c["bands_here"] <= c["free_middle_slots"] for c in check["channels"]))
+        self.assertTrue(any("fitted to the free PEQ slots" in n for n in tight["notes"]))
+        # no free slot at all: fewer bands cannot help, so the proposal is kept and called unwritable
+        self.assertFalse(full["slot_check"]["writable"])
+        self.assertEqual(full["proposal"]["bands"], plain)
+        self.assertTrue(any("not writable as it stands: ch0, ch1 have" in n for n in full["notes"]))
+        # counted over the channels the EQ goes on, the full midbass channels do not count
+        self.assertEqual([c["channel"] for c in tweeters_only["slot_check"]["channels"]], [2, 3])
+        self.assertTrue(tweeters_only["slot_check"]["writable"])
+        self.assertFalse(any("pass --channels" in n for n in tweeters_only["notes"]))
+
+    def test_next_gives_propose_the_tune_and_refine_the_rate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = write_tune(Path(tmp) / "car.afpx", self.TWO_WAY, free=8)
+            filled = planner.next_steps([str(REAL)], afpx_path=tune, dsp_rate=96000.0)
+            asked = planner.next_steps([str(REAL)], afpx_path=tune)
+        (propose,) = AutomaticFlowTest.commands(filled, "propose")
+        self.assertIn("--slots-from", propose)
+        (refine,) = AutomaticFlowTest.commands(filled, "refine")
+        self.assertIn("--dsp-rate 96000", refine)
+        self.assertIn("<channels>", refine)
+        self.assertIn("--dsp-rate <confirmed rate>", AutomaticFlowTest.commands(asked, "refine")[0])
+        self.assertNotIn("--slots-from", AutomaticFlowTest.commands(planner.next_steps([str(REAL)]), "propose")[0])
+
+    def shelf_session(self, tmp, loaded=True):
+        rng = np.random.default_rng(11)
+        before = on_target([], seed=5) + tunelib.high_shelf_db(EXPORT_F, 7000.0, 0.7, 6.0)
+        after = before + rng.normal(0.0, 0.2, EXPORT_F.size)
+        if loaded:
+            after = after + tunelib.high_shelf_db(EXPORT_F, 7000.0, 0.7, -5.5, fs=96000.0)
+        b, a = Path(tmp) / "before.txt", Path(tmp) / "after.txt"
+        write_mmm(b, before)
+        write_mmm(a, after)
+        return str(b), str(a)
+
+    def test_verify_judges_a_written_shelf_where_it_acts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b, a = self.shelf_session(tmp)
+            out = pipeline.verify(parse("verify", "--before", b, "--after", a, "--high-shelf", "7000,0.7,-5.5",
+                                        "--dsp-rate", "96000", "--capture", "mmm"))
+            (row,) = out["bands"]
+            self.assertEqual((row["filter"], row["change"], row["verdict"]), ("high_shelf", "added", "confirmed"))
+            self.assertLess(row["predicted_change_db"], -2.0)
+            self.assertLess(abs(row["error_db"]), 0.5)
+            self.assertLess(abs(out["level_offset_db"]), 0.3)          # aligned below the shelf
+        with tempfile.TemporaryDirectory() as tmp:
+            b, a = self.shelf_session(tmp, loaded=False)
+            out = pipeline.verify(parse("verify", "--before", b, "--after", a, "--high-shelf", "7000,0.7,-5.5",
+                                        "--dsp-rate", "96000", "--capture", "mmm"))
+            self.assertEqual(out["bands"][0]["verdict"], "reverted_recommended")
+
+    def test_verify_takes_the_shelf_from_the_report_that_advised_it(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            peaks = on_target([(120.0, 2.0, 6.0), (636.0, 5.0, 6.0)], seed=3)
+            b, a = Path(tmp) / "before.txt", Path(tmp) / "after.txt"
+            write_mmm(b, peaks + tunelib.high_shelf_db(EXPORT_F, 7000.0, 0.7, 6.0))
+            report = pipeline.propose_cmd(parse("propose", "--measurement", str(b), "--capture", "mmm",
+                                                "--target", "default", "--dsp-rate", "96000", "--max-bands", "2"))
+            self.assertEqual(report["shelf_check"]["then_peq"]["route"], "shelf_first")
+            (note,) = [n for n in report["notes"] if n.startswith("top end: one high shelf")]
+            self.assertIn("--written shelf", note)
+            shelf = report["shelf_check"]["high_shelf"]
+            write_mmm(a, peaks + tunelib.high_shelf_db(EXPORT_F, 7000.0, 0.7, 6.0)
+                      + tunelib.high_shelf_db(EXPORT_F, shelf["f_hz"], shelf["q"], shelf["gain_db"], fs=96000.0))
+            path = Path(tmp) / "propose.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            common = ("verify", "--before", str(b), "--after", str(a), "--report", str(path),
+                      "--dsp-rate", "96000", "--capture", "mmm")
+            shelf_only = pipeline.verify(parse(*common, "--written", "shelf"))
+            (row,) = shelf_only["bands"]
+            self.assertEqual((row["filter"], row["F"], row["G"]), ("high_shelf", shelf["f_hz"], shelf["gain_db"]))
+            self.assertEqual(row["verdict"], "confirmed")
+            as_bands = pipeline.verify(parse(*common))           # the default: the report's bands
+            self.assertTrue(any("--written shelf" in n for n in as_bands["notes"]))
+            self.assertTrue(all(r["filter"] == "peq" for r in as_bands["bands"]))
+            # a refine report holds no shelf_check; a report without a shelf has nothing to take
+            refine_like = Path(tmp) / "refine.json"
+            refine_like.write_text(json.dumps({"verify_with": {"bands": [], "old_bands": []}}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "needs a propose report"):
+                pipeline.verify(parse("verify", "--before", str(b), "--after", str(a), "--report", str(refine_like),
+                                      "--dsp-rate", "96000", "--written", "shelf"))
+            report["shelf_check"] = {"verdict": "not_needed"}
+            path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "proposes no high shelf"):
+                pipeline.verify(parse(*common, "--written", "both"))
+
+    def test_the_s15_folder_runs_the_whole_automatic_flow(self):
+        import json
+        scenarios = json.loads((ROOT / "evals" / "scenarios.json").read_text(encoding="utf-8"))
+        (s15,) = [s for s in scenarios["scenarios"] if s["id"] == "S15"]
+        self.assertIn("captures/", s15["prompt"])
+        self.assertIn("mytune.afpx", s15["prompt"])
+        with tempfile.TemporaryDirectory() as tmp:
+            made = subprocess.run([sys.executable, str(ROOT / "evals" / "make_fixtures.py"), tmp],
+                                  text=True, capture_output=True, check=False)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            report = planner.next_steps([str(Path(tmp) / "captures")], afpx_path=str(Path(tmp) / "mytune.afpx"),
+                                        dsp_rate=96000.0)
+            self.assertEqual(report["blocked"], [])
+            run = [row["command"] for row in report["run"]]
+            self.assertTrue(any("lr-match --mode image" in c for c in run))
+            self.assertTrue(any(c.startswith("pipeline.py propose ") and "--slots-from" in c for c in run))
+            xo = AutomaticFlowTest.commands(report, "acoustic-xo")
+            self.assertEqual(sorted(AutomaticFlowTest.words(c)[AutomaticFlowTest.words(c).index("--channel") + 1]
+                                    for c in xo), ["2", "3"])
+            for command in run:
+                if "<" in command:
+                    continue
+                done = subprocess.run([sys.executable, str(SCRIPTS / "pipeline.py"),
+                                       *AutomaticFlowTest.words(command)[1:]],
+                                      text=True, capture_output=True, check=False)
+                self.assertEqual(done.returncode, 0, "%s\n%s" % (command, done.stderr))
 
 
 if __name__ == "__main__":

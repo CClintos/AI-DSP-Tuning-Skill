@@ -3278,7 +3278,8 @@ VERIFY_VERDICTS = ('confirmed', 'diverged', 'reverted_recommended', 'inconclusiv
 def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
                           conf=None, region_oct=0.3, consistent_db=2.0,
                           min_predicted_db=0.5, old_bands=None, noise_db=0.3,
-                          anchor_max_db=0.1, fs=FS, repeatability=None, support=None):
+                          anchor_max_db=0.1, fs=FS, repeatability=None, support=None,
+                          shelves=None, old_shelves=None):
     """freqs, before_db: the ORIGINAL pre-write measurement (what the
     correction was actually proposed against). remeasured_after_db: the new
     measurement taken after loading the write. bands: the (F, Q, G) list
@@ -3320,13 +3321,29 @@ def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
     change, the same signature reaches_target_after_boost already treats as
     "phase is eating this, not an EQ problem" -- reconsider or remove that
     band. If trace_changed is False no change clears the available resolution:
-    check the write was actually loaded before blaming the filters."""
+    check the write was actually loaded before blaming the filters.
+
+    shelves / old_shelves: (F, Q, G) high shelves written and replaced (the
+    end slot), handled like the bells: their transfer joins the prediction,
+    and each changed shelf is judged where it acts -- every frequency it moves
+    by at least half its gain, from just below the corner to the top of the
+    capture -- instead of +/- region_oct around F. Its row has 'filter':
+    'high_shelf'; a bell's has 'filter': 'peq'."""
     freqs = np.asarray(freqs, dtype=float)
     before_db = np.asarray(before_db, dtype=float)
     remeasured_after_db = np.asarray(remeasured_after_db, dtype=float)
     new_set = [tuple(float(x) for x in b) for b in bands]
     old_set = [tuple(float(x) for x in b) for b in (old_bands or [])]
-    transfer_db = cascade_db(freqs, new_set, fs=fs) - cascade_db(freqs, old_set, fs=fs)
+    new_sh = [tuple(float(x) for x in b) for b in (shelves or [])]
+    old_sh = [tuple(float(x) for x in b) for b in (old_shelves or [])]
+
+    def shelf_db(rows):
+        out = np.zeros(len(freqs))
+        for F, Q, G in rows:
+            out += high_shelf_db(freqs, F, Q, G, fs=fs)
+        return out
+    transfer_db = (cascade_db(freqs, new_set, fs=fs) - cascade_db(freqs, old_set, fs=fs)
+                   + shelf_db(new_sh) - shelf_db(old_sh))
     predicted_after_db = before_db + transfer_db
     notes = []
 
@@ -3351,19 +3368,28 @@ def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
         repeatability['noise_db'] if repeatability is not None else noise_db))
     trace_changed = bool(np.any(live) and np.max(np.abs(act_delta[live])) > resolution)
 
-    changed = ([b for b in new_set if b not in old_set] +
-               [b for b in old_set if b not in new_set])
+    changed = ([('peq', b, b in new_set) for b in new_set if b not in old_set] +
+               [('peq', b, False) for b in old_set if b not in new_set] +
+               [('high_shelf', b, True) for b in new_sh if b not in old_sh] +
+               [('high_shelf', b, False) for b in old_sh if b not in new_sh])
     reports = []
-    for F, Q, G in changed:
-        region = (freqs >= F / 2 ** region_oct) & (freqs <= F * 2 ** region_oct)
+    for kind, (F, Q, G), added in changed:
+        if kind == 'peq':
+            region = (freqs >= F / 2 ** region_oct) & (freqs <= F * 2 ** region_oct)
+        else:
+            region = np.abs(high_shelf_db(freqs, F, Q, G, fs=fs)) >= 0.5 * abs(G)
+            if np.any(region & live):
+                region &= live            # a shelf runs to the top: judge it where the capture is
         if not np.any(region):
             continue
+        span = ((F / 2 ** region_oct, F * 2 ** region_oct) if kind == 'peq'
+                else (float(freqs[region][0]), float(freqs[region][-1])))
         w = audibility_weight(freqs[region])
         predicted_change = float(np.average(pred_delta[region], weights=w))
         actual_change = float(np.average(act_delta[region], weights=w))
         error = actual_change - predicted_change
         region_conf = (float(np.mean(conf[region])) if conf is not None else 1.0) if np.all(live[region]) else 0.0
-        local_noise = (repeatability_noise(repeatability, (F / 2 ** region_oct, F * 2 ** region_oct))
+        local_noise = (repeatability_noise(repeatability, span)
                        if repeatability is not None else float(noise_db))
         local_resolution = (max(float(min_predicted_db), 2.0 * local_noise)
                             if local_noise is not None else None)
@@ -3381,8 +3407,8 @@ def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
         else:
             verdict = 'diverged'
 
-        reports.append({'F': F, 'Q': Q, 'G': G,
-                        'change': 'added' if (F, Q, G) in new_set else 'removed',
+        reports.append({'F': F, 'Q': Q, 'G': G, 'filter': kind,
+                        'change': 'added' if added else 'removed',
                         'predicted_change_db': round(predicted_change, 2),
                         'actual_change_db': round(actual_change, 2),
                         'error_db': round(error, 2),

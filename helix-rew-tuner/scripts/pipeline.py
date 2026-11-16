@@ -1198,8 +1198,9 @@ def _shelf_note(check, then=None):
             return found + ('Shelf first is the better route (predicted): the PEQ fitted after it reaches '
                             '%.2f dB, against %.2f dB for the bands below without the shelf -- %.2f dB '
                             'closer, more than the %.1f dB margin this report judges by. Write the shelf '
-                            'alone, re-capture, then run propose again -- shelf_check.then_peq previews '
-                            'that PEQ and is not for writing'
+                            'alone, re-capture, check it landed (verify --report <this report> --written '
+                            'shelf), then run propose again -- shelf_check.then_peq previews that PEQ and '
+                            'is not for writing'
                             % (e['shelf_then_peq'], e['peq_alone'], then['gain_over_peq_alone_db'],
                                then['margin_db']))
         return found + ('The shelf is optional here (predicted): the PEQ fitted after it reaches %.2f dB, '
@@ -1941,6 +1942,66 @@ def propose(args):
     }
 
 
+def _slots_needed(chans, channels, bands):
+    """{channel: proposed bands it must hold}. A band goes on every channel whose
+    crossover passes its frequency (high-pass <= f <= low-pass)."""
+    need = {c: 0 for c in channels}
+    for b in bands:
+        for c in channels:
+            if (chans[c]['hp_hz'] or 0.0) <= b['f_hz'] <= (chans[c]['lp_hz'] or float('inf')):
+                need[c] += 1
+    return need
+
+
+def _fit_to_free_slots(args, report):
+    """Refit with a smaller band budget until every proposed band has a free
+    middle PEQ slot on each channel that plays it. Never raises the budget:
+    more bands than --max-bands are not asked for. Returns (report, args) --
+    args carry the budget used, so the shelf preview fits to it as well."""
+    chans = afpx.channels(afpx.decode(args.slots_from))
+    channels = list(args.channels) if args.channels else list(range(len(chans)))
+    for c in channels:
+        if not 0 <= c < len(chans):
+            raise ValueError('channel %d is not in %s (0..%d)' % (c, args.slots_from, len(chans) - 1))
+    free = {c: int(chans[c]['free_middle_slots']) for c in channels}
+    asked = args.max_bands
+    while True:
+        bands = report['proposal']['bands']
+        need = _slots_needed(chans, channels, bands)
+        short = [c for c in channels if need[c] > free[c]]
+        # fewer bands cannot help a channel with no free slot at all: keep the proposal and say so
+        if not short or len(bands) <= 1 or any(free[c] == 0 for c in short):
+            break
+        args = argparse.Namespace(**dict(vars(args), max_bands=len(bands) - 1))
+        report = propose(args)
+    report['slot_check'] = {
+        'tune': args.slots_from,
+        'rule': 'a band goes on every channel whose crossover passes its frequency',
+        'channels_counted': 'given' if args.channels else 'all channels of the tune',
+        'max_bands_asked': asked, 'max_bands_used': args.max_bands,
+        'writable': not short,
+        'channels': [{'channel': c, 'role': chans[c]['inferred_role'],
+                      'passband_hz': [chans[c]['hp_hz'], chans[c]['lp_hz']],
+                      'free_middle_slots': free[c], 'bands_here': need[c]} for c in channels],
+    }
+    tight = ', '.join('ch%d %d free' % (c, free[c]) for c in channels
+                      if free[c] < asked and any(_slots_needed(chans, [c], [b])[c] for b in bands))
+    if short:
+        report['notes'].append('not writable as it stands: %s %s too few free PEQ slots for the bands '
+                               'it plays (slot_check) -- free slots, or use refine, which re-fits the '
+                               'bands already there' % (', '.join('ch%d' % c for c in short),
+                                                        'has' if len(short) == 1 else 'have'))
+    elif args.max_bands < asked:
+        report['notes'].append('fitted to the free PEQ slots of %s (%s): --max-bands %d instead of %d, so '
+                               'every band has a slot on each channel that plays it'
+                               % (os.path.basename(args.slots_from), tight or 'see slot_check',
+                                  args.max_bands, asked))
+    if not args.channels:
+        report['notes'].append('slot_check counts every channel of the tune; pass --channels to count only '
+                               'the ones this EQ goes on')
+    return report, args
+
+
 def propose_cmd(args):
     """`pipeline.py propose`: propose(), plus -- where its shelf check calls for
     a shelf -- the PEQ that would follow that shelf, as shelf_check['then_peq'].
@@ -1960,9 +2021,14 @@ def propose_cmd(args):
     the simpler one, the PEQ alone, stands. A decision margin, not an
     audibility limit.
 
+    With --slots-from, the proposal is first fitted to the PEQ slots the tune
+    has free (_fit_to_free_slots), and the shelf preview uses that budget too.
+
     propose() itself is unchanged: the benchmark and the held-out tests call
     it directly."""
     report = propose(args)
+    if getattr(args, 'slots_from', None):
+        report, args = _fit_to_free_slots(args, report)
     check = report.get('shelf_check')
     if not check or check['verdict'] != 'shelf_first' or getattr(args, 'shelf_first', False):
         return report
@@ -2666,7 +2732,8 @@ VERIFY_ADVICE = {
 
 
 def _verify_bands(args):
-    """(bands, old_bands) from --bands/--old-bands or a refine/propose report."""
+    """(bands, old_bands) from --bands/--old-bands or a refine/propose report.
+    The high shelves written and replaced come from _verify_shelves."""
     def triples(specs):
         out = []
         for spec in specs:
@@ -2676,15 +2743,21 @@ def _verify_bands(args):
             out.append(tuple(float(x) for x in parts))
         return out
     bands = old = None
+    written = getattr(args, 'written', None) or 'bands'
     if args.report:
         with open(args.report, encoding='utf-8') as fh:
             report = json.load(fh)
-        if 'verify_with' in report:
+        if written != 'bands' and 'proposal' not in report:
+            raise ValueError('--written %s needs a propose report: its shelf_check holds the shelf' % written)
+        if written == 'shelf':
+            bands, old = [], []
+        elif 'verify_with' in report:
             bands = [tuple(b) for b in report['verify_with']['bands']]
             old = [tuple(b) for b in report['verify_with']['old_bands']]
         elif 'proposal' in report and report['proposal'].get('preview_only'):
             raise ValueError('%s is a --shelf-first preview: its bands were fitted on a predicted '
-                             'response and were not meant to be written' % args.report)
+                             'response and were not meant to be written (--written shelf checks the '
+                             'shelf alone)' % args.report)
         elif 'proposal' in report:
             bands = [(b['f_hz'], b['q'], b['gain_db']) for b in report['proposal']['bands']]
             old = []
@@ -2693,9 +2766,34 @@ def _verify_bands(args):
     if args.bands:
         bands = triples(args.bands)
         old = triples(args.old_bands or [])
+    if bands is None and getattr(args, 'high_shelf', None):
+        bands, old = [], []                     # the shelf alone
     if bands is None:
-        raise ValueError('give --report (refine/propose output) or --bands F,Q,G ...')
+        raise ValueError('give --report (refine/propose output), --bands F,Q,G ... or --high-shelf F,Q,G')
     return bands, old
+
+
+def _verify_shelves(args):
+    """(shelves, old_shelves): the high shelf written to the end slot, from
+    --high-shelf or -- with --written shelf/both -- the propose report's
+    shelf_check; and the shelf it replaced (--old-high-shelf)."""
+    def triple(spec, flag):
+        parts = spec.split(',')
+        if len(parts) != 3:
+            raise ValueError('%s is F,Q,G -- got %r' % (flag, spec))
+        return tuple(float(x) for x in parts)
+    shelves = []
+    if getattr(args, 'high_shelf', None):
+        shelves = [triple(args.high_shelf, '--high-shelf')]
+    elif (getattr(args, 'written', None) or 'bands') != 'bands':
+        with open(args.report, encoding='utf-8') as fh:
+            shelf = (json.load(fh).get('shelf_check') or {}).get('high_shelf')
+        if not shelf or not shelf.get('gain_db'):
+            raise ValueError('%s proposes no high shelf: give the one written with --high-shelf F,Q,G'
+                             % args.report)
+        shelves = [(float(shelf['f_hz']), float(shelf['q']), float(shelf['gain_db']))]
+    old = [triple(args.old_high_shelf, '--old-high-shelf')] if getattr(args, 'old_high_shelf', None) else []
+    return shelves, old
 
 
 def verify(args):
@@ -2742,9 +2840,17 @@ def verify(args):
         notes.append('one capture each side: resolution ASSUMED from --noise-db %.2f dB -- '
                      'capture before and after twice to measure it' % args.noise_db)
     bands, old = _verify_bands(args)
+    shelves, old_shelves = _verify_shelves(args)
+    if args.report and (getattr(args, 'written', None) or 'bands') == 'bands' and not shelves:
+        with open(args.report, encoding='utf-8') as fh:
+            ruled = json.load(fh).get('shelf_check') or {}
+        if (ruled.get('then_peq') or {}).get('route') == 'shelf_first':
+            notes.append('this report advised writing the shelf alone first: if that is what was '
+                         'written, run verify again with --written shelf')
     result = tunelib.predicted_vs_measured(freqs, b_db, a_db, bands, old_bands=old,
                                            repeatability=prof, noise_db=args.noise_db,
-                                           fs=float(args.dsp_rate), support=live)
+                                           fs=float(args.dsp_rate), support=live,
+                                           shelves=shelves, old_shelves=old_shelves)
     for row in result['bands']:
         row['advice'] = VERIFY_ADVICE.get(row['verdict'])
     target_path = ASSETS_DEFAULT_TARGET if args.target == 'default' else args.target
@@ -3462,6 +3568,10 @@ def build_parser():
     pr.add_argument('--fit-band', nargs=2, type=float, metavar=('LO_HZ', 'HI_HZ'),
                     help='band to correct (default %g-%g Hz)' % PROPOSE_FIT_BAND)
     pr.add_argument('--max-bands', type=int, default=5)
+    pr.add_argument('--slots-from', metavar='AFPX',
+                    help='fit no more bands than this tune has free PEQ slots for, on each channel '
+                         'whose crossover passes a band (counted over --channels when given); never '
+                         'more than --max-bands')
     pr.add_argument('--shelf-first', action='store_true',
                     help='PREVIEW the PEQ on top of the high shelf the shelf check recommends; '
                          'write the shelf alone and re-capture before writing any of it')
@@ -3531,6 +3641,11 @@ def build_parser():
     vf.add_argument('--report', help='the refine or propose JSON the change came from')
     vf.add_argument('--bands', nargs='+', metavar='F,Q,G', help='bands actually written')
     vf.add_argument('--old-bands', nargs='+', metavar='F,Q,G', help='bands they replaced')
+    vf.add_argument('--high-shelf', metavar='F,Q,G', help='the high shelf actually written (end slot)')
+    vf.add_argument('--old-high-shelf', metavar='F,Q,G', help='the high shelf it replaced')
+    vf.add_argument('--written', choices=('bands', 'shelf', 'both'), default='bands',
+                    help="with a propose --report: what was written -- its bands (default), the "
+                         "shelf its shelf_check proposed, or both")
     vf.add_argument('--dsp-rate', type=float, required=True)
     vf.add_argument('--capture', choices=('positions', 'mmm'), default='positions',
                     help='treat repeated full MMM passes as equal-power runs; default preserves fixed-position analysis')
