@@ -484,12 +484,14 @@ def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
                             'why': ', '.join(problems[base['name']])})
         common = '%s --target %s --capture mmm%s%s%s%s' % (source, target, amb_arg, floor_args, cancel, peak_arg)
         add('analyze ' + common, 'tone, bass balance and the cancellation map of the full system')
-        add('propose ' + common + rate_opt,
+        add('propose ' + common + rate_opt + (' --slots-from %s' % _q(afpx_path) if afpx_path else ''),
             'a PEQ proposal from the same evidence (writes nothing). Its shelf_check says whether a '
-            'top-end shelf or a tweeter level trim comes first, with the PEQ that would follow the shelf')
+            'top-end shelf or a tweeter level trim comes first, with the PEQ that would follow the shelf' +
+            ('; it is fitted to the PEQ slots the tune has free (slot_check)' if afpx_path else ''))
         if afpx_path:
-            add('refine --afpx %s --channels <channels> --dsp-rate <confirmed rate> %s'
-                % (_q(afpx_path), common), 'when the capture was made through a tune that already has PEQ')
+            add('refine --afpx %s --channels <channels> --dsp-rate %s %s'
+                % (_q(afpx_path), ('%g' % dsp_rate) if dsp_rate else '<confirmed rate>', common),
+                'when the capture was made through a tune that already has PEQ')
         add('listening-level --capture %s' % p(base), 'the ISO 226 voicing option for your listening level')
         if road:
             add('road-noise --noise %s --music %s' % (p(road[0]), p(base)),

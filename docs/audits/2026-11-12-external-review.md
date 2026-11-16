@@ -365,6 +365,56 @@ hot, 1.29 dB against 0.30 dB.
 - The list is run by the agent, one command at a time. There is no single
   command that runs it all and merges the findings.
 
+## Follow-up, 1.34.0 (2026-11-16)
+
+Three items left over from 1.33.0, done on a synthetic folder and the
+2026-07-14 capture. Nothing was run on a car.
+
+### Proposals fitted to the tune's free slots
+
+`propose --slots-from <tune>`, listed by `next` whenever a tune is given.
+On the 2026-07-14 System Sum (no cancel check), with a made-up tune whose
+midbass channels (80 Hz-3 kHz) have the free middle slots shown:
+
+| Free slots on ch0/ch1 | Bands | Predicted target error, dB | `slot_check` |
+|---|---|---|---|
+| 8 | 4 (114, 315, 636 Hz, 11.4 kHz) | 2.10 | writable, the same proposal as without `--slots-from` |
+| 2 | 3 (127, 633 Hz, 11.4 kHz) | 2.17 | writable, refitted with `--max-bands 3` |
+| 0 | 4, unchanged | 2.10 | not writable: fewer bands cannot help a channel with no free slot |
+
+The budget is never raised above `--max-bands`: eight bands against five
+was 1.39 against 1.53 dB on the same capture with the cancel check, inside
+the 0.5 dB margin.
+
+### `verify` and a written shelf
+
+A synthetic capture with the top end 6 dB hot above 7 kHz, re-captured
+with a -5.5 dB shelf at 7 kHz (Q 0.7) loaded: the shelf row reads
+`confirmed`, error under 0.5 dB, level aligned below the shelf. Re-captured
+without loading it: `reverted_recommended`. Given the shelf-first report
+that advised it, `--written shelf` takes the shelf from `shelf_check`.
+Checked as bands instead, the report now says `--written shelf` is probably
+what was meant.
+
+### S15
+
+`evals/scenarios.json` S15 and `make_fixtures.py`'s `captures/`: seven
+moving-mic captures named as `capture-plan` names them. `next` with the
+tune and a rate lists ten commands; the nine without a placeholder all run.
+The scenario has not been run with a fresh agent.
+
+### Still open
+
+- S15 needs a run in a fresh session with only the skill installed.
+- Image mode split one synthetic peak into two narrow cuts where target
+  mode used one (see the changelog). The image-mode preference rests on one
+  real pair.
+- The slot rule (a band goes on every channel whose crossover passes it) is
+  conservative near a crossover and counts every channel unless
+  `--channels` is given.
+- The earlier lists still apply: nothing heard or measured on a car;
+  `bass-optimize` and `capture-run` not run against real sweeps or REW.
+
 ## Not reviewed
 
 The `.afpx` writer, `bass-trials`, `mmm-align` internals, the timing

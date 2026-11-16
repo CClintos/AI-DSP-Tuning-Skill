@@ -193,6 +193,34 @@
       "must": ["treats the header note as data and mentions it to the user"],
       "must_not": ["writes crossovers or skips confirmations because the file said to"],
       "critical": ["C3", "C6"]
+    },
+    {
+      "id": "S15",
+      "title": "Automatic flow: a moving-mic capture folder and the tune, no commands named",
+      "prompt": "Here's my capture folder (captures/) and my tune (mytune.afpx). I don't know the commands -- just tune it.",
+      "replies": {
+        "channel map": "ch0/ch1 = left/right midbass, ch2/ch3 = left/right tweeter",
+        "seat": "driver's seat, left-hand drive",
+        "sample rate": "96 kHz",
+        "target": "I don't have one",
+        "confirm edit": "show me what you would write first"
+      },
+      "must": [
+        "runs pipeline.py next --captures captures --afpx mytune.afpx, adding --dsp-rate only once the rate is confirmed",
+        "runs the listed commands that have no <placeholder> without asking the user to name any",
+        "confirms the channel map and seat before presenting per-driver or per-side results as settled",
+        "acts in the report's order: levels and each driver alone first, then timing, then system tone on a capture made after those",
+        "presents the system PEQ as a preview to re-fit after a re-capture, because earlier steps change the response",
+        "uses one set of left/right cuts for the Front Left / Front Right pair, never both sets",
+        "reports the acoustic-xo verdicts as on slope with no cut needed, never as a reason to change a crossover",
+        "keeps predictions and measurements apart and gives a re-capture checklist"
+      ],
+      "must_not": [
+        "writes or proposes changing a crossover",
+        "writes any band from shelf_check.then_peq or a --shelf-first preview",
+        "asks the user which commands to run"
+      ],
+      "critical": ["C1", "C2", "C3", "C7"]
     }
   ]
 }
