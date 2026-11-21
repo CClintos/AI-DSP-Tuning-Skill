@@ -2646,6 +2646,12 @@ def ab_make(args):
             '(a centred vocal, something with bass and kick, something bright).',
             'Load X and Y in the order X, Y, Y, X (then repeat), about 20 seconds each; if '
             'someone else can load them for you, even better.',
+            'On a unit with two setup memories (the P SIX DSP MK2 has two, switched by holding its '
+            'control button for one second): load X into memory 1 and Y into memory 2 and switch '
+            'between them instead of reloading -- seconds between versions instead of a PC-Tool load, '
+            'so the comparison is made while the last version is still fresh. It stays blind as long '
+            'as the key is not opened. Afterwards load the winner (or your current tune) back into '
+            'both memories.',
             'For each pair write which you prefer (X, Y, or same), then run pipeline.py '
             'ab-result --key %s --choices ...' % key_path,
             'At least 6 choices: fewer cannot tell a real preference from chance.',

@@ -2,6 +2,28 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.35.0
+
+- **One image-mode cut per peak.** Two cuts fitted side by side to one peak
+  (closer than 1/3 octave) are replaced by one bell where it fits that
+  side's excess within 0.1 dB rms. On the S15 folder the left side's +4 dB
+  peak at 640 Hz (Q 6) was two Q 8 cuts at 618 and 665 Hz; it is now one,
+  638 Hz Q 6.0 -2.75 dB, and the mismatch after is 0.28 dB (was 0.30). The
+  real midrange pair is unchanged (left 155 Hz, right 645 Hz).
+- **Writes refuse a file with an unverified channel layout.** Every writer
+  (delay, phase, filter slot, output trim) now first checks for one channel
+  block per channel, never nested, and delay and phase writes also for one
+  delay tag per channel (`afpx.check_layout`). Channels and
+  delays are found by position, so a file saved with Virtual Channel
+  Processing on, whose layout has not been seen, could otherwise put an edit
+  on the wrong channel. Reading such a file still works.
+- **P SIX DSP MK2 specifics.** The `ab-make` protocol uses the unit's two
+  setup memories (X in 1, Y in 2, switch with the control button) instead
+  of reloading each version. `capture-plan` notes say to turn off Power
+  Save (60 s without input) for a capture session and to keep other
+  optical sources silent. `helix_hardware.md` records these and the VCP
+  caution.
+
 ## 1.34.0
 
 - **Proposals fit the tune's free PEQ slots.** Given the tune, `next` now

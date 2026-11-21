@@ -1447,5 +1447,69 @@ class SlotsShelfVerifyAndEvalTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, "%s\n%s" % (command, done.stderr))
 
 
+
+class Mk2AndSafetyTest(unittest.TestCase):
+    """1.35.0: one image-mode cut per peak, writes refused on an unverified channel layout,
+    and the P SIX DSP MK2's two setup memories and Power Save in the protocols."""
+
+    def image_cuts(self, folder, left, right, confirm, *extra):
+        out = pipeline.lr_match(parse("lr-match", "--mode", "image", "--left", str(folder / left),
+                                      "--right", str(folder / right), "--confirm",
+                                      *[str(folder / c) for c in confirm], "--target", "default", *extra))
+        return [(c["side"], c["f_hz"], c["q"], c["gain_db"]) for c in out["cuts"]], out
+
+    def test_one_peak_gets_one_image_cut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(ROOT / "evals" / "make_fixtures.py"), tmp],
+                           capture_output=True, check=True)
+            cuts, out = self.image_cuts(Path(tmp) / "captures", "Front Left.txt", "Front Right.txt",
+                                        ("Front Both.txt", "System Sum.txt"))
+        # the left side's own +4 dB peak at 640 Hz, Q 6: one bell, not two narrow ones beside it
+        self.assertEqual(len(cuts), 1, cuts)
+        side, f_hz, q, gain = cuts[0]
+        self.assertEqual(side, "left")
+        self.assertLess(abs(np.log2(f_hz / 640.0)), 1 / 24)
+        self.assertTrue(4.0 < q < 8.0 and gain < -1.0, cuts)
+        self.assertLessEqual(out["wrms_after_db"], 0.30)
+        # the real midrange pair keeps its two separate cuts
+        real, _ = self.image_cuts(REAL, "Front Left Mid.txt", "Front Right Mid.txt",
+                                  ("Both Mids.txt", "System Sum.txt"), "--band", "150", "1399")
+        self.assertEqual([(s, round(f)) for s, f, _q, _g in real], [("left", 155), ("right", 645)])
+
+    def test_every_writer_refuses_an_unverified_channel_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = afpx.decode(write_tune(Path(tmp) / "t.afpx", ((80, 3000), (3000, None)), free=2))
+        afpx.check_layout(xml)                                   # the verified layout passes
+        slot = [s for s in afpx.channels(xml)[0]["slots"] if s["free"]][1]["slot_index"]
+        extra_delay = xml.replace("</ATF>", '<T T="0" PM="1" P="0"/></ATF>')
+        nested = xml.replace("</OC>", "<OC></OC></OC>", 1)
+        delay_writes = (lambda x: afpx.write_delay_samples(x, 0, 10),
+                        lambda x: afpx.write_phase_rotation(x, 0, 11.25))
+        other_writes = (lambda x: afpx.write_filter_slot(x, 0, slot, F=1000.0, Q=2.0, G=-3.0, type_code="17"),
+                        lambda x: afpx.write_output_trim(x, {0: -1.0}))
+        for write in delay_writes + other_writes:            # a nested block stops every writer
+            with self.assertRaisesRegex(ValueError, "refusing to write.*Virtual Channel Processing"):
+                write(nested)
+        for write in delay_writes:                           # an extra delay tag stops delay and phase writes
+            with self.assertRaisesRegex(ValueError, "refusing to write"):
+                write(extra_delay)
+        for write in other_writes:                           # EQ and trim do not find channels by delay tag
+            write(extra_delay)
+        self.assertEqual(len(afpx.channels(extra_delay)), 2)    # reading is still allowed
+
+    def test_the_protocols_use_the_two_memories_and_mind_power_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = write_tune(Path(tmp) / "a.afpx", ((80, 3000), (3000, None)))
+            b = write_tune(Path(tmp) / "b.afpx", ((80, 3000), (3000, None)))
+            out = subprocess.run([sys.executable, str(SCRIPTS / "pipeline.py"), "ab-make", "--a", a, "--b", b,
+                                  "--loudness-db", "0.05", "--out-dir", str(Path(tmp) / "ab")],
+                                 text=True, capture_output=True, check=True)
+            self.assertIn("memory 1", out.stdout)
+            self.assertIn("holding its control button", out.stdout)
+            plan = subprocess.run([sys.executable, str(SCRIPTS / "pipeline.py"), "capture-plan", "--goal", "tone"],
+                                  text=True, capture_output=True, check=True)
+            self.assertIn("Power Save", plan.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -415,6 +415,19 @@ The scenario has not been run with a fresh agent.
 - The earlier lists still apply: nothing heard or measured on a car;
   `bass-optimize` and `capture-run` not run against real sweeps or REW.
 
+## Follow-up, 1.35.0 (2026-11-21)
+
+- Image mode's split cut (found in 1.34.0) is fixed: on the S15 folder one
+  peak at 640 Hz Q 6 gets one cut (638 Hz, Q 6.0, -2.75 dB; mismatch 0.81
+  to 0.28 dB) instead of two Q 8 cuts. The real midrange result is
+  unchanged.
+- Writers refuse files whose channel blocks (and, for delay and phase
+  writes, delay tags) are not one per channel. This is a guard, not VCP support: a VCP file whose virtual
+  channels look like ordinary channel blocks would pass it, so VCP tunes
+  stay off-limits until a pair of VCP files has been compared.
+- The two setup memories, Power Save and optical auto-switching are taken
+  from the P SIX DSP MK2 operation manual; none was tried on the unit.
+
 ## Not reviewed
 
 The `.afpx` writer, `bass-trials`, `mmm-align` internals, the timing

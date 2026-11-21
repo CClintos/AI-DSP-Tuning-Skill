@@ -5686,6 +5686,41 @@ IMAGE_BROAD_Q = 4.0            # one capture per side cannot vouch for a narrowe
 IMAGE_CONFIRM_DB = 1.0         # a confirming capture must show the peak by this much
 
 
+# Two cuts fitted side by side to one peak (narrow-Q bells under a flat-topped
+# excess) cost two filter slots for one correction. Neighbours closer than this
+# are offered to a single bell, which replaces them where it fits that side's
+# excess within IMAGE_MERGE_TOL_DB (rms over the band) of the pair.
+IMAGE_MERGE_OCT = 1.0 / 3.0
+IMAGE_MERGE_TOL_DB = 0.1
+
+
+def _merge_split_cuts(f, excess, found, band, sel, q_lim, max_cut_db, fs):
+    """found with each mergeable neighbouring pair of cuts replaced by one bell."""
+    cuts = sorted((b for b in found if b[2] < 0), key=lambda b: b[0])
+    rest = [b for b in found if b[2] >= 0]
+
+    def resid(bands):
+        return float(np.sqrt(np.mean((excess + cascade_db(f, bands, fs=fs))[sel] ** 2)))
+    merged = True
+    while merged and len(cuts) > 1:
+        merged = False
+        for i in range(len(cuts) - 1):
+            a, b = cuts[i], cuts[i + 1]
+            if np.log2(b[0] / a[0]) > IMAGE_MERGE_OCT:
+                continue
+            single, _rep = fit_peq(f, -cascade_db(f, [a, b], fs=fs), band, n_bands_max=1,
+                                   g_lim=(max_cut_db, 0.0), q_lim=q_lim, min_gain=0.5,
+                                   boost_mode='off', lens='resolution', fs=fs)
+            if len(single) != 1 or single[0][2] >= 0:
+                continue
+            others = cuts[:i] + cuts[i + 2:]
+            if resid(others + list(single)) <= resid(cuts) + IMAGE_MERGE_TOL_DB:
+                cuts = sorted(others + list(single), key=lambda x: x[0])
+                merged = True
+                break
+    return cuts + rest
+
+
 def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, max_bands=4,
                   max_cut_db=-6.0, tone_cost_db=0.25, target_db=None, fs=FS, confirm_db=None):
     """One-sided cuts that even out the left/right balance from band to band.
@@ -5766,6 +5801,7 @@ def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, m
         found, _rep = fit_peq(f, excess, band, n_bands_max=max_bands, g_lim=(max_cut_db, 0.0),
                               q_lim=q_lim, min_gain=1.0, boost_mode='off', cut_seed_retry=True,
                               lens='resolution', local_cut_gate_db=1.0, fs=fs)
+        found = _merge_split_cuts(f, excess, found, band, sel, q_lim, max_cut_db, fs)
         for F, Q, G in found:
             if G >= 0:
                 continue

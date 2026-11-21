@@ -283,6 +283,10 @@ dict/sorted-tuple), not byte-wise. `afpx.roundtrip_lint` and
 
 ## Writing safely
 
+0. Every writer starts with `afpx.check_layout(xml)`: one `<OC>` block per output
+   channel, never nested, and -- for delay and phase writes -- one `<T>` delay tag
+   per channel, because channels and delays are found by position. Anything else (for example a file saved
+   with Virtual Channel Processing, not verified yet) is refused, not guessed.
 1. Convert a free slot (`T="1"`) to a PEQ by setting `T="17"` and its `F/Q/G`
    (keep `dF`, give a unique `FN`), or use `tunelib` writers for shelf/APF.
 2. Validate every PEQ with `tunelib.validate_peq_band(F, Q, G)`.

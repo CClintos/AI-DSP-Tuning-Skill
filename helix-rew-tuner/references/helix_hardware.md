@@ -222,4 +222,20 @@ condition above — switching the source can retrigger that same switchover dela
   detected from the `.afpx` alone. If band 2 seems stuck, ask the user to check the
   remote's Tone Control setting rather than assuming a bug.
 - Internal processing is 64-bit / 96 kHz; a clean digital (optical/coax) source
-  avoids an extra A/D stage but isn't required for tuning.
+  avoids an extra A/D stage but isn't required for tuning. Measuring through the
+  optical input also gives the same digital level every session. The unit
+  switches to optical by itself when it sees a signal there (can be turned off
+  in PC-Tool), so keep other optical sources silent while capturing.
+- **Two setup memories** (P SIX DSP MK2 manual): hold the control button for one
+  second to switch. Used for blind A/B (`ab-make`): X in memory 1, Y in memory 2.
+- **Power Save**: the unit powers down after 60 s with no input (delay adjustable
+  or off in PC-Tool). Turn it off or keep the noise playing for a capture session,
+  and restart RTA averaging once the noise is back.
+- **Virtual Channel Processing (VCP)**, where PC-Tool offers it, adds a stage of
+  virtual channels (EQ and delay, no crossover) between inputs and outputs. Its
+  file layout has not been verified: writes refuse a file whose channel blocks
+  (and, for delay and phase, delay tags) are not one per channel
+  (`afpx.check_layout`), and a VCP
+  file may also need checking by hand. Do not write to a VCP tune until a pair of
+  VCP files (VCP on, flat; VCP with one known band and delay on one virtual
+  channel) has been compared.
