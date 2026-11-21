@@ -247,6 +247,26 @@ def delay_tags(xml):
     return re.findall(r'<T [^>]*/?>', xml)
 
 
+def check_layout(xml, delays=False):
+    """Refuse to write into a file whose channel layout is not the verified one:
+    one <OC> block per output channel, never nested -- and, for a delay or
+    phase write (delays=True), one <T> delay tag per channel. Channels and
+    delays are found by position, so a file with extra blocks or delay tags --
+    for example one saved with Virtual Channel Processing switched on, whose
+    layout has not been checked -- could put an edit on the wrong channel.
+    Reading such a file is still allowed."""
+    opens = len(re.findall(r'<OC\b', xml))
+    closes = xml.count('</OC>')
+    blocks = len(channel_blocks(xml))
+    tags = len(delay_tags(xml))
+    if not opens == closes == blocks or (delays and tags != blocks):
+        raise ValueError('refusing to write: this file has %d channel blocks (%d opening tags, %d closing) '
+                         'and %d delay tags, where the verified layout has one of each per channel. If '
+                         'it was saved with Virtual Channel Processing on, its layout has not been '
+                         'checked yet: switch VCP off, or send a VCP file to have it verified'
+                         % (blocks, opens, closes, tags))
+
+
 def channels(xml):
     """List every channel with inferred role, filters, delay, free slots.
     Also guesses L/R pairing from adjacent same-role channels."""
@@ -320,6 +340,7 @@ def write_delay_samples(xml, channel_index, samples):
     non-negative integer (the DSP's actual internal rate determines what
     physical delay that represents -- convert with tunelib.ms_to_samples
     using the CONFIRMED rate for this unit, never assume 96 kHz)."""
+    check_layout(xml, delays=True)
     samples = int(round(samples))
     if samples < 0:
         raise ValueError('delay samples must be non-negative: %d' % samples)
@@ -366,6 +387,7 @@ def write_phase_rotation(xml, channel_index, degrees):
     BUILDS from the angle (one Q=1 all-pass at the channel's crossover) is
     modelled in tunelib.helix_phase_rotation -- measured on a DSP ULTRA S;
     tunelib.phase_control_check verifies it on another unit."""
+    check_layout(xml, delays=True)
     degrees = float(degrees)
     if not math.isfinite(degrees) or degrees < 0 or degrees > PHASE_MAX_DEG + 1e-9:
         raise ValueError('phase must be 0-%.3f deg: %r' % (PHASE_MAX_DEG, degrees))
@@ -524,6 +546,7 @@ def write_filter_slot(xml, channel_index, slot_index, F=None, Q=None, G=None,
     can silently retune or disable driver protection.
 
     Returns the new XML. Verify with verify_slot_write()."""
+    check_layout(xml)
     # Positions come from the match itself, never from searching for the
     # block's text: two channels with identical settings are identical text,
     # and a text search would edit the first of them.
@@ -733,6 +756,7 @@ def write_output_trim(xml, trims_db, min_trim_db=-6.0):
     number, but read the channel's CURRENT level first (read_output_levels)
     and tell the user both the current and resulting dB -- an existing trim
     may already cover the risk (see the false-alarm note above)."""
+    check_layout(xml)
     if not trims_db:
         raise ValueError('trims_db is empty -- nothing to write')
     spans = {ci: (s, e, tag) for ci, s, e, tag in _vol_spans(xml)}

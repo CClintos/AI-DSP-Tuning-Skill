@@ -2797,7 +2797,12 @@ choice the same way. Both are cheap to remove:
    user has seen the trim and you pass `--confirm-trim`.
 3. The user loads X, Y, Y, X (and repeats) at their normal volume on two or
    three short familiar clips, noting a preference per pair — ideally with
-   someone else loading the files.
+   someone else loading the files. On a unit with two setup memories (the
+   P SIX DSP MK2: hold the control button for one second to switch), X goes
+   into memory 1 and Y into memory 2 and the listener switches instead of
+   reloading: seconds between versions rather than a PC-Tool load, while
+   the last one is still fresh in memory. Still blind while the key stays
+   closed. Load the winner back into both memories afterwards.
 4. `pipeline.py ab-result --key ab1/.ab_key.json --choices ...` reveals which
    was which, gives the chance probability, and appends to `ab1/ab_log.json`.
 

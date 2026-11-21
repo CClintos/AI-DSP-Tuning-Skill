@@ -242,7 +242,13 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
             'junctions': juncs,
             'notes': ['name each capture exactly as listed: the audit and `next` read the names',
                       'nothing here changes the tune; delays and bypasses are set by hand in '
-                      'PC-Tool and set back'] +
+                      'PC-Tool and set back',
+                      'P SIX DSP MK2 (and other Helix units with Power Save): the amp powers down after '
+                      '60 s with no input; for a capture session disable Power Save or lengthen its delay '
+                      'in PC-Tool, or keep the noise playing between captures, and restart the RTA '
+                      'averaging once the noise is back -- set it back afterwards. With the optical '
+                      'input, keep any other optical source silent: the unit switches to optical by '
+                      'itself when it sees a signal'] +
                      ([] if 'bass3' in goals else
                       ['optional, by name only: --goal bass3 adds %d timed sweeps (the sub and each midbass '
                        'alone at %d fixed mic positions) for bass-optimize, which solves the three '
