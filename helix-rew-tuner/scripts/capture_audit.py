@@ -490,7 +490,8 @@ def triple_levels(caps, triple, tol_db=1.0):
     return out
 
 
-def audit(paths, labels=None, bands=None, overlap=None, triples=None, min_length_s=MIN_CAPTURE_S):
+def audit(paths, labels=None, bands=None, overlap=None, triples=None, min_length_s=MIN_CAPTURE_S,
+          method=None):
     """The capture-audit report for `paths` (text exports, file.mdat::name,
     or whole .mdat files). bands: {name: (lo, hi)} passbands for solos the
     name does not identify; triples: explicit [(A, B, BOTH) names]."""
@@ -563,6 +564,7 @@ def audit(paths, labels=None, bands=None, overlap=None, triples=None, min_length
                                    '%s and %s: moving-mic floors differ by up to %.0f dB at %s Hz -- '
                                    'a left/right difference there can be noise, not the speakers'
                                    % (t['a'], t['b'], t['max_difference_db'], t['where_hz'])))
+    method_report = method_check(caps, rows, method) if method else None
     usable = [_usable(cap, row, profile, triple_rows) for cap, row in zip(caps, rows)]
     for row, use in zip(rows, usable):
         row['usable_for'] = use
@@ -570,7 +572,90 @@ def audit(paths, labels=None, bands=None, overlap=None, triples=None, min_length
                                       'sittings': _sittings(caps), 'triples': triple_rows,
                                       'twin_floors': twins,
                                       'moving_floor': floor_report(freqs, floor)},
+            'method_check': method_report,
             'table': [_table_line(r) for r in rows]}
+
+
+# ------------------------------------------------------------------ method
+# How a target was measured decides what a capture must look like before it
+# is scored against that target: a curve recorded as a long moving-mic RTA at
+# 128k / 1/48 octave reads differently from a 30-average 64k capture or a
+# fixed-mic sweep, and the difference looks like an EQ error. 'timing' is the
+# method every phase decision (delay, polarity, Phase control, all-pass)
+# needs: sweeps on one shared timing reference with a phase column.
+METHODS = {
+    'resonix': {'label': 'ResoNix target method: moving-mic average around the head and ears, '
+                         'RTA 128k, 1/48 octave, averages Forever',
+                'kind': 'rta', 'min_fft': 131072, 'rta_fraction': 48, 'min_length_s': 60.0,
+                'mic_path': 'moving, around the head and both ears'},
+    'mmm': {'label': 'the skill MMM: moving-mic RTA (64k or longer, one full pass)',
+            'kind': 'rta', 'min_fft': 65536, 'rta_fraction': None, 'min_length_s': MIN_CAPTURE_S,
+            'mic_path': 'moving, around the head'},
+    'timing': {'label': 'timed sweeps for phase decisions (delay, polarity, Phase control, all-pass)',
+               'kind': 'sweep', 'timing_reference': True,
+               'mic_path': 'fixed, three or more positions around the head'},
+}
+
+
+def method_flags(cap, method, length=None):
+    """Flags where one capture does not match `method` (a METHODS entry)."""
+    rew = cap['rew']
+    fmt = rew['format'] or {}
+    flags = []
+    kind = fmt.get('kind')
+    if method['kind'] == 'rta':
+        if kind != 'rta':
+            flags.append(_flag('problem', 'method_kind',
+                               'captured as %s; the method is an RTA capture: scored against this '
+                               'target it reads as an EQ error that is not there' % (kind or 'unknown')))
+            return flags
+        fft = fmt.get('fft_length')
+        if fft and method.get('min_fft') and fft < method['min_fft']:
+            flags.append(_flag('warn', 'method_fft',
+                               'FFT %d, the method uses %d or longer: bass bins are coarser than '
+                               'the target curve' % (fft, method['min_fft'])))
+        frac = fmt.get('rta_fraction')
+        if method.get('rta_fraction') and frac and frac != method['rta_fraction']:
+            flags.append(_flag('warn', 'method_resolution',
+                               'RTA 1/%d octave, the method uses 1/%d' % (frac, method['rta_fraction'])))
+        if length is not None and method.get('min_length_s') and length < method['min_length_s']:
+            flags.append(_flag('warn', 'method_short',
+                               'about %.0f s of averaging (%s averages); the method averages for '
+                               '%.0f s or more' % (length, fmt.get('averages'), method['min_length_s'])))
+    elif method['kind'] == 'sweep':
+        if kind != 'sweep':
+            flags.append(_flag('problem', 'method_kind',
+                               'captured as %s: no phase, so no delay, polarity or all-pass decision '
+                               'can come from it (EQ and level only)' % (kind or 'unknown')))
+            return flags
+        if method.get('timing_reference') and not cap['header'].get('timing_reference'):
+            flags.append(_flag('problem', 'method_no_timing_reference',
+                               'sweep without a stated acoustic or loopback timing reference: its phase '
+                               'is not on a time base shared with the other captures'))
+    return flags
+
+
+def method_check(caps, rows, method_name):
+    """Per-capture method flags (added to each row) and the set summary."""
+    if method_name not in METHODS:
+        raise ValueError('unknown --method %r (choose from %s)' % (method_name, ', '.join(sorted(METHODS))))
+    method = METHODS[method_name]
+    mismatched = []
+    for cap, row in zip(caps, rows):
+        fl = method_flags(cap, method, row.get('capture_length_s'))
+        row['flags'].extend(fl)
+        if fl:
+            mismatched.append(row['name'])
+    out = {'method': method_name, 'label': method['label'], 'mismatched': mismatched,
+           'matched': len(caps) - len(mismatched),
+           'ask_user': 'the files cannot say the mic path; the method expects: %s' % method['mic_path']}
+    if method['kind'] == 'sweep':
+        refs = {(c['rew']['format'] or {}).get('timing_reference') for c in caps
+                if (c['rew']['format'] or {}).get('kind') == 'sweep'} - {None}
+        if len(refs) > 1:
+            out['problem'] = ('captures mix %s timing references: only captures on the same '
+                              'reference share a time base' % ' and '.join(sorted(refs)))
+    return out
 
 
 def _twin_floors(freqs, caps):
@@ -655,4 +740,5 @@ def cli(args):
             raise ValueError('--band takes NAME=LO,HI (got %r)' % item)
         bands[name] = (lo, hi)
     return audit(args.captures, labels=args.labels, bands=bands, overlap=args.overlap,
-                 triples=[tuple(t) for t in args.triple or []], min_length_s=args.min_length_s)
+                 triples=[tuple(t) for t in args.triple or []], min_length_s=args.min_length_s,
+                 method=getattr(args, 'method', None))
