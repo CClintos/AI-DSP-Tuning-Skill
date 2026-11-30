@@ -3226,6 +3226,53 @@ def junction(args):
                          'any delay/polarity you carry to it')}
 
 
+def align_cmd(args):
+    """Junction delay / polarity / Phase control from timed solos at 3+ mic
+    positions, offered only when every position improves and no third-octave
+    of the overlap loses level (align.py). Read-only; writes nothing."""
+    import align as align_mod
+    n = len(args.lower)
+    if len(args.upper) != n or (args.together and len(args.together) != n):
+        raise ValueError('--lower, --upper (and --together) need one capture per mic position, '
+                         'in the same order')
+    if not args.dsp_rate:
+        raise ValueError('--dsp-rate is required: the CONFIRMED internal rate, never assumed')
+    fc = float(args.crossover)
+    freqs = measure.common_grid(max(20.0, fc / 4.0), min(20000.0, fc * 4.0), 96)
+    positions, notes = [], []
+    for i in range(n):
+        paths = [args.lower[i], args.upper[i]] + ([args.together[i]] if args.together else [])
+        loaded, more = _complex_exports(paths, freqs)
+        notes.extend(more)
+        if any(item['header']['timing_reference'] is None for item in loaded):
+            raise ValueError('position %d: a header does not state a timing reference -- align '
+                             'needs every capture on one acoustic or loopback timing reference' % (i + 1))
+        refusal = measure.unwrap_problem(*loaded, band=(fc / 2.6, fc * 2.3))
+        if refusal:
+            raise ValueError(refusal)
+        positions.append({'lower': loaded[0]['complex'], 'upper': loaded[1]['complex'],
+                          'together': loaded[2]['complex'] if args.together else None})
+    rep = align_mod.align(freqs, positions, fc, float(args.dsp_rate),
+                          tone_band=args.tone_band, labels=args.labels)
+    rep['meta']['window'] = 'direct-sound (FDW)' if args.direct_sound else 'as exported'
+    rep['notes'] = sorted(set(notes)) + rep['notes']
+    return rep
+
+
+def peak_budget_cmd(args):
+    """Clean peak SPL per speaker group at the seat vs what music needs
+    (budget.py). Read-only; writes nothing."""
+    import budget
+    with open(args.drivers, encoding='utf-8') as fh:
+        spec = json.load(fh)
+    margins = budget.channel_margins(args.afpx, fs=args.dsp_rate or 96000.0) if args.afpx else None
+    rep = budget.peak_budget(spec, margins=margins, listening_db=args.listening_db,
+                             crest_db=args.crest_db, step_db=args.emma_step_db)
+    rep['meta']['drivers'] = args.drivers
+    rep['meta']['afpx'] = args.afpx
+    return rep
+
+
 def check_doc_refs(core_path=None, methodology_path=None):
     """Validate canonical workflow section names and methodology anchors.
 
@@ -3770,6 +3817,32 @@ def build_parser():
                     help='the exports are direct-sound (decay.py fdw) responses')
     jn.add_argument('--out')
 
+    al = sub.add_parser('align', help='junction delay/polarity/Phase control from timed solos at '
+                                      '3+ mic positions, with a tone check (writes nothing)')
+    al.add_argument('--lower', nargs='+', required=True, help='lower driver solo, one per position (with phase)')
+    al.add_argument('--upper', nargs='+', required=True, help='upper driver solo, same positions and order')
+    al.add_argument('--together', nargs='+', help='both drivers together, same positions: checks the model')
+    al.add_argument('--crossover', required=True, type=float, help='crossover frequency, Hz')
+    al.add_argument('--dsp-rate', type=float, help='the CONFIRMED DSP internal sample rate, Hz')
+    al.add_argument('--tone-band', nargs=2, type=float, metavar=('LO', 'HI'),
+                    help='overlap whose third-octaves must not lose level (default crossover/2.6 to x2.3)')
+    al.add_argument('--labels', nargs='+', help='names for the positions')
+    al.add_argument('--direct-sound', action='store_true',
+                    help='the exports are direct-sound (decay.py fdw) responses')
+    al.add_argument('--out')
+
+    pk = sub.add_parser('peak-budget', help='clean peak SPL per speaker group at the seat vs what '
+                                            'music at your level needs (writes nothing)')
+    pk.add_argument('--drivers', required=True, help='JSON: {"groups": [{name, channels, '
+                    'sensitivity_db_1w, rated_w, amp_w, distances_m, cabin_gain_db, xmax_spl_1m_db, '
+                    'box_loss_db, digital_margin_db}]}')
+    pk.add_argument('--afpx', help='tune: digital margin per channel from its trims and EQ peaks')
+    pk.add_argument('--dsp-rate', type=float, help='DSP internal rate for the EQ model (default 96 kHz)')
+    pk.add_argument('--listening-db', type=float, default=85.0, help='average level at the seat')
+    pk.add_argument('--crest-db', type=float, default=15.0, help='music crest factor')
+    pk.add_argument('--emma-step-db', type=float, default=6.0, help='the EMMA volume step')
+    pk.add_argument('--out')
+
     cp = sub.add_parser('capture-plan', help='what to capture, named, with REW settings and limits')
     cp.add_argument('--goal', nargs='+', default=['tone', 'lr', 'bass'],
                     help='tone lr bass xo stability repeat frames validate, or all (default: tone lr bass); bass3 (by name only): the sweeps bass-optimize needs')
@@ -3835,6 +3908,9 @@ def build_parser():
                     help='a cancel-check set by capture name (default: found from the names)')
     ca.add_argument('--overlap', type=float, help='RTA overlap if not REW\'s maximum (0-1)')
     ca.add_argument('--min-length-s', type=float, default=capture_audit.MIN_CAPTURE_S)
+    ca.add_argument('--method', choices=sorted(capture_audit.METHODS),
+                    help='flag captures that do not match how the target (resonix), the skill'
+                         ' MMM (mmm) or a phase decision (timing) needs them measured')
     ca.add_argument('--out')
 
     co = sub.add_parser('coherence', help='summation coherence from an A, B, A+B triple')
@@ -4102,7 +4178,7 @@ def _dispatch(args):
             print(text)
     elif args.cmd == 'apply':
         print(json.dumps(apply_plan(args.plan), indent=2))
-    elif args.cmd in ('analyze', 'propose', 'source-audit', 'imaging', 'junction', 'probe',
+    elif args.cmd in ('analyze', 'propose', 'source-audit', 'imaging', 'junction', 'probe', 'align', 'peak-budget',
                       'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
@@ -4119,7 +4195,7 @@ def _dispatch(args):
         import stereo_refine
         import bassopt
         report = {'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
-                  'imaging': imaging, 'junction': junction, 'probe': probe,
+                  'imaging': imaging, 'junction': junction, 'probe': probe, 'align': align_cmd, 'peak-budget': peak_budget_cmd,
                   'refine': refine, 'ab-make': ab_make,
                   'ab-result': ab_result, 'mmm-compare': mmm_compare,
                   'lr-match': lr_match, 'verify': verify,

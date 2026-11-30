@@ -906,6 +906,21 @@ channel carries everything above it only if you move the whole stack — so
 when the fix is "shift the midrange", ask whether the tweeter should move
 with it.
 
+
+**One pass across positions, with a tone check (`align`).** With timed solos of
+both drivers at three or more mic positions on one timing reference, `align`
+scores every delay step (one crossover period either way), polarity and
+Phase-control step on the upper channel. It offers a change only when the
+junction sum improves at every position and no third-octave of the overlap
+loses level. Both rules come from a real car: the tweeter delay surface was
+periodic at one crossover cycle and its optimum moved 4-8 samples between
+positions 20 cm apart, and the only delay that improved the 1.8-3.6 kHz
+junction at all four positions took 2-3 dB out of 1.26-2 kHz, where the
+tweeter's shallow acoustic skirt still overlapped the mid. Junction loss is
+weighted by |a||b| and does not see that trade. Give `--together` captures:
+their mismatch with the solo model (over 1 dB rms) holds every candidate for
+review. Above about 1 kHz run it again on direct-sound exports and keep only
+what passes both.
 ### Reading a junction: phase score, sum loss, and which window
 
 `python scripts/pipeline.py junction --lower MID.txt --upper TW.txt
@@ -2200,6 +2215,15 @@ capture profile (`capture.auto_profile`) and add a note when the captures
 they were given differ in any of those settings; only what the files cannot
 say is left to ask: the noise type, mic aim, engine state, seat and path.
 
+
+**Does the capture match the method (`capture-audit --method`)?** A target is
+only comparable with captures made the way the target was made. `resonix`
+expects a long moving-mic RTA at 128k and 1/48 octave around the head and
+both ears; `mmm` the skill's own 64k moving-mic pass; `timing` a sweep on a
+stated acoustic or loopback timing reference, one reference across the set,
+which every delay, polarity, Phase-control and all-pass decision needs. RTA
+captures can feed EQ and level only. The files cannot state the mic path, so
+the report names the path to confirm with the user.
 ### From captures to a tune: what `next` lists, and the order to act on it
 
 `pipeline.py next --captures <everything> [--afpx <tune>] [--dsp-rate
@@ -2779,6 +2803,21 @@ reason; `refine` drops the move and names it in `notes`. Every zone needs a
 reason — the physical fact it protects — so a later session can tell a guard
 from a habit. Add one only from evidence: an MMM-vs-fixed-mic disagreement, a
 null that moves with the head, a notch present in every sitting.
+
+### Peak power budget
+
+Every EQ boost spends amplifier power (+3 dB needs twice the power there),
+and a channel trimmed down never reaches its amplifier's rating. `peak-budget`
+reads each group's sensitivity, rated power, amplifier power, seat distance,
+cabin gain and Xmax ceiling from a drivers file, takes each channel's digital
+margin (output trim plus the EQ cascade's peak in its passband) from the tune,
+and reports the clean peak SPL at the seat against music at the listening
+level (average + 15 dB crest by default) and after the EMMA +6 dB step. A
+group that falls short gets no boost: cut the other groups instead. It is a
+prediction from specs that assumes DSP full scale drives each amplifier to
+its rating; routing-matrix gains are not included, and a measured
+`emma-volume` step outranks it. A group playing only part of the spectrum
+meets band peaks below the broadband peak: set `band_peak_offset_db`.
 
 ## Judge by ear only at matched loudness, blind
 

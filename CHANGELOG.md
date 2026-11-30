@@ -2,6 +2,28 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## Unreleased
+
+- **`align`: one junction across 3+ mic positions, with a tone check.**
+  Delay (one crossover period either way), polarity and every Phase-control
+  step on the upper channel, from timed solos on one timing reference. A
+  change is offered only when the junction sum improves at every position
+  and no third-octave of the overlap (default crossover/2.6 to x2.3) loses
+  level. Built from a Golf MK7 case where the only all-position junction win
+  (a one-cycle tweeter delay) took 2-3 dB out of 1.26-2 kHz; `align` rejects
+  it on those captures. Together captures check the solo model (over 1 dB rms
+  holds candidates for review). Writes nothing.
+- **`capture-audit --method resonix|mmm|timing`.** Flags captures that do not
+  match how the target was measured (FFT length, RTA resolution, averaging
+  time) or what a phase decision needs (an RTA has no phase; a sweep needs a
+  stated timing reference; one reference across the set), and names the mic
+  path to confirm.
+- **`peak-budget`.** Clean peak SPL per speaker group at the seat from a
+  drivers file and the tune's per-channel digital margin (trim + EQ peak),
+  limited by amplifier power at that margin, rated power or Xmax, against
+  music at the listening level and after the EMMA +6 dB step. Predicted from
+  specs; a measured `emma-volume` step outranks it.
+
 ## 1.35.0
 
 - **One image-mode cut per peak.** Two cuts fitted side by side to one peak
