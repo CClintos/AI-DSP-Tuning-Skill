@@ -1354,6 +1354,17 @@ the largest lead not past 0.3 ms whose trim fits, and returns every option.
 These are stage decisions — never write a gain that equalizes the sides
 without a measured level delta behind it, and never as a side effect of EQ.
 
+A by-ear tiebreaker for a small pull left after that, useful above all with
+MMM, which has no time information: play a hard-left and then a hard-right
+track at the seat. If one sounds louder, the level cue is off: trim that
+side, only by the level difference `lr-match` measures. If both sound equally
+loud and a centre vocal still leans, what is left is time: delay the side it
+leans toward in steps of
+0.05-0.1 ms, keeping any lead within the 0.3 ms above. Loudness between sides
+is only judged to about 1 dB, and time steering works on transients far
+better than on sustained high tones, so judge it on a vocal and keep a step
+only if it survives normal head movement.
+
 ### The image outranks the crossover above ~300 Hz
 
 When a junction's delay search and the L/R image disagree, decide by band.
@@ -2593,6 +2604,26 @@ evidence level.
   listeners (trained listeners choose less of both), so the last tonal word
   belongs to a blind, level-matched A/B (`voice-variants`, `ab-make`, `prefs`,
   `listening-level`).
+- **Move your head before you cut what you heard.** When a note sounds harsh
+  or pokes out by ear, move the head 5-10 cm side to side and forward. If it
+  comes and goes with the movement, it is interference at that spot
+  (reflections, comb filtering, head shadow above ~1 kHz), the by-ear version
+  of a dip that moves between mic positions: not an EQ target. Interference
+  between direct and reflected sound is non-minimum-phase and cannot be EQ'd
+  away, and binaural hearing separates what a microphone cannot (Toole,
+  "The Measurement and Calibration of Sound Reproducing Systems", JAES 2015).
+  Only what holds through normal head movement goes forward, and it still
+  needs to show in the MMM capture before a filter is fitted.
+- **A slow sine sweep by ear finds rattles, not tone.** Sweeping a single tone
+  through the system is a good way to find buzzes, rattles and narrow
+  position-specific peaks. It is a poor tonal judge: steady tones in a cabin
+  are dominated by standing waves and comb notches that music averages out,
+  and the ear is most sensitive around 2-5 kHz, so tones there always seem to
+  stick out. A rattle goes to `audible-study` triage or a physical fix; a
+  tonal stand-out needs the head-movement test above and an MMM capture that
+  shows it before any cut: MMM is pink noise averaged over the head area,
+  which is the right tonal judge, and a single tone at one head position is
+  not.
 
 ### Reading a listening sheet against the measurements
 
@@ -2897,6 +2928,23 @@ driver's excursion; check it (`hpf_excursion_risk`) before the user tries it at
 volume. A candidate the user likes is set by hand in PC-Tool, then re-measured
 and compared blind like any other change.
 
+Two cheap ways to generate candidates worth probing:
+
+- **Family, not just frequency.** At the same corner a Butterworth low-pass
+  is -3 dB and a Linkwitz-Riley -6 dB, so a Butterworth keeps more of the
+  driver's level just below the corner, which helps a driver that is short
+  of output there. It also changes how the pair sums: a Linkwitz-Riley pair
+  adds flat in phase, an even-order Butterworth pair peaks about +3 dB at
+  the corner, and a mixed pair is flat by design neither way. So judge it at
+  the junction: `probe` with timed sweeps, or with MMM only, re-capture the
+  pair and its sum after the change and compare them with `mmm-compare`.
+- **Keep the skirt under the target.** Outside the overlap a driver's
+  acoustic response should fall below its own target, not ride above it: a
+  skirt above target adds to the neighbour's output and builds a bump in
+  the sum. When it rides above, a higher corner with a steeper slope can keep
+  the passband level and still drop the skirt under target, instead of
+  spending PEQ on it (`acoustic-xo` reports where the skirt sits).
+
 ## Bass is a level decision before it is an EQ decision
 
 The sub-to-front balance is one of the most audible properties of a car tune,
@@ -2910,6 +2958,17 @@ confirming at the sub/midbass junction that the deficit is not a cancellation.
 `propose`'s default fit band starts at 60 Hz; a deviation below it is now
 named in the notes instead of passing silently — fit the sub region on the sub
 measurement with `--fit-band` if it is shape, not level.
+
+Set bass levels against what actually plays together. Two equal sources add
+6 dB in phase and 3 dB as a power sum, and left and right sit between the two
+in the bass: on the 2026-07-14 MMM fixtures the left+right mids added
+5.1-5.5 dB over the louder side at 100-125 Hz (`coherence` rho 0.66-1.05) but
+only 2.8-3.9 dB at 200-400 Hz (rho 0.28-0.43). So a sub levelled against ONE
+side's solo ends up several dB light, by an amount no fixed number gives. Compare like
+with like instead: the MMM set's `Sub` against `Midbass Both`, and
+`Sub Midbass Both` for the result. Since output trims only cut, start from
+the channel with the least headroom (the "weakest link": no trim left and no
+amplifier gain to raise) and bring the others to it.
 
 When a sub/midbass change is probed, give the probe both front junctions it
 touches (sub–left woofer and sub–right woofer), the woofer–tweeter junctions

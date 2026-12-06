@@ -139,6 +139,23 @@ class RealCoherence(unittest.TestCase):
         self.assertTrue(all(hz < 5000 for hz in read))            # noise-only bands not read
         self.assertGreater(band[1], 2000)
 
+    def test_left_right_bass_gain_is_not_a_fixed_six_db(self):
+        # methodology §Bass is a level decision quotes these numbers.
+        rows, _floor, _band = mmm.triple_rows(
+            [_f("Front Left Mid"), _f("Front Right Mid"), _f("Both Mids")],
+            [_f("Front Left Tweeter"), _f("Front Right Tweeter")])
+        read = {r["hz"]: r for r in rows if r["rho"] is not None}
+
+        def gain(hz):
+            r = read[hz]
+            return r["both_db"] - max(r["a_db"], r["b_db"])
+        for hz in (99.2, 125.0):
+            self.assertGreater(gain(hz), 5.0)
+            self.assertLess(gain(hz), 6.0)
+        for hz in (198.4, 250.0, 315.0, 396.9):
+            self.assertLess(read[hz]["rho"], 0.5)
+            self.assertLess(gain(hz), 4.0)
+
 
 class RealNext(unittest.TestCase):
     def test_next_routes_the_set(self):
