@@ -4,6 +4,19 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- **Ideas from a six-part start-to-finish tuning series, vetted.** Five
+  additions to `methodology.md`, each tested against acoustics and REW's
+  documentation first: a "pair-sum excess" class (a peak only in the L+R sum
+  gets one identical cut on both sides, never a delay change); the
+  head-movement test before cutting anything heard by ear, and why a slow
+  sine sweep finds rattles but not tone (Finishing touches); a hard-left /
+  hard-right loudness tiebreaker for level-or-time centring; Butterworth vs
+  Linkwitz-Riley and "skirt under target" as crossover candidates for
+  `probe`; and the +6 dB coherent-bass allowance when levels are set from
+  solos. The full list, including what was disputed or rejected and why, is
+  in `docs/research/2026-12-06-raw-cat-sq-tuning-series.md`. Docs only; no
+  code or command changed.
+
 - **`align`: one junction across 3+ mic positions, with a tone check.**
   Delay (one crossover period either way), polarity and every Phase-control
   step on the upper channel, from timed solos on one timing reference. A

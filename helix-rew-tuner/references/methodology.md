@@ -634,6 +634,14 @@ For each region, decide the **type** before proposing a fix:
 - **Phase cancellation** — solos are individually healthy, but their *sum* dips
   (below the incoherent power-sum). → polarity → delay → all-pass ladder. **Never a
   boost.**
+- **Pair-sum excess (constructive)** — the mirror case: both solos are healthy
+  at that frequency, but the pair sum *peaks* above the incoherent power-sum,
+  and the timing is already right for the image. On a left/right pair, do not
+  move delay or polarity to flatten it (that is an image decision); if the
+  excess holds across the head area (MMM `coherence` near +1, or 2-3
+  positions), one identical cut on both sides is the tonal fix and keeps the
+  pair phase-symmetric. If it moves between positions it is spatial: leave it.
+  Cut only, broad as the excess allows.
 - **Modal / reflection / spatial null** — a deep dip that appears in the solos too,
   moves across mic positions, or has wild excess group delay. → do **not** correct;
   boosting it wastes headroom and fixes nothing. Report it as non-correctable.
@@ -1351,6 +1359,13 @@ inter-channel time changes about 0.29 ms per 10 cm of head movement while
 level barely moves, so a time-made centre is narrower in space; and past about
 ±0.3 ms the image becomes less certain. `centre_steering` therefore recommends
 the largest lead not past 0.3 ms whose trim fits, and returns every option.
+
+A by-ear tiebreaker for a small residual pull after that: play a hard-left
+and then a hard-right track at the seat. If the two sound equally loud, the
+level cue is already balanced and what is left is time: add delay to the
+side the image leans toward, in steps of about 0.05-0.1 ms. If one sounds louder, trim that side's
+level first. Loudness between the two sides is only judged to about 1 dB, so
+confirm the result with `imaging` and a mono vocal before keeping it.
 These are stage decisions — never write a gain that equalizes the sides
 without a measured level delta behind it, and never as a side effect of EQ.
 
@@ -2593,6 +2608,21 @@ evidence level.
   listeners (trained listeners choose less of both), so the last tonal word
   belongs to a blind, level-matched A/B (`voice-variants`, `ab-make`, `prefs`,
   `listening-level`).
+- **Move your head before you cut what you heard.** When a note sounds harsh
+  or pokes out by ear, move the head 5-10 cm side to side and forward. If it
+  comes and goes with the movement, it is interference at that spot
+  (reflections, comb filtering, head shadow above ~1 kHz), the by-ear version
+  of a dip that moves between mic positions: not an EQ target. Only what holds
+  through normal head movement goes forward, and it still needs a capture
+  that shows it before a filter is fitted.
+- **A slow sine sweep by ear finds rattles, not tone.** Sweeping a single tone
+  through the system is a good way to find buzzes, rattles and narrow
+  position-specific peaks. It is a poor tonal judge: steady tones in a cabin
+  are dominated by standing waves and comb notches that music averages out,
+  and the ear is most sensitive around 2-5 kHz, so tones there always seem to
+  stick out. A rattle goes to `audible-study` triage or a physical fix; a
+  tonal stand-out needs the head-movement test above and an MMM capture that
+  shows it before any cut.
 
 ### Reading a listening sheet against the measurements
 
@@ -2897,6 +2927,21 @@ driver's excursion; check it (`hpf_excursion_risk`) before the user tries it at
 volume. A candidate the user likes is set by hand in PC-Tool, then re-measured
 and compared blind like any other change.
 
+Two cheap ways to generate candidates worth probing:
+
+- **Family, not just frequency.** At the same corner a Butterworth low-pass
+  is -3 dB and a Linkwitz-Riley -6 dB, so a Butterworth keeps more of the
+  driver's level just below the corner, which helps a driver that is short
+  of output there. It also changes how the pair sums: against a Linkwitz-
+  Riley neighbour it no longer adds flat by design, so probe it at the
+  junction rather than choosing it for the corner level alone.
+- **Keep the skirt under the target.** Outside the overlap a driver's
+  acoustic response should fall below its own target, not ride above it: a
+  skirt above target adds to the neighbour's output and builds a bump in
+  the sum. When it rides above, a higher corner with a steeper slope can keep
+  the passband level and still drop the skirt under target, instead of
+  spending PEQ on it (`acoustic-xo` reports where the skirt sits).
+
 ## Bass is a level decision before it is an EQ decision
 
 The sub-to-front balance is one of the most audible properties of a car tune,
@@ -2910,6 +2955,16 @@ confirming at the sub/midbass junction that the deficit is not a cancellation.
 `propose`'s default fit band starts at 60 Hz; a deviation below it is now
 named in the notes instead of passing silently — fit the sub region on the sub
 measurement with `--fit-band` if it is shape, not level.
+
+When the levels are set from solos rather than from the system sum, allow for
+how the solos add. Two equal sources in phase sum 6 dB above either one, and
+two incoherent ones 3 dB. Below about 200 Hz left and right are coherent
+across the head, so a sub solo set level with ONE side's front solo ends up
+about 6 dB light against both sides playing; in the treble the sides add
+closer to 3 dB. Compare like with like (sub against `Midbass Both`, as the
+MMM capture set does), or add the 6 dB on purpose. Since output trims only
+cut, start from the channel with the least headroom (the "weakest link":
+no trim left and no amplifier gain to raise) and bring the others to it.
 
 When a sub/midbass change is probed, give the probe both front junctions it
 touches (sub–left woofer and sub–right woofer), the woofer–tweeter junctions
