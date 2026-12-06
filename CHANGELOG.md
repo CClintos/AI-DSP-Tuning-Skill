@@ -4,6 +4,19 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- **Ideas from a six-part start-to-finish tuning series, vetted for MMM.**
+  Four additions to `methodology.md`, each checked against sources and, where
+  data allowed, the real MMM fixtures: the head-movement test before cutting
+  anything heard by ear, and why a slow sine sweep finds rattles but not tone
+  (Finishing touches); a hard-left / hard-right loudness tiebreaker for a
+  small leftover image pull, the only time cue an MMM user has; Butterworth
+  vs Linkwitz-Riley and "skirt under target" as crossover candidates; and
+  levelling the sub against what plays together, because L+R bass does not
+  add a fixed 6 dB (5.1-5.5 dB at 100-125 Hz, 2.8-3.9 dB at 200-400 Hz on
+  the fixtures, now pinned by a test). A proposed "pair-sum excess" class was
+  dropped: on MMM captures it does not appear. The full list is in
+  `docs/research/2026-12-06-raw-cat-sq-tuning-series.md`. No command changed.
+
 - **`align`: one junction across 3+ mic positions, with a tone check.**
   Delay (one crossover period either way), polarity and every Phase-control
   step on the upper channel, from timed solos on one timing reference. A
