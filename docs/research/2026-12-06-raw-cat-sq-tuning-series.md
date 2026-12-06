@@ -19,15 +19,25 @@ and what this skill already does. Verdicts: **adopted** (added to the skill),
 **covered** (the skill already does this, often more rigorously),
 **disputed** (partly right, with a caveat), **rejected**.
 
-## Adopted
+## Adopted (re-checked for MMM, the owner's measurement method)
 
-| Idea | Where | Added to |
+"Tested" means checked against the 2026-07-14 MMM fixtures in
+`tests/fixtures/real/` with the skill's own `coherence` tool; "inferred" means
+from sources and theory only.
+
+| Idea | Where | Added to | MMM check | Evidence |
+|---|---|---|---|---|
+| Move the head before cutting something heard; if it comes and goes it is interference at that spot | P6 31:27, 40:17 | §Finishing touches | By ear, so method-independent; the confirming capture is MMM | Inferred. Toole 2015 (JAES, "The Measurement and Calibration of Sound Reproducing Systems"): reflection interference is non-minimum-phase and not correctable by EQ; binaural hearing separates what a mic cannot |
+| A slow sine sweep by ear finds rattles, not tone | P6 38:53 | §Finishing touches (caution) | MMM pink noise over the head area is the tonal judge, a tone at one spot is not | Inferred. ISO 226 equal-loudness (already used by `listening-level`); standing waves dominate steady tones |
+| Hard-left / hard-right loudness tiebreaker for a small leftover image pull | P6 16:45-20:21 | §Placing the phantom centre | Rewritten for MMM: MMM has no time data, so this by-ear step is the only time cue an MMM user has; level part bounded by `lr-match` | Inferred. Lee & Rumsey 2013 (time/level trading, already cited); time panning weak on sustained high tones (already in the skill) |
+| Butterworth vs Linkwitz-Riley corner level; keep the skirt under target | P3 04:45-06:20, 23:16; P4 00:31, 06:40-08:43 | §Crossover what-ifs | Rewritten: with MMM only, judge a family change by re-capturing the pair and sum and `mmm-compare`; `acoustic-xo` reads a skirt from an MMM solo | Inferred. LR is -6 dB at the corner and sums flat; even-order Butterworth is -3 dB and sums to a +3 dB peak (Linkwitz-Riley filter, Wikipedia) |
+| L+R bass does not add a fixed 6 dB; level the sub against what plays together | P4 22:51-30:13 | §Bass is a level decision | **Tested.** Mids L+R added 5.1-5.5 dB over the louder side at 100-125 Hz (rho 0.66-1.05) and 2.8-3.9 dB at 200-400 Hz (rho 0.28-0.43). The video's fixed +5-6 dB is right only in the lowest band; rewritten to "compare like with like" (`Sub` vs `Midbass Both`) and pinned by a test | Tested on one car, one session |
+
+## Dropped after the MMM test
+
+| Idea | Where | Why |
 |---|---|---|
-| A peak only in the L+R sum, with both solos clean and timing right, is constructive interference: cut it identically on both sides rather than moving delay | P6 08:34-11:22 | methodology §Classify the problem (new "pair-sum excess" class), gated on it holding across the head area |
-| Move the head before cutting something heard; if it comes and goes it is interference at that spot | P6 31:27, 40:17 | methodology §Finishing touches |
-| Hard-left / hard-right loudness check to decide level or time for a small residual image pull | P6 16:45-20:21 | methodology §Placing the phantom centre, as a tiebreaker confirmed by `imaging` |
-| Butterworth vs Linkwitz-Riley low-pass for level at the corner; choose slopes so the skirt falls below target | P3 04:45-06:20, 23:16; P4 00:31, 06:40-08:43 | methodology §Crossover what-ifs, as candidates for `probe` |
-| Level-matching from solos: subs need about +6 dB over one side's solo because L+R sum coherently in the bass; start from the weakest link | P4 22:51-30:13 | methodology §Bass is a level decision |
+| "Pair-sum excess": a peak only in the L+R sum gets an identical cut on both sides | P6 08:34-11:22 | **Tested.** On the MMM fixtures L+R above 500 Hz add as a power sum (rho about 0), and the largest excess of the pair sum over the power sum, smoothed to 1/6 octave, was 2.2 dB near 330 Hz (mids) and 1.2 dB near 2.8 kHz (tweeters), which is ordinary partial coherence, not a fault. A narrow constructive peak like the video's 852 Hz is a fixed-position effect that a moving mic averages out. When one does survive in an MMM System Sum, `propose` already fits a cut to it on both channels, so the new class added nothing for an MMM user |
 
 ## Disputed
 
