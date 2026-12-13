@@ -99,7 +99,7 @@ def _floor(paths, freqs, label='--floor'):
 
 # ------------------------------------------------------------------ B1
 def summation_coherence(freqs, pa_db, pb_db, pab_db, floor_db=None, centres=None,
-                        max_gap_db=10.0, min_snr_db=10.0, band=None):
+                        max_gap_db=10.0, min_snr_db=10.0, band=None, stereo=False):
     """Per fractional-octave band: rho = (P_AB - P_A - P_B) / (2 sqrt(P_A P_B)).
 
     Reported only where the two parts are within max_gap_db of each other (a
@@ -133,6 +133,25 @@ def summation_coherence(freqs, pa_db, pb_db, pab_db, floor_db=None, centres=None
         else:
             pa, pb, pab = _p(la[i]), _p(lb[i]), _p(lab[i])
             rho = (pab - pa - pb) / (2.0 * math.sqrt(pa * pb))
+            if stereo:
+                lo, hi = c / 2**(1/6), c * 2**(1/6)
+                if abs(rho) > 1 + 1e-9:
+                    row['stereo_hold'] = 'outside physical sum bounds'
+                elif band is None or lo < band[0] or hi > band[1]:
+                    row['stereo_hold'] = 'need full shared passband coverage'
+                else:
+                    # Real equal-power input correlations 0 and 0.5. A
+                    # correlation of 1 recovers the measured pair exactly.
+                    row['stereo_delta_db'] = {
+                        'independent': round(float(_db((pa+pb)/pab)), 2),
+                        'half_correlated': round(float(_db(.5*(pa+pb+pab)/pab)), 2)}
+                    # A true channel trim scales its power by g^2 and
+                    # the real cross term by g. This is NOT a PEQ model.
+                    g = 10**(-1/20)
+                    for name, own, other in (('a', pa, pb), ('b', pb, pa)):
+                        power = g*g*own + other + g*(pab-pa-pb)
+                        row['trim_minus_1db_on_'+name+'_pair_delta_db'] = (
+                            round(float(_db(power/pab)), 2) if power > 1e-12*pab else None)
             row['rho'] = round(float(rho), 2)
             row['verdict'] = ('inconsistent' if abs(rho) > 1.1 else
                               'coherent' if rho >= 0.7 else
@@ -176,17 +195,31 @@ def shared_passband(paths):
     return (lo, hi) if hi > lo else None
 
 
-def triple_rows(paths, floor_paths=None, min_snr_db=10.0):
+def triple_rows(paths, floor_paths=None, min_snr_db=10.0, stereo=False):
     loaded = [_load(p) for p in paths]
     live = np.logical_and.reduce([s for _d, s in loaded])
     dbs = [np.where(live, d, np.nan) for d, _s in loaded]
     floor = _floor(floor_paths, GRID)
     band = shared_passband(paths)
-    return summation_coherence(GRID, *dbs, floor_db=floor, min_snr_db=min_snr_db, band=band),         floor, band
+    if stereo and band is not None:
+        covered = GRID[live]
+        if not len(covered):
+            raise ValueError('no common stereo capture coverage')
+        band = (max(band[0], covered[0]), min(band[1], covered[-1]))
+    rows = summation_coherence(GRID, *dbs, floor_db=floor, min_snr_db=min_snr_db,
+                               band=band, stereo=stereo)
+    return rows, floor, band
 
 
 def coherence_cmd(args):
-    rows, floor, band = triple_rows([args.a, args.b, args.together], args.floor, args.min_snr_db)
+    paths = [args.a, args.b, args.together]
+    stereo = getattr(args, 'stereo_pair', False)
+    if stereo:
+        import pipeline
+        pipeline._independent_capture_paths(paths)
+        if len(set(paths)) != 3:
+            raise ValueError('stereo pair needs three separate captures')
+    rows, floor, band = triple_rows(paths, args.floor, args.min_snr_db, stereo=stereo)
     counts = {}
     for r in rows:
         counts[r['verdict']] = counts.get(r['verdict'], 0) + 1
@@ -202,6 +235,17 @@ def coherence_cmd(args):
                      'before fixing this with EQ or level' % ', '.join('%g' % h for h in quad))
     hdrs = [measure.read_export_header(p) for p in (args.a, args.b, args.together)]
     smooth = {('none' if h['unsmoothed'] else h['smoothing']) for h in hdrs}
+    if stereo:
+        notes.append('Trim probes are separate -1 dB gain changes on A or B with identical excitation, '
+                     'not PEQ predictions. Null means near-total cancellation.')
+        notes.append('Model only: dB relative to identical L/R excitation, at equal per-channel '
+                     'power. Compare broad changes across mixes. Never EQ this difference or infer image position.')
+        if len(smooth) > 1 or None in smooth:
+            for row in rows:
+                if row.pop('stereo_delta_db', None) is not None:
+                    for side in ('a', 'b'):
+                        row.pop('trim_minus_1db_on_'+side+'_pair_delta_db', None)
+                    row['stereo_hold'] = 'unmatched or unknown smoothing'
     if len(smooth) > 1:
         notes.append('the three captures were exported with different smoothing (%s): rho is '
                      'not trustworthy until they match' % ', '.join(sorted(map(str, smooth))))

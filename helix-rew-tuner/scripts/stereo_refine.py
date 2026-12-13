@@ -5,6 +5,32 @@ import measure
 import tunelib
 
 
+def _balance_moves(f, current, used, band, mismatch):
+    """Try opposite gain steps at overlapping bells outside the solo shortlist.
+    The current signed residual sets direction and size, never a fixed blend.
+    """
+    for i, left in enumerate(current[0]):
+        if left is None or (0, i) in used or not band[0] <= left[0] <= band[1]:
+            continue
+        for j, right in enumerate(current[1]):
+            if right is None or (1, j) in used or not band[0] <= right[0] <= band[1]:
+                continue
+            if abs(np.log2(left[0]/right[0])) > min(1/6, .5/max(left[1], right[1])):
+                continue
+            error = np.interp(np.sqrt(left[0]*right[0]), f, mismatch)
+            # Split the mismatch across the two sides, up to 1.5 dB each.
+            steps = min(6, int(round(abs(error)*2)))
+            if not steps:
+                continue
+            for n in sorted({steps, max(1, steps//2)}):
+                shift = float(np.sign(error)*n*.25)
+                gains = (left[2]-shift, right[2]+shift)
+                if not all(-15 <= g < 0 for g in gains):
+                    continue
+                yield [(None, None, side, idx, 'refit', old, (*old[:2], gains[side]))
+                       for side, idx, old in ((0, i, left), (1, j, right))]
+
+
 def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings=None, move_checks=None):
     if not np.isfinite(fs) or fs <= 0 or not 1 <= max_edits <= 8:
         raise ValueError('confirmed positive DSP rate and 1-8 edits required')
@@ -38,9 +64,19 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
     current_cost, current_lr = base_cost, base_lr
     ceilings = ceilings or [np.full(len(f), 3.), np.full(len(f), 3.)]
 
+    # At each bin the change in |L-R| is worst at one of the extreme
+    # repeat differences (the ERB smoother is linear in dB). No pass pairing
+    # or quadratic expansion is needed, even with unequal repeat counts.
+    sm = [np.array([tunelib.masked_erb_smooth(f, r, sel) for r in side]) for side in runs]
+    extremes = np.array([sm[0].min(0)-sm[1].max(0), sm[0].max(0)-sm[1].min(0)])[:, sel]
+
+    def local_loss(transfer):
+        delta = tunelib.masked_erb_smooth(f, transfer[0]-transfer[1], sel)[sel]
+        return float(np.max(np.abs(extremes+delta)-np.abs(extremes)))
+
     def assess(pair):
         transfer, cards, lr = evaluate(pair)
-        if lr > base_lr+.25 or any(c['verdict'] == 'regressed' for c in cards):
+        if local_loss(transfer) > .5 or lr > base_lr+.25 or any(c['verdict'] == 'regressed' for c in cards):
             return None
         for side in range(2):
             before_sm = tunelib.masked_erb_smooth(f, dev[side], sel)
@@ -91,6 +127,10 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
             options.append(sorted(choices, key=lambda x: x[:2])[:4])
         moves = [[c] for group in options for c in group]
         moves += [[a, b] for a in options[0] for b in options[1]]
+        if len(edits)+2 <= max_edits:
+            delta, _, _ = evaluate(current)
+            mismatch = tunelib.masked_erb_smooth(f, mean[0]-mean[1]+delta[0]-delta[1], sel)
+            moves.extend(_balance_moves(f, current, used, band, mismatch))
         best = None
         for move in moves:
             if len(edits)+len(move) > max_edits:
@@ -117,10 +157,12 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
         for _, _, side, i, action, before, new in move:
             used.add((side, i))
             edits.append({'side': ('left', 'right')[side], 'index': i, 'action': action, 'old': before, 'new': new})
-    _, cards, lr = evaluate(current)
+    final, cards, lr = evaluate(current)
     return {'banks': [[b for b in bank if b is not None] for bank in current], 'old_banks': old,
             'edits': edits, 'judging': cards, 'baseline_lr_mismatch_db': base_lr,
-            'final_lr_mismatch_db': lr, 'decision_margins_db': margins,
+            'final_lr_mismatch_db': lr,
+            'worst_local_lr_increase_db': max(0., local_loss(final)),
+            'peak_mean_solo_change_db': float(np.max(np.abs((final[0]+final[1])[sel]))/2), 'decision_margins_db': margins,
             'target_anchor_db': anchor, 'unchanged': not edits,
             'prediction_sample_rate_hz': fs, 'predicted_not_measured': True}
 

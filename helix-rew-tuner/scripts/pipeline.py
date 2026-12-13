@@ -3919,6 +3919,8 @@ def build_parser():
     co.add_argument('--together', required=True)
     co.add_argument('--floor', nargs='+', help='band-limited solos and/or a moving ambient capture')
     co.add_argument('--min-snr-db', type=float, default=10.0)
+    co.add_argument('--stereo-pair', action='store_true',
+                    help='confirm matched L/R MMM with identical signal together, model other input correlations')
     co.add_argument('--out')
 
     a4 = sub.add_parser('mmm-align', help='junction delay/polarity from four MMM captures (writes nothing)')

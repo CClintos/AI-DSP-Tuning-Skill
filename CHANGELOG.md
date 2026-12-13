@@ -4,6 +4,10 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- Stereo MMM refinement tries opposite gain steps for overlapping cuts and
+  guards local L/R balance across all pass combinations. Optional coherence
+  --stereo-pair compares identical and less correlated input signals.
+
 - **Ideas from a six-part start-to-finish tuning series, vetted for MMM.**
   Four additions to `methodology.md`, each checked against sources and, where
   data allowed, the real MMM fixtures: the head-movement test before cutting

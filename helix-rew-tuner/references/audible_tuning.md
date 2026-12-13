@@ -141,7 +141,44 @@ regional regression; L/R mismatch is checked over the supported 700-5000 Hz
 region. Changes must beat measured repeat disagreement and a 0.5 dB decision
 floor; neutral removals have a 0.02 dB simplicity tolerance. These are engineering
 margins. Search is limited to eight edits and a shortlist of four moves per
-side each round; it does not establish a globally optimal bank.
+side each round, plus opposite gain trials on overlapping cuts. It does not
+establish a globally optimal bank.
+
+For existing overlapping cuts, try splitting the local signed L/R residual
+between the channels, and a smaller step, capped at 1.5 dB per side in
+quarter-dB increments. Both edits count. No fixed relaxation percentage.
+Every candidate, including ordinary single moves, must keep the increase in
+absolute ERB-smoothed L/R difference within 0.5 dB at every frequency in the
+fit band for every combination of passes. Report worst_local_lr_increase_db
+and peak_mean_solo_change_db. The latter is the maximum absolute change of
+mean solo dB, not the coherent sum. Keep paired edits together. Verify the
+actual pair and system sum independently.
+
+### Sensitivity to the stereo mix
+
+After confirming matching MMM path, gain, stimulus, routing and equal
+per-channel excitation with identical signals together, run for L/R only:
+
+```text
+pipeline.py coherence --a L.txt --b R.txt --together Both.txt --stereo-pair --floor ambient.txt
+```
+
+Read stereo_delta_db as modelled change from the measured pair for equal
+input powers and real input correlation c of 0 or 0.5. In linear powers
+P(c) = L + R + c (Both - L - R). At c=1 this is the measured pair.
+The two trim probes simulate lowering A or B alone by 1 dB on the original
+identical signal. With g = 10^(-1/20), the A trial has power
+g^2 L + R + g (Both - L - R). A trim can increase a cancelling sum.
+These probes are not recommendations. PEQ also changes phase, so never use
+trim estimates to predict PEQ skirts.
+Do not use on crossover partners, mixed mono feeds or different presets.
+A missing floor leaves noise uncertain. Missing or mismatched smoothing,
+impossible sums and incomplete passbands withhold estimates. If a broad dip
+disappears on independent input, hold any EQ aimed at that dip and compare a
+centred voice with wide stereo material at matched level. Do not flatten the
+difference, infer arrival time, or infer image position. The actual recording
+can have unequal levels and complex correlation. This diagnostic is separate
+from the bank search.
 
 Supply `--left-limits` and `--right-limits` for measured clean-output ceilings.
 Without them additional gain, including removing cuts, is capped at 3 dB.

@@ -402,7 +402,10 @@ Each of these produced a plausible, structured-looking answer that was wrong:
 nothing about the output looked broken, only the number underneath it. The
 sessions they came from are in the repository's `docs/case-notes.md`.
 
-**A single-channel cut changes the L+R SUM by only about half its own value.**
+**For equal, independent sides, a single-channel cut changes the L+R sum by only about half its own value.**
+This is a small-change approximation. For identical-signal MMM pairs, use
+the trim probes in `coherence --stereo-pair` for level changes. Do not use
+the approximation for cancellations or phase-changing edits.
 −2 dB on one channel moves the power sum by about −1 dB. Never predict a
 combined change equal to a one-sided gain. A one-sided excess cannot be
 flattened in the sum without over-cutting that side: correct the imaging and
