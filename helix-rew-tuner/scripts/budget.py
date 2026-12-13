@@ -161,5 +161,47 @@ def _selftest():
     print('budget selftest: ok')
 
 
+def routing_model(path, xml, fs):
+    """Coherent worst-case input bound, output trim and enabled EQ.
+    Route coefficients must be supplied explicitly by the operator.
+    """
+    import afpx
+    import tunelib
+    with open(path, encoding='utf-8-sig') as fh:
+        routes = json.load(fh)
+    if not isinstance(routes, dict) or not routes or not fs or not np.isfinite(fs) or fs<=40000:
+        raise ValueError('need a confirmed DSP rate above 40 kHz and nonempty routing map')
+    channels = afpx.channels(xml)
+    levels = afpx.read_output_levels(xml)
+    f = np.geomspace(20,20000,2048)
+    fixed = {}
+    for key,weights in routes.items():
+        if not key.isdecimal() or str(int(key))!=key or int(key) not in levels:
+            raise ValueError('routing requires output channel indices with decoded trims')
+        i = int(key)
+        if (not isinstance(weights,list) or not weights or
+            any(type(w) not in (int,float) or not math.isfinite(w) for w in weights)
+            or not 0<sum(map(abs,weights))<math.inf or not math.isfinite(levels[i]['db'])):
+            raise ValueError('use finite signed linear gains, one per active input, on a non-muted channel')
+        route = 20*math.log10(sum(map(abs,weights)))
+        base = np.full_like(f,route+levels[i]['db'])
+        for kind,hz,q,gain in channels[i]['shelves']:
+            func = tunelib.high_shelf_db if kind=='high_shelf' else tunelib.low_shelf_db
+            base += func(f,hz,q,gain,fs)
+        fixed[i] = route,base
+
+    def report(banks=None):
+        result = {}
+        for i,(route,base) in fixed.items():
+            bells = (banks or {}).get(i,channels[i]['peqs'])
+            peak = float(np.max(base+tunelib.cascade_db(f,bells,fs)))
+            if not math.isfinite(peak):
+                raise ValueError('invalid routing or EQ transfer')
+            result[i] = dict(coherent_input_dbfs=route, output_peak_dbfs=peak,
+                             output_reserve_db=-peak,possible_overload=peak>1e-6)
+        return result
+    return report
+
+
 if __name__ == '__main__':
     _selftest()

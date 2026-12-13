@@ -40,6 +40,47 @@ read-only, local to the capture conditions. None independently approves a write.
   With only System Sum MMM, use the existing broad tonal analysis, repeat
   checks and shared corrections. Do not synthesise missing solos or delays.
 
+### Choosing a stereo candidate
+
+Give stereo-refine --together the pair alone. Where available also pass
+`--rest Rest.txt --system System.txt`. Rest is every other active path playing
+together with just these two muted. System is all paths including these two.
+All five roles need identical source and level, seat, spatial averaging and
+preset, with no altered crossover, routing or automatic gain. Never substitute
+the whole system for Both. The selected band must be measured in every
+capture. Use only where signal is clear of the noise floor. Do not create a
+rest trace by subtracting dB curves. Without these files report narrower scope.
+
+Use the target shape with a fixed baseline median offset for each pan and
+the system. Reject unphysical sums, possible local target-error increases
+above 0.5 dB at centre, either intermediate pan or system, and prediction
+intervals wider than 1 dB. These are conservative engineering limits.
+The search ranks changes in mean solo cost plus half the change in L/R RMS,
+the change in worst-case centre RMS, half the average intermediate RMS
+change and, when supported, full-system RMS change. Smaller is better.
+No data are inferred for missing roles. Report the measured scope, margins
+and rejection counts. A model within bounds still needs independent MMM,
+fixed-mic verification and a matched listening comparison.
+
+For a confirmed signal path, stereo-refine and peak-budget accept
+`--routing routes.json` with --afpx and --dsp-rate. For example
+`{"0":[1,0],"1":[0,1],"6":[0.5,0.5]}` describes zero-based output indices
+mapped to signed linear input coefficients. Include upstream gains in those
+coefficients. Supply both selected channels for stereo-refine. Verify the
+matrix in PC-Tool. Never invent it from channel labels. Sum absolute gains
+for a coherent full-scale bound, then model trim, shelves and PEQ over
+20 Hz to 20 kHz. This deliberately takes no credit for crossover attenuation.
+A modelled output above 0 dBFS rejects the finalist. Check positive input
+bounds separately for internal overload. The calculation cannot certify
+processor headroom, true peaks, amplifier power or clean acoustic output.
+The routing table is separate from the original speaker-group SPL estimate.
+
+To separate genre preferences, add an optional nonempty `genre` string to
+the listening context shared by ab-result and prefs --context. Keep all
+other context checks. Use exact matching labels and separate blind trials.
+Compare per-context fits and their uncertainty before considering a preset.
+Do not transfer a preference across unidentified logs.
+
 ## 2. Reuse impulse responses
 
 Run `pipeline.py audible-study --spec study.json --out report.json`.
@@ -74,6 +115,20 @@ scale. Compare like exports only. Prefer consistent improvements across
 positions after matching first note level, without sacrificing tone.
 No universal decay target applies. Verify ties by listening to short bass
 phrases. Keep the current tune if inconsistent.
+
+### Bass finalist tiebreak
+
+For bass_area using named .mdat sweeps at two or more positions, opt in with
+`"impulse_tiebreak":true,"shared_time_and_gain":true,"gains_db":[0],"try_invert":false`.
+Use identical timing and gains within each position. Only viable trials
+within 0.1 dB of the best worst-position tonal gain enter the comparison.
+Supply at most 14 close delays. Compare the median residual against the next
+note at each position, flooring residual ratios at -50 dB. Change order
+only when the worst position improves over the original tonal winner by at
+least 0.5 dB and does not worsen versus the current setting. The thresholds
+are ranking rules. A failed sum or noise check holds the choice. Listen to
+both finalists. The candidate field records the decision and the table
+remains sorted by tonal gain.
 
 ## 3. Optional evidence for a specific question
 

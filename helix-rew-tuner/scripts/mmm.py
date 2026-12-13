@@ -1002,8 +1002,10 @@ def knobs_for(path, manifest_cache=None, manual=None, base=None):
 def load_preference_context(path):
     with open(path, encoding='utf-8-sig') as fh:
         context = json.load(fh)
-    if not isinstance(context, dict) or set(context) != {'listener', 'baseline_sha256', 'level_db', 'environment'}:
+    if not isinstance(context,dict) or set(context)-{'genre'} != {'listener','baseline_sha256','level_db','environment'}:
         raise ValueError('preference context needs listener, baseline_sha256, level_db, environment')
+    if 'genre' in context and (not isinstance(context['genre'],str) or not context['genre'].strip()):
+        raise ValueError('genre must be a nonempty listening label')
     if not isinstance(context['listener'], str) or not context['listener'].strip():
         raise ValueError('context listener must be nonempty')
     if not isinstance(context['baseline_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', context['baseline_sha256']):

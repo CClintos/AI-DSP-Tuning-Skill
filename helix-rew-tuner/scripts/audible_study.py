@@ -60,6 +60,44 @@ def _common(*supports, band):
         raise ValueError('study captures must cover the whole comparison band')
 
 
+def _bass_tiebreak(viable, positions, base):
+    """Compare only near-equal delay-only finalists, on the SAME .mdat takes."""
+    import articulation
+    if not viable:
+        return {'status':'no_viable_trial'}
+    close = [r for r in viable if viable[0]['worst_improvement_db']-r['worst_improvement_db']<=.100001]
+    if len(close)<2:
+        return {'status':'no_close_trials'}
+    if any(r['invert_sub'] or r['gain_change_db']!=0 for r in close):
+        return {'status':'not_comparable', 'reason':'use delay-only trials for impulse comparison'}
+    if not all('.mdat::' in v.lower() for p in positions for v in p.values()):
+        raise ValueError('impulse_tiebreak needs named sweeps from the same .mdat measurements')
+    if len(close)>14:
+        raise ValueError('shortlist at most 14 close delays for the impulse comparison')
+    probes = [dict(p,shared_time_and_gain=True) for p in positions]
+    check = articulation.articulation(dict(positions=probes, delays_ms=[r['delay_change_ms'] for r in close]),base)
+    if check['status']=='hold_for_review':
+        return {'status':'hold_for_review','reason':'check late energy and complex sum at every position'}
+    for item in close:
+        changes = []
+        for pos in check['positions']:
+            trials = {r['sub_delay_change_ms']:r for r in pos['trials']}
+            before = trials[0.]['notes']
+            after = trials[item['delay_change_ms']]['notes']
+            # Floor very weak residuals to avoid rewarding numerical silence.
+            def level(x):
+                return max(-50.,x['residual_vs_quieter_next_db'])
+            changes.append(float(np.median([level(y)-level(x) for x,y in zip(before,after)])))
+        item['worst_position_residual_change_db'] = max(changes)
+    best = min(close,key=lambda r:r['worst_position_residual_change_db'])
+    old = close[0]['worst_position_residual_change_db']
+    if best['worst_position_residual_change_db'] <= min(0.,old-.5):
+        viable.remove(best)
+        viable.insert(0,best)
+        return {'status':'changed_order','note':'Confirm both trials by ear. No audibility threshold implied.'}
+    return {'status':'kept_tonal_order'}
+
+
 def bass_area(spec, base):
     positions = spec.get('positions')
     if not isinstance(positions, list) or len(positions) < 2:
@@ -93,7 +131,14 @@ def bass_area(spec, base):
                        'rejection_reasons': sorted(set(reason for r in rows for reason in r['rejection_reasons']))})
     ranked.sort(key=lambda r: (-r['worst_improvement_db'], -r['mean_improvement_db']))
     viable = [r for r in ranked if not r['rejection_reasons'] and r['worst_improvement_db'] > .25]
-    return {'status': 'trial' if viable else 'keep_current', 'candidate': viable[0] if viable else None,
+    tie = {'status':'not_requested'}
+    if 'impulse_tiebreak' in spec:
+        if spec['impulse_tiebreak'] is not True or spec.get('shared_time_and_gain') is not True:
+            raise ValueError('enable impulse_tiebreak only with confirmed shared_time_and_gain')
+        tie = _bass_tiebreak(viable,positions,base)
+    hold = tie['status']=='hold_for_review'
+    return {'status': 'hold_for_review' if hold else 'trial' if viable else 'keep_current',
+            'candidate': viable[0] if viable and not hold else None, 'impulse_tiebreak':tie,
             'positions': len(reports), 'model_rms_error_db': [r['model_rms_error_db'] for r in reports],
             'trials': ranked, 'note': 'Predictions require loaded-tune repeated MMM confirmation; points are within one driver seat.'}
 

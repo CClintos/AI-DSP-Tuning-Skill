@@ -1902,7 +1902,7 @@ def propose(args):
     judgement['additional_peq_peak_gain_db'] = round(float(np.max(eq)), 3)
     judgement['headroom_status'] = 'unknown: full existing chain, routing and levels required'
     judgement['apply_recommendation'] = ('hold_for_review' if judgement['verdict'] == 'regressed' else 'review_bands')
-    if shelf_preview:
+    if shelf_preview and judgement['verdict'] != 'regressed':
         judgement['apply_recommendation'] = 'shelf_then_remeasure'
     if judgement['verdict'] == 'regressed':
         notes.append('judging regression veto: hold this proposal; a regional or score-component loss exceeds the margin')
@@ -3270,6 +3270,13 @@ def peak_budget_cmd(args):
     margins = budget.channel_margins(args.afpx, fs=args.dsp_rate or 96000.0) if args.afpx else None
     rep = budget.peak_budget(spec, margins=margins, listening_db=args.listening_db,
                              crest_db=args.crest_db, step_db=args.emma_step_db)
+    if getattr(args,'routing',None):
+        if not args.afpx or not args.dsp_rate:
+            raise ValueError('--routing needs --afpx and confirmed --dsp-rate')
+        import afpx
+        rep['routing'] = budget.routing_model(args.routing,afpx.decode(args.afpx),args.dsp_rate)()
+        rep['notes'].append('Routing is a separate coherent full-scale output check. '
+                            'Group SPL does not include it. Verify actual limiting with measured steps.')
     rep['meta']['drivers'] = args.drivers
     rep['meta']['afpx'] = args.afpx
     return rep
@@ -3552,9 +3559,12 @@ def build_parser():
     sr.add_argument('--right', nargs='+', required=True)
     sr.add_argument('--dsp-rate', type=float, required=True)
     sr.add_argument('--target', default='default')
-    sr.add_argument('--band', nargs=2, type=float, default=(700, 5000))
+    sr.add_argument('--band', nargs=2, type=float, help='default: shared measured 200-5000 Hz inside both crossovers')
     sr.add_argument('--max-edits', type=int, default=4)
     sr.add_argument('--together', help='matched identical-input MMM of these two channels alone for pan bounds')
+    sr.add_argument('--system', help='matching complete system MMM, requires --rest and --together')
+    sr.add_argument('--rest', help='all unchanged paths together with the selected pair muted')
+    sr.add_argument('--routing', help='confirmed output-to-linear-input-gains JSON')
     sr.add_argument('--left-limits')
     sr.add_argument('--right-limits')
     sr.add_argument('--left-junction-spec')
@@ -3844,6 +3854,7 @@ def build_parser():
     pk.add_argument('--listening-db', type=float, default=85.0, help='average level at the seat')
     pk.add_argument('--crest-db', type=float, default=15.0, help='music crest factor')
     pk.add_argument('--emma-step-db', type=float, default=6.0, help='the EMMA volume step')
+    pk.add_argument('--routing', help='confirmed output-to-linear-input-gains JSON')
     pk.add_argument('--out')
 
     cp = sub.add_parser('capture-plan', help='what to capture, named, with REW settings and limits')

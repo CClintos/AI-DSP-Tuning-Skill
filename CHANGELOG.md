@@ -4,6 +4,12 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- Stereo refinement scores the measured pair, pan positions and optionally
+  the whole system during search. Separate low-mid and vocal checks, three
+  retained alternatives at each depth, timed junction fallback, optional
+  routing bounds and a delay-only impulse tiebreak. Preference contexts
+  can distinguish genres. Regression holds take priority over shelf previews.
+
 - Five-position MMM pan analysis and optional conservative complex PEQ
   bounds for existing stereo banks. Reuse embedded sweep impulses to compare
   bass transients and residual energy. Add optional fixed-mic vocal load,

@@ -61,7 +61,7 @@ def bank(f, bands, fs):
     return h
 
 
-def project(f, db, selected, old, new, fs):
+def project(f, db, selected, old, new, fs, target=None):
     """Bandwise Cauchy bounds. Never assume that MMM reveals signed phase.
     For k=a*conj(b), use k0 times the integrated cross term, plus a
     conservative remainder bound for k variation within the band.
@@ -69,9 +69,11 @@ def project(f, db, selected, old, new, fs):
     l, r, t = 10**(np.asarray(db)/10)
     a,b = [bank(f, y, fs)/bank(f, x, fs) for x,y in zip(old,new)]
     k = a*b.conj()
-    rows = []
+    rows, residuals, lower, upper = [], [], [], []
     for hz in 1000*2**(np.arange(-17,14)/3):
         mask = (f >= hz/2**(1/6)) & (f < hz*2**(1/6))
+        if target is not None:
+            mask &= selected
         if not mask.any() or not selected[mask].all():
             continue
         u,v,w = l[mask], r[mask], t[mask]
@@ -86,15 +88,92 @@ def project(f, db, selected, old, new, fs):
         rad = abs(k0.imag)*np.sqrt(max(0,L*R-x*x)) + np.mean(abs(k[mask]-k0)*np.sqrt(u*v))
         lp,rp = np.mean(u*abs(a[mask])**2), np.mean(v*abs(b[mask])**2)
         before = pan(L,R,x)
-        low,high = [pan(lp,rp,k0.real*x+s*rad) for s in (-1,1)]
+        if np.array_equal(a[mask],b[mask]):
+            # A common filter scales the known pair at every frequency.
+            low = high = pan(lp,rp,(np.mean(w*abs(a[mask])**2)-lp-rp)/2)
+        else:
+            low,high = [pan(lp,rp,k0.real*x+s*rad) for s in (-1,1)]
         if min(low.min(),before.min()) <= 1e-10*max(L,R):
             row['hold'] = 'cannot exclude cancellation'
             continue
         lo,hi = [10*np.log10(p/before) for p in (low,high)]
+        if target is not None:
+            target_power = np.mean(10**(target[mask]/10))
+            residuals.append(10*np.log10(before/target_power))
+            lower.append(lo)
+            upper.append(hi)
         row.update(min_delta_db=lo.round(3).tolist(),max_delta_db=hi.round(3).tolist())
         if max(hi-lo)>1:
             row['hold'] = 'unknown phase permits more than 1 dB variation'
-    return dict(equal_power_angles_deg=ANGLES, bands=rows,
+    assessment = {}
+    if target is not None and len(rows)>=3 and len(residuals)==len(rows):
+        # Each pan has its own baseline level. Never re-anchor after EQ.
+        initial = np.array(residuals)
+        initial -= np.median(initial, axis=0)
+        before = abs(initial)
+        worst = np.maximum(abs(initial+lower), abs(initial+upper))
+        loss = worst-before
+        # The centre is exactly the measured Both shape. Side endpoints
+        # already have per-run checks, retain all five here for reporting.
+        for row, delta in zip(rows, loss):
+            row['worst_error_increase_db'] = delta.round(3).tolist()
+            if np.max(delta[1:4]) > .5+1e-8:
+                row['hold'] = 'possible local centre or intermediate pan regression >0.5 dB'
+        rms = lambda x: np.sqrt(np.mean(x*x, axis=0))
+        start, end = rms(before), rms(worst)
+        assessment = dict(baseline_rms_db=start.tolist(), worst_rms_db=end.tolist(),
+                          centre_change_db=float(end[2]-start[2]),
+                          intermediate_change_db=float(np.mean((end-start)[[1,3]])))
+    return dict(equal_power_angles_deg=ANGLES, bands=rows, target_assessment=assessment,
                 status='hold_for_review' if len(rows)<3 or any('hold' in x for x in rows) else 'bounded',
                 note='Conditional on unchanged paths and matched power averages. Bounds exclude capture error. '
-                     'Review each position against its original. These are changes, not target errors.')
+                     'Pan deltas are changes. Target errors use fixed baseline offsets at each pan.')
+
+def system_projection(f, db, selected, old, new, fs, target):
+    """Protect the complete measured system when the unchanged rest is known.
+
+    With P=L+R, D=L-R, unchanged U, a and b filter ratios, the candidate
+    field is U + hP + dD, h=(a+b)/2 and d=(a-b)/2. The norm of D follows
+    from the parallelogram identity. No signed phase is inferred.
+    """
+    l,r,p,u,t = 10**(np.asarray(db)/10)
+    a,b = [bank(f,y,fs)/bank(f,x,fs) for x,y in zip(old,new)]
+    h,d = (a+b)/2,(a-b)/2
+    rows, widths = [], []
+    # Cover the entire fit interval, including partial third octaves.
+    groups = np.floor(3*np.log2(f/1000)+.5)
+    for g in np.unique(groups[selected]):
+        mask = selected & (groups==g)
+        P,U,T = [float(np.mean(x[mask])) for x in (p,u,t)]
+        D = float(np.mean(2*(l[mask]+r[mask])-p[mask]))
+        cross = (T-P-U)/2
+        row = dict(hz=round(float(np.exp(np.mean(np.log(f[mask])))),1))
+        rows.append(row)
+        if abs(cross) > np.sqrt(P*U)*(1+1e-8) or D < -1e-8*P:
+            row['hold'] = 'inconsistent rest, pair or system'
+            continue
+        h0 = h[mask].mean()
+        centre = U + abs(h0)**2*P + 2*h0.real*cross
+        radius = 2*abs(h0.imag)*np.sqrt(max(0,P*U-cross**2))
+        remainder = np.sqrt(np.mean(abs(h[mask]-h0)**2*p[mask])) + max(abs(d[mask]))*np.sqrt(max(0,D))
+        low = np.sqrt(max(0,centre-radius))-remainder
+        high = np.sqrt(max(0,centre+radius))+remainder
+        if low<=0:
+            row['hold'] = 'cannot exclude full-system cancellation'
+            continue
+        lower,upper = 20*np.log10(np.array([low,high])/np.sqrt(T))
+        row.update(min_delta_db=round(float(lower),3),max_delta_db=round(float(upper),3))
+        widths.append((10*np.log10(T/np.mean(10**(target[mask]/10))),lower,upper))
+        if upper-lower>1:
+            row['hold'] = 'full-system change uncertain by more than 1 dB'
+    out = dict(bands=rows)
+    if len(widths)==len(rows) and len(rows)>=3:
+        before,lo,hi = np.array(widths).T
+        before -= np.median(before)
+        worst = np.maximum(abs(before+lo),abs(before+hi))
+        for row,loss in zip(rows,worst-abs(before)):
+            if loss>.5+1e-8:
+                row['hold'] = 'possible full-system regression above 0.5 dB'
+        out['rms_change_db'] = float(np.sqrt(np.mean(worst**2))-np.sqrt(np.mean(before**2)))
+    out['status'] = 'bounded' if len(rows)>=3 and not any('hold' in r for r in rows) else 'hold_for_review'
+    return out

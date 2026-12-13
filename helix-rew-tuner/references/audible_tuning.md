@@ -140,12 +140,17 @@ left/right normalization. Fixed-position phase data remains separate.
 This bounded search considers keeping, removing, relaxing, and small frequency,
 Q or gain refits of existing bells, including paired moves. It uses the same
 fixed-anchor scorecards for selection and reporting. Every pass must avoid
-regional regression; L/R mismatch is checked over the supported 700-5000 Hz
-region. Changes must beat measured repeat disagreement and a 0.5 dB decision
+regional regression. The default searches the measured part of 200-5000 Hz
+at least a third octave inside both electrical crossovers. Explicit --band
+still controls the search. Check 200-700 and 700-5000 Hz separately where
+supported, with an additional local check across the whole fit band. Changes must beat measured repeat disagreement and a 0.5 dB decision
 floor; neutral removals have a 0.02 dB simplicity tolerance. These are engineering
-margins. Search is limited to eight edits and a shortlist of four moves per
-side each round, plus opposite gain trials on overlapping cuts. It does not
-establish a globally optimal bank.
+margins. Search is limited to eight edits, six ordinary moves per side
+and opposite gain trials on overlapping cuts. Retain three alternative banks
+per edit count. Small steps can combine, but compare the completed candidate
+against the original. Check supplied timed junctions on finalists in order.
+If one fails, try the next. This is a bounded search with no global guarantee.
+Without Both or both junction reports, hold edits for review.
 
 For existing overlapping cuts, try splitting the local signed L/R residual
 between the channels, and a smaller step, capped at 1.5 dB per side in
@@ -180,8 +185,8 @@ impossible sums and incomplete passbands withhold estimates. If a broad dip
 disappears on independent input, hold any EQ aimed at that dip and compare a
 centred voice with wide stereo material at matched level. Do not flatten the
 difference, infer arrival time, or infer image position. The actual recording
-can have unequal levels and complex correlation. This diagnostic is separate
-from the bank search.
+can have unequal levels and complex correlation. The mix report is descriptive. Stereo refinement separately uses the
+measured pair to protect centred and intermediate pan positions.
 
 Supply `--left-limits` and `--right-limits` for measured clean-output ceilings.
 Without them additional gain, including removing cuts, is capped at 3 dB.
