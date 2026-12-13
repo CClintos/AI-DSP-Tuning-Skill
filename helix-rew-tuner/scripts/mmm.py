@@ -48,6 +48,7 @@ import numpy as np
 
 import capture_audit
 import loudness
+import stereo_pan
 import measure
 import tunelib
 
@@ -145,6 +146,7 @@ def summation_coherence(freqs, pa_db, pb_db, pab_db, floor_db=None, centres=None
                     row['stereo_delta_db'] = {
                         'independent': round(float(_db((pa+pb)/pab)), 2),
                         'half_correlated': round(float(_db(.5*(pa+pb+pab)/pab)), 2)}
+                    row['_pan_power'] = stereo_pan.pan(pa, pb, (pab-pa-pb)/2).tolist()
                     # A true channel trim scales its power by g^2 and
                     # the real cross term by g. This is NOT a PEQ model.
                     g = 10**(-1/20)
@@ -217,8 +219,9 @@ def coherence_cmd(args):
     if stereo:
         import pipeline
         pipeline._independent_capture_paths(paths)
-        if len(set(paths)) != 3:
-            raise ValueError('stereo pair needs three separate captures')
+        if any(measure.load_text_export(p)[2] is not None for p in paths):
+            raise ValueError('stereo pair needs magnitude-only MMM, not sweeps')
+        stereo_pan.distinct(paths)
     rows, floor, band = triple_rows(paths, args.floor, args.min_snr_db, stereo=stereo)
     counts = {}
     for r in rows:
@@ -243,6 +246,7 @@ def coherence_cmd(args):
         if len(smooth) > 1 or None in smooth:
             for row in rows:
                 if row.pop('stereo_delta_db', None) is not None:
+                    row.pop('_pan_power', None)
                     for side in ('a', 'b'):
                         row.pop('trim_minus_1db_on_'+side+'_pair_delta_db', None)
                     row['stereo_hold'] = 'unmatched or unknown smoothing'
@@ -251,6 +255,7 @@ def coherence_cmd(args):
                      'not trustworthy until they match' % ', '.join(sorted(map(str, smooth))))
     return {'meta': {'a': args.a, 'b': args.b, 'together': args.together, 'floor': args.floor,
                      'shared_passband_hz': None if band is None else [round(x) for x in band]},
+            **({'pan': stereo_pan.pan_report(rows)} if stereo else {}),
             'bands': rows, 'verdict_counts': counts, 'meaning': COHERENCE_MEANING, 'notes': notes}
 
 

@@ -1303,6 +1303,7 @@ def analyze(args):
     report['tilt'] = {'measured': tunelib.measure_tilt(freqs, sess['basis_db']),
                       'target': tunelib.measure_tilt(freqs, target_db)}
     report['bass_balance'] = tunelib.bass_balance(freqs, dev_db, support)
+    report['bass_notes'] = judging.bass_notes(freqs, dev_db, support)
     report['emma_bands'] = tunelib.emma_band_balance(freqs, dev_db, support)
     note = _bass_note(report['bass_balance'])
     if note:
@@ -1907,6 +1908,7 @@ def propose(args):
         notes.append('judging regression veto: hold this proposal; a regional or score-component loss exceeds the margin')
     return {
         'judging': judgement,
+        'bass_notes': judging.bass_notes(freqs, dev_db, support & (freqs >= band[0]) & (freqs <= band[1]), eq),
         'meta': {'measurement_file': args.measurement,
                  'positions_used': len(sess['positions_db']),
                  'sittings_used': None if groups is None else len(set(groups)),
@@ -3552,6 +3554,7 @@ def build_parser():
     sr.add_argument('--target', default='default')
     sr.add_argument('--band', nargs=2, type=float, default=(700, 5000))
     sr.add_argument('--max-edits', type=int, default=4)
+    sr.add_argument('--together', help='matched identical-input MMM of these two channels alone for pan bounds')
     sr.add_argument('--left-limits')
     sr.add_argument('--right-limits')
     sr.add_argument('--left-junction-spec')
@@ -4040,7 +4043,7 @@ def build_parser():
     fr.add_argument('--out')
 
     ts = sub.add_parser('test-signal', help='EXPERIMENTAL: write a periodic test-signal WAV')
-    ts.add_argument('--kind', choices=('pink-periodic', 'multitone-empty', 'lr-interleaved'),
+    ts.add_argument('--kind', choices=('pink-periodic', 'multitone-empty', 'lr-interleaved', 'quadrature', 'vocal-load'),
                     required=True)
     ts.add_argument('--wav-out', required=True, help='new .wav path (a .json description goes beside it)')
     ts.add_argument('--rate', type=int, default=48000)

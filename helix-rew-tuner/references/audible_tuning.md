@@ -1,5 +1,8 @@
 # Tuning changes with an audible purpose
 
+Start with [musical checks](musical_checks.md) for saved captures and optional
+listening, quadrature, vibration and vocal-load tests.
+
 ## Measured finalist study
 
 `pipeline.py audible-study --spec study.json --out study-report.json` joins the

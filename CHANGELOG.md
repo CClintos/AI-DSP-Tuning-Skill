@@ -4,6 +4,11 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- Five-position MMM pan analysis and optional conservative complex PEQ
+  bounds for existing stereo banks. Reuse embedded sweep impulses to compare
+  bass transients and residual energy. Add optional fixed-mic vocal load,
+  spatial contrast, seat vibration and validated quadrature studies.
+
 - Stereo MMM refinement tries opposite gain steps for overlapping cuts and
   guards local L/R balance across all pass combinations. Optional coherence
   --stereo-pair compares identical and less correlated input signals.

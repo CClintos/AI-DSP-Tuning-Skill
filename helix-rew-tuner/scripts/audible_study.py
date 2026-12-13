@@ -38,7 +38,7 @@ def protect_output(spec, base, out):
         elif isinstance(value, str):
             yield value
     for value in visit(spec):
-        path = os.path.join(base, value)
+        path = os.path.join(base, value.partition('::')[0])
         if os.path.isfile(path) and os.path.samefile(path, out):
             raise ValueError('--out is a manifest input; refusing to overwrite it')
 
@@ -267,10 +267,21 @@ def rattle_triage(spec):
 def study(spec, base):
     if not isinstance(spec, dict) or type(spec.get('version')) is not int or spec['version'] != 1:
         raise ValueError('audible-study requires version 1 manifest')
-    names = {'bass_area', 'workload', 'stability', 'crossovers', 'stage', 'volume', 'rattles'}
+    import articulation
+    import listening
+    extra = {'articulation': articulation.articulation, 'vocal_load': listening.vocal_load,
+             'quadrature': listening.quadrature, 'spatial_contrast': lambda x,b: listening.contrast(x),
+             'seat_motion': lambda x,b: listening.seat(x)}
+    names = {*extra, 'bass_area', 'workload', 'stability', 'crossovers', 'stage', 'volume', 'rattles'}
     if set(spec) - {'version', *names}:
         raise ValueError('unknown audible-study section')
     evidence = {}
+    for name, handler in extra.items():
+        if name in spec:
+            try:
+                evidence[name] = handler(spec[name], base)
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise ValueError('invalid %s evidence: %s' % (name, exc)) from exc
     if 'workload' in spec: evidence['workload'] = workload(spec['workload'], base)
     if 'stability' in spec: evidence['stability'] = stability(spec['stability'], base)
     if 'bass_area' in spec: evidence['bass_area'] = bass_area(spec['bass_area'], base)

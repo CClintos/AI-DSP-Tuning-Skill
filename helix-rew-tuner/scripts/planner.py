@@ -515,6 +515,9 @@ def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
         add('coherence --a %s --b %s --together %s%s' % (p(a), p(b), p(both), floor),
             'where alignment can change the tone between these two, and where only EQ can')
         if a['role']['driver'] in ('full', None, 'mid', 'tweeter', 'midbass') and a['role']['side'] == 'left':
+            info.append('For %s and %s, confirm equal-level L/R MMM with identical excitation together, '
+                        'then rerun coherence with --stereo-pair for the five-position pan and trim tests.'
+                        % (a['name'], b['name']))
             pair = _pair_band(a, b)
             band_arg = (' --band %.0f %.0f' % pair) if pair else ''
             add('lr-match --left %s --right %s --target %s%s' % (p(a), p(b), target, band_arg),
@@ -599,6 +602,8 @@ def next_steps(paths, afpx_path=None, target='default', dsp_rate=None):
                 cmd += ' --floor ' + ' '.join(p(c) for c in solos[:4])
             add(cmd, 'the crossover and PEQ the DSP actually applied on %s' % label)
     if sweeps:
+        info.append('Reuse saved bass/system sweep impulses with audible-study articulation. '
+                    'Shared timing and a measured sum are required to compare sub/front delays.')
         # the sub and both midbasses, one timed sweep each at every mic position ("Sub P1",
         # "Left Mid P1", "Right Mid P1", ... as capture-plan --goal bass3 names them)
         spots = {}

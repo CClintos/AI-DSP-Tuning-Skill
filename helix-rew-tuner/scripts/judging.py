@@ -335,3 +335,29 @@ def load_spec(spec, base_dir):
         report['overall'] = 'hold_for_review'
     report['input_files'] = sorted(set(inputs))
     return report
+
+
+def bass_notes(f, dev, support, eq=None):
+    """Broad fundamentals, target-relative. No phase or decay inference.
+    Use whole tones at ~1/6 octave resolution, A4 = 440 Hz.
+    """
+    rows = []
+    names = 'C C# D D# E F F# G G# A A# B'.split()
+    eq = np.zeros_like(f) if eq is None else eq
+    for midi in range(23, 52, 2):
+        hz = 440*2**((midi-69)/12)
+        lo, hi = hz/2**(1/12), hz*2**(1/12)
+        bins = (f>=lo)&(f<hi)
+        if lo<f[0] or hi>f[-1] or bins.sum()<4 or not np.all(support[bins]):
+            continue
+        before,after = [float(np.mean(v[bins])) for v in (dev,dev+eq)]
+        rows.append(dict(note=names[midi%12]+str(midi//12-1),hz=round(hz,2),
+                         before_db=round(before,2),model_db=round(after,2)))
+    if len(rows)<3:
+        return dict(status='insufficient')
+    return dict(status='tonal_only',bands=rows,
+                range_before_db=round(float(np.ptp([r['before_db'] for r in rows])),2),
+                range_model_db=round(float(np.ptp([r['model_db'] for r in rows])),2),
+                note='Whole-tone checkpoints relative to the anchored target, averaged over 1/6 octave. '
+                     'Use broad patterns to choose listening passages, not individual EQ filters. '
+                     'No evidence of pitch perception, attack or decay.')

@@ -162,7 +162,8 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
             'edits': edits, 'judging': cards, 'baseline_lr_mismatch_db': base_lr,
             'final_lr_mismatch_db': lr,
             'worst_local_lr_increase_db': max(0., local_loss(final)),
-            'peak_mean_solo_change_db': float(np.max(np.abs((final[0]+final[1])[sel]))/2), 'decision_margins_db': margins,
+            'peak_mean_solo_change_db': float(np.max(np.abs((final[0]+final[1])[sel]))/2),
+            'decision_margins_db': margins,
             'target_anchor_db': anchor, 'unchanged': not edits,
             'prediction_sample_rate_hz': fs, 'predicted_not_measured': True}
 
@@ -187,7 +188,9 @@ def command(args):
             raise ValueError('stereo-refine needs two independent full MMM passes per side')
         raw, traces = {}, []
         for path in paths:
-            axis, db, _, _ = measure.load_text_export(path)
+            axis, db, phase, _ = measure.load_text_export(path)
+            if getattr(args, 'together', None) and phase is not None:
+                raise ValueError('pan bounds require magnitude-only MMM passes')
             raw[path] = (axis, db)
             traces.append(measure.resample_log(axis, db, f))
             live &= measure.support_mask(axis, f)
@@ -209,6 +212,22 @@ def command(args):
     guards = pipeline.load_guards(args.afpx, notes)
     checks = [pipeline.guard_move_check(guards, [c], f, args.dsp_rate) for c in selected]
     result = refine_pair(f, runs, target, banks, live, band, args.dsp_rate, args.max_edits, limits, checks)
+    pan_hold = False
+    if getattr(args, 'together', None):
+        import stereo_pan
+        paths = args.left+args.right+[args.together]
+        pipeline._independent_capture_paths(paths)
+        headers = [measure.read_export_header(p) for p in paths]
+        stereo_pan.distinct(paths)
+        if not all(h['unsmoothed'] for h in headers):
+            raise ValueError('pan bounds need separate unsmoothed MMM captures for L, R and Both')
+        axis, db, phase, _ = measure.load_text_export(args.together)
+        sel = (f >= band[0]) & (f <= band[1])
+        if phase is not None or not measure.support_mask(axis, f)[sel].all():
+            raise ValueError('Both must be a magnitude-only MMM covering the refinement band')
+        powers = [tunelib.mmm_power_pool(side) for side in runs]+[measure.resample_log(axis, db, f)]
+        result['pan_projection'] = stereo_pan.project(f, powers, sel, banks, result['banks'], args.dsp_rate)
+        pan_hold = result['pan_projection']['status'] != 'bounded'
     guards = []
     for s, path in enumerate((args.left_junction_spec, args.right_junction_spec)):
         if path:
@@ -224,7 +243,7 @@ def command(args):
         e['slot_index'] = entries[s][e['index']][0]
     result.update(source_afpx=args.afpx, channels=selected, junction_guards=guards,
                   apply_recommendation=('keep_current' if result['unchanged'] else
-                    'hold_for_review' if any(g['status'] != 'assessed' for g in guards) else 'review_edits'),
+                    'hold_for_review' if pan_hold or any(g['status'] != 'assessed' for g in guards) else 'review_edits'),
                   notes=['Capture through these exact existing banks; left/right levels and mic coverage must match.',
                          'Unknown capture IDs require operator confirmation of separate full passes.',
                          'Load approved edits through plan/apply, then remeasure left, right and both; confirm mono vocals at matched level.'])
