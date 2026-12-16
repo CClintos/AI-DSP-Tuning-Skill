@@ -70,8 +70,12 @@ def project(f, db, selected, old, new, fs, target=None):
     a,b = [bank(f, y, fs)/bank(f, x, fs) for x,y in zip(old,new)]
     k = a*b.conj()
     rows, residuals, lower, upper = [], [], [], []
-    for hz in 1000*2**(np.arange(-17,14)/3):
-        mask = (f >= hz/2**(1/6)) & (f < hz*2**(1/6))
+    independent = []
+    groups = np.floor(3*np.log2(f/1000)+.5)
+    span = np.unique(groups[selected]) if target is not None else np.arange(-17,14)
+    for group in span:
+        hz = 1000*2**(group/3)
+        mask = groups == group
         if target is not None:
             mask &= selected
         if not mask.any() or not selected[mask].all():
@@ -99,6 +103,9 @@ def project(f, db, selected, old, new, fs, target=None):
         lo,hi = [10*np.log10(p/before) for p in (low,high)]
         if target is not None:
             target_power = np.mean(10**(target[mask]/10))
+            # Equal input powers, zero inter-channel correlation. No phase
+            # reconstruction is needed because the cross term vanishes.
+            independent.append([10*np.log10((L+R)/target_power), 10*np.log10((lp+rp)/(L+R))])
             residuals.append(10*np.log10(before/target_power))
             lower.append(lo)
             upper.append(hi)
@@ -121,7 +128,14 @@ def project(f, db, selected, old, new, fs, target=None):
                 row['hold'] = 'possible local centre or intermediate pan regression >0.5 dB'
         rms = lambda x: np.sqrt(np.mean(x*x, axis=0))
         start, end = rms(before), rms(worst)
-        assessment = dict(baseline_rms_db=start.tolist(), worst_rms_db=end.tolist(),
+        level, shift = np.array(independent).T
+        level -= np.median(level)
+        for row, change in zip(rows, abs(level+shift)-abs(level)):
+            row['uncorrelated_error_change_db'] = round(float(change), 4)
+            if change > .5+1e-8:
+                row['hold'] = 'possible uncorrelated stereo regression >0.5 dB'
+        assessment = dict(uncorrelated_change_db=float(rms(level+shift)-rms(level)),
+                          baseline_rms_db=start.tolist(), worst_rms_db=end.tolist(),
                           centre_change_db=float(end[2]-start[2]),
                           intermediate_change_db=float(np.mean((end-start)[[1,3]])))
     return dict(equal_power_angles_deg=ANGLES, bands=rows, target_assessment=assessment,
@@ -158,6 +172,17 @@ def system_projection(f, db, selected, old, new, fs, target):
         remainder = np.sqrt(np.mean(abs(h[mask]-h0)**2*p[mask])) + max(abs(d[mask]))*np.sqrt(max(0,D))
         low = np.sqrt(max(0,centre-radius))-remainder
         high = np.sqrt(max(0,centre+radius))+remainder
+        # Equivalent expansion h*(P+U)+(1-h)*U+d*D. The triangle
+        # bound is tight when the unchanged rest is quiet, even for a
+        # rapidly varying common filter. Intersect both valid intervals.
+        field = np.sqrt(np.mean(abs(h[mask])**2*t[mask]))
+        uncertainty = (np.sqrt(np.mean(abs(1-h[mask])**2*u[mask])) +
+                       max(abs(d[mask]))*np.sqrt(max(0,D)))
+        low, high = max(low,field-uncertainty), min(high,field+uncertainty)
+        if low > high+1e-8*np.sqrt(T):
+            row['hold'] = 'inconsistent full-system bounds'
+            continue
+        high = max(high, low)
         if low<=0:
             row['hold'] = 'cannot exclude full-system cancellation'
             continue

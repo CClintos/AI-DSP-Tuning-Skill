@@ -2450,8 +2450,28 @@ def refine(args):
                 return 'BLOCK'
             return phase_check(F, Q, G) if phase_check else 'UNCHECKED'
 
+    margin = max(0.5, 2 * (sess['repeatability'] or {}).get('noise_db', 0.0))
+    support = sess['support']
+    judge_mask = support & (freqs >= band[0]) & (freqs <= band[1])
+
+    def judge_transfer(delta):
+        dev = sess['dev_db']
+        card = judging.scorecard(freqs, dev, dev+delta, judge_mask, margin)
+        if partner_db is not None:
+            balance = audible.partner_guard(freqs, dev, partner_db, delta, support)
+            card['partner_balance'] = balance
+            if balance['status'] == 'regressed':
+                card['verdict'] = 'regressed'
+        return card
+
+    def finalist_score(delta):
+        card = judge_transfer(delta)
+        if card['verdict'] == 'regressed':
+            return None
+        return card['after']['total']
+
     result = tunelib.refine_bank(
-        freqs, devs, old_bank, band, mask=sess['mask'], conf=sess['conf'], fs=fs,
+        freqs, devs, old_bank, band, finalist_score=finalist_score, mask=sess['mask'], conf=sess['conf'], fs=fs,
         max_edits=args.max_edits, free_slots=min(len(v) for v in free.values()),
         boost_check=boost_check, local_check=local_check, fixed_anchor=True, **evidence_kw,
         lens=getattr(args, 'lens', 'resolution'),
@@ -2517,7 +2537,6 @@ def refine(args):
             row['caution'] = 'boost not phase-checked: no phase in --measurement'
         edits.append(row)
 
-    support = sess['support']
     old_db = tunelib.cascade_db(freqs, old_bank, fs=fs)
     transfer = tunelib.cascade_db(freqs, [tuple(b) for b in result['bank']], fs=fs) - old_db
     comparison = None
@@ -2532,13 +2551,7 @@ def refine(args):
     else:
         notes.append('the current bank already earns its place -- no edit beats it at the '
                      'measured positions. Leaving it alone is the result')
-    margin = max(0.5, 2 * (sess['repeatability'] or {}).get('noise_db', 0.0))
-    judgement = judging.scorecard(freqs, sess['dev_db'], sess['dev_db'] + transfer,
-                                 support & (freqs >= band[0]) & (freqs <= band[1]), margin)
-    if partner_db is not None:
-        judgement['partner_balance'] = audible.partner_guard(freqs, sess['dev_db'], partner_db, transfer, support)
-        if judgement['partner_balance']['status'] == 'regressed':
-            judgement['verdict'] = 'regressed'
+    judgement = judge_transfer(transfer)
     judgement['junction_guard'] = audible.junction_guard(args, [tuple(b) for b in result['bank']], probe, old_bands=old_bank)
     if judgement['junction_guard']['status'] == 'hold_for_review':
         judgement['verdict'] = 'regressed'
@@ -2886,9 +2899,9 @@ def verify(args):
             'level_offset_db': result['level_offset_db'],
             'trace_changed': result['trace_changed'],
             'target_error_db': {'before': round(te_b, 3), 'after': round(te_a, 3),
-                                'change': round(te_a - te_b, 3),
+                                'change': round(round(te_a, 3) - round(te_b, 3), 3),
                                 'resolution_before': round(tr_b, 3), 'resolution_after': round(tr_a, 3),
-                                'resolution_change': round(tr_a - tr_b, 3)},
+                                'resolution_change': round(round(tr_a, 3) - round(tr_b, 3), 3)},
             'candidate_judging': decision,
             'counts': counts, 'bands': result['bands'],
             'notes': notes + result['notes'],

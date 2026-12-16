@@ -316,15 +316,43 @@ def alignment_table(freqs, pa, pb, c, band, valid, current_db, delays_ms, gains_
         raise ValueError('too few usable bins in %.0f-%.0f Hz: choose --tau1-ms near a quarter '
                          'period of the band centre' % band)
     rows = []
-    for g in gains_db:
+    axis = freqs[sel]
+    # Sliding sixth-octave windows catch sustained losses even across
+    # third-octave boundaries. Exclude windows that bridge missing data.
+    starts = np.arange(len(axis))
+    ends = np.searchsorted(axis, axis*2**(1/6), side='right')
+    ix = np.flatnonzero(sel)
+    ok = ((axis*2**(1/6) <= axis[-1]) & (ends-starts >= 3) &
+          (ix[ends-1]-ix == ends-starts-1))
+    starts, ends = starts[ok], ends[ok]
+    if not len(starts):
+        starts, ends = np.arange(len(axis)), np.arange(1,len(axis)+1)
+    def trough(delta):
+        cs = np.r_[0., np.cumsum(delta)]
+        levels = (cs[ends]-cs[starts])/(ends-starts)
+        j = levels.argmin()
+        return float(levels[j]), [float(axis[starts[j]]), float(axis[ends[j]-1])]
+    for g in dict.fromkeys([0., *gains_db]):
+        reference = _db(predict_power(freqs, pa, pb, c, 0., False, g)[sel])
         for inv in ((False, True) if try_invert else (False,)):
-            for d in delays_ms:
+            for d in dict.fromkeys([0., *(round(float(x),3) for x in delays_ms)]):
                 p = predict_power(freqs, pa, pb, c, d, inv, g)
+                timing = _db(p[sel]) - reference
                 change = _db(p[sel]) - current_db[sel]
-                rows.append({'delay_ms': round(float(d), 3), 'invert': inv, 'gain_db': float(g),
-                             'mean_change_db': float(np.mean(change)),
-                             'worst_bin_change_db': float(np.min(change))})
+                loss, span = trough(timing)
+                rows.append(dict(delay_ms=d, invert=inv, gain_db=float(g),
+                                 mean_change_db=float(np.mean(change)),
+                                 timing_only_db=float(np.mean(timing)),
+                                 gain_only_db=float(np.mean(reference-current_db[sel])),
+                                 worst_window_db=loss, worst_window_hz=span,
+                                 worst_bin_change_db=float(np.min(change))))
     return rows, sel
+
+
+def timing_choices(rows, margin):
+    # Only a fixed-level trial can recommend a timing change.
+    choices = [r for r in rows if r['gain_db']==0 and r['worst_window_db'] >= -margin]
+    return sorted(choices, key=lambda r: (-r['timing_only_db'], abs(r['delay_ms']), r['invert']))
 
 
 def align4_cmd(args):
@@ -363,12 +391,15 @@ def align4_cmd(args):
     delays = np.arange(-span, span + 1e-9, args.step_ms)
     rows, sel = alignment_table(GRID, pa, pb, c, band, valid, current, delays,
                                 args.gains_db, not args.no_invert)
-    best = max(rows, key=lambda r: r['mean_change_db'])
-    worst = min(rows, key=lambda r: r['mean_change_db'])
+    need = max(0.5, 2.0 * args.noise_db)
+    ranked = timing_choices(rows, need)
+    best = ranked[0]
+    raw = max((r for r in rows if r['gain_db']==0), key=lambda r:r['timing_only_db'])
+    if raw['worst_window_db'] < -need:
+        notes.append('Highest mean timing gain risks a local loss. Inspect excluded_mean_winner against the target.')
     keep = next(r for r in rows if r['delay_ms'] == 0.0 and not r['invert'] and r['gain_db'] == 0.0)
     coh = float(np.median((np.abs(c) / np.sqrt(np.maximum(pa * pb, 1e-30)))[sel]))
-    gain = best['mean_change_db'] - keep['mean_change_db']
-    need = max(0.5, 2.0 * args.noise_db)
+    gain = best['timing_only_db']
     if gain < need:
         verdict = 'keep_current'
         advice = ('the best candidate gains %.2f dB, below what one re-capture can confirm (%.2f dB): '
@@ -387,6 +418,10 @@ def align4_cmd(args):
         d = r['delay_ms']
         out = {'delay_change_ms': d, 'invert_b': r['invert'], 'gain_change_db': r['gain_db'],
                'predicted_mean_change_db': round(r['mean_change_db'] - keep['mean_change_db'], 2),
+               'timing_only_db': round(r['timing_only_db'], 3),
+               'gain_only_db': round(r['gain_only_db'], 3),
+               'worst_timing_window_db': round(r['worst_window_db'], 3),
+               'window_hz': r['worst_window_hz'],
                'predicted_worst_bin_db': round(r['worst_bin_change_db'], 2),
                'how': ('no delay change' if d == 0 else
                        'add %.3f ms to B (or remove it from A)' % d if d > 0 else
@@ -394,13 +429,17 @@ def align4_cmd(args):
         if args.dsp_rate:
             out['delay_change_samples'] = round(tunelib.ms_to_samples(abs(d), args.dsp_rate))
         return out
-    ranked = sorted(rows, key=lambda r: -r['mean_change_db'])[:5]
+    trials = [show(max((r for r in rows if r['gain_db']==g), key=lambda r:r['timing_only_db']))
+              for g in sorted(set(args.gains_db)) if g != 0]
+    ranked = ranked[:5]
     return {'meta': {'mode': 'flip' if flip else 'solo', 'files': paths, 'band_hz': list(band),
                      'tau1_ms': tau1, 'usable_bins': int(np.count_nonzero(sel)),
                      'smoothing_oct': (1.0 / args.smooth) if args.smooth else None,
                      'dsp_rate_hz': args.dsp_rate},
             'head_area_coherence': round(coh, 2),
-            'swing_db': round(best['mean_change_db'] - worst['mean_change_db'], 2),
+            'swing_db': round(raw['mean_change_db'] - min(r['mean_change_db'] for r in rows if not r['gain_db']), 2),
+            'gain_trials_advisory': trials,
+            'excluded_mean_winner': show(raw) if raw['worst_window_db'] < -need else None,
             'verdict': verdict, 'advice': advice, 'best': show(best), 'top': [show(r) for r in ranked],
             'notes': notes + ['a PREDICTION from magnitude averages: nothing is written; a delay goes '
                               'through plan/apply only after you see it in ms and samples at your '
@@ -1063,6 +1102,9 @@ def _trials(logs, manual, base, context=None, verified_only=False):
             if verified_only and context is not None and not e.get('context_verified'):
                 skipped.append('unverified listening context provenance')
                 continue
+            if e.get('sham') or e.get('level_matched') is False or e.get('blinded') is False:
+                skipped.append('sham, sighted or level-mismatched comparison')
+                continue
             src = e.get('sources') or {}
             reveal = e.get('reveal') or {}
             counts = e.get('counts') or {}
@@ -1156,6 +1198,18 @@ def prefs_cmd(args):
     fit = fit_preferences(trials)
     if fit is None:
         raise ValueError('every logged pair has the same knob values: nothing to learn from')
+    # Distinguish an interpolated optimum from a best guess outside
+    # tested settings. A single recording block must not define the taste.
+    for knob, result in fit.items():
+        low, high = result['interval_80_db']
+        tested = result['tested_db']
+        active = [t for t in trials if t[0][knob] != t[1][knob]]
+        result['informative_blocks'] = len(active)
+        result['status'] = ('unverified_context' if not context else
+                            'insufficient_blocks' if len(active) < 2 else
+                            'extend_test' if low < min(tested) or high > max(tested)
+                            or not min(tested) <= result['preferred_db'] <= max(tested) else
+                            'within_tested_range')
     decided = sum(t[2] + t[3] for t in trials)
     widest = max(fit, key=lambda k: fit[k]['interval_80_db'][1] - fit[k]['interval_80_db'][0])
     centre = fit[widest]['median_db']
@@ -1176,5 +1230,5 @@ def prefs_cmd(args):
             'notes': ['a model of your blind choices: preferred values outside the range you tested '
                       'are extrapolations -- test them before trusting them',
                       'fewer than about 20 decided choices give wide intervals; keep testing'
-                      if decided < 20 else 'feed the preferred values into --voice on propose/refine '
+                      if decided < 20 else 'confirm within-range estimates on held-out tracks before using --voice '
                                            'as a taste layer on the target']}

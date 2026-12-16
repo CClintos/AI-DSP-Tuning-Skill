@@ -663,6 +663,11 @@ measurement that explains it, or says that none does.
 
 ## Candidate judging beyond the target curve
 
+For ranking, stereo evidence, delay trade-offs and blind replay read
+`references/audible_priorities.md`. Report the primary comparison and any
+local veto. Treat listening evidence as specific to level and environment.
+
+
 Read `references/measurement_judging.md` when comparing candidate tunes or checking clean output.
 Use the `judging` block in analyze/propose/refine: a regional regression must not
 be hidden by an average-score improvement. A `hold_for_review` recommendation

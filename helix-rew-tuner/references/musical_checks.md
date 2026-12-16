@@ -55,9 +55,9 @@ Use the target shape with a fixed baseline median offset for each pan and
 the system. Reject unphysical sums, possible local target-error increases
 above 0.5 dB at centre, either intermediate pan or system, and prediction
 intervals wider than 1 dB. These are conservative engineering limits.
-The search ranks changes in mean solo cost plus half the change in L/R RMS,
-the change in worst-case centre RMS, half the average intermediate RMS
-change and, when supported, full-system RMS change. Smaller is better.
+Use one primary tonal comparison, preferring the complete system, then
+the measured pair, then solos. Also guard independent stereo power.
+See `audible_priorities.md` for eligibility, ranking and replay.
 No data are inferred for missing roles. Report the measured scope, margins
 and rejection counts. A model within bounds still needs independent MMM,
 fixed-mic verification and a matched listening comparison.

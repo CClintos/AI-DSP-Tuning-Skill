@@ -33,6 +33,14 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual('tie', out['sessions'][0]['verdict'])
             self.assertTrue(out['sessions'][0]['objective_blind_agreement'])
             self.assertEqual(1, out['by_split']['development']['agreement'])
+            vote = dict(track='one', preferred='after', level_matched=True, blinded=True)
+            votes = [vote]*10+[dict(vote, track=track, preferred='before') for track in ('two','three')]
+            out = corpus.replay({'version':1,'sessions':[dict(case,blind_trials=votes)]},td)
+            self.assertEqual(out['sessions'][0]['blind_preference'],'before')
+            self.assertEqual(out['by_split']['development']['controlled_disagreement'],1)
+            out = corpus.replay({'version':1,'sessions':[dict(case,blind_trials=votes[:10])]},td)
+            self.assertEqual(out['by_split']['development']['inconclusive'],1)
+            self.assertIsNone(out['sessions'][0]['objective_blind_agreement'])
             with self.assertRaisesRegex(ValueError, 'recording was counted'):
                 corpus.replay({'version': 1, 'sessions': [dict(case, after=[before])]}, td)
             with self.assertRaisesRegex(ValueError, 'leaks across'):

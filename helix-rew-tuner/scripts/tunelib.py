@@ -459,13 +459,7 @@ def resolution_smooth(freqs, y):
 
 def masked_resolution_smooth(freqs, y, mask=None):
     """resolution_smooth that ignores mask=False bins (see masked_erb_smooth)."""
-    y = np.asarray(y, dtype=float)
-    if mask is None:
-        return resolution_smooth(freqs, y)
-    m = np.asarray(mask, dtype=float)
-    num = resolution_smooth(freqs, np.where(m > 0, y, 0.0))
-    den = resolution_smooth(freqs, m)
-    return np.where(den > 1e-9, num / np.maximum(den, 1e-9), y)
+    return _masked_smooth(freqs, y, mask, resolution_smooth)
 
 
 LENSES = ('erb', 'resolution')
@@ -496,16 +490,24 @@ def _box_smooth(f, y, ratio):
     csum = np.concatenate([[0.0], np.cumsum(y)])
     return (csum[hi] - csum[lo]) / np.maximum(hi - lo, 1)
 
+def _runs(mask):
+    edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+    return [slice(i, j) for i, j in edges.reshape(-1, 2)]
+
+
+def _masked_smooth(freqs, y, mask, smooth):
+    """Truncate and renormalize windows at each support boundary. Never bridge a gap."""
+    if mask is None or np.all(mask):
+        return smooth(freqs, y)
+    out = np.array(y, dtype=float, copy=True)
+    for run in _runs(np.asarray(mask, bool)):
+        out[run] = smooth(np.asarray(freqs)[run], out[run])
+    return out
+
+
 def masked_erb_smooth(freqs, y, mask=None):
-    """erb_smooth that ignores mask=False bins instead of averaging them in, so
-    an excluded null cannot drag its neighbours' smoothed level down."""
-    y = np.asarray(y, dtype=float)
-    if mask is None:
-        return erb_smooth(freqs, y)
-    m = np.asarray(mask, dtype=float)
-    num = erb_smooth(freqs, np.where(m > 0, y, 0.0))
-    den = erb_smooth(freqs, m)
-    return np.where(den > 1e-9, num / np.maximum(den, 1e-9), y)
+    return _masked_smooth(freqs, y, mask, erb_smooth)
+
 
 def cut_ceiling_db(freqs):
     """Deepest NET cut a channel's PEQ bank may be taken to by a new move:
@@ -545,12 +547,12 @@ def audibility_score(freqs, dev_db, band=(60.0, 16000.0), mask=None, conf=None,
     consistency / phase-validity weighting so uncertain bins cannot dominate
     the score or the parsimony gate. lens='resolution' judges at the finer of
     ERB and 1/6 octave (see resolution_smooth)."""
-    sm = lens_smooth(freqs, dev_db, lens)
     sel = (freqs >= band[0]) & (freqs <= band[1])
     if mask is not None:
         sel &= mask
     if not np.any(sel):
         return float('inf')
+    sm = lens_smooth(freqs, dev_db, lens, sel)
     w = audibility_weight(freqs)[sel]
     if conf is not None:
         w = w * np.clip(conf[sel], 0.0, 1.0)
@@ -2239,31 +2241,33 @@ def local_peak_q_proxy(freqs, local_db, min_prom_db=0.5):
     q = np.ones_like(local_db)
     pos = np.maximum(local_db, 0.0)
     n = len(freqs)
-    for i in range(1, n - 1):
-        if pos[i] < min_prom_db or pos[i] < pos[i - 1] or pos[i] < pos[i + 1]:
-            continue
-        half = pos[i] * 0.5
-        l = i
-        r = i
+    peaks = np.flatnonzero((pos[1:-1] >= min_prom_db) &
+                           (pos[1:-1] > pos[:-2]) & (pos[1:-1] >= pos[2:])) + 1
+    x = np.log2(freqs)
+    for i in peaks:
+        half = pos[i] * .5
+        l = r = i
         while l > 0 and pos[l] > half:
             l -= 1
-        while r < n - 1 and pos[r] > half:
+        while r < n-1 and pos[r] > half:
             r += 1
-        bw_oct = max(np.log2(freqs[r] / freqs[l]), 1 / 24.0)
-        q[i] = np.clip(1.0 / bw_oct, 0.5, 12.0)
+        if pos[l] > half or pos[r] > half:
+            continue  # truncated, no reliable width
+        left = np.interp(half, pos[l:l+2], x[l:l+2])
+        right = np.interp(half, pos[r-1:r+1][::-1], x[r-1:r+1][::-1])
+        # Weight a physical width, never just the highest sample.
+        width = max(right-left, 1/24)
+        # Preserve approximately the legacy 96 PPO excess energy while
+        # spreading it over the lobe. Fractional edge bins avoid step changes.
+        j = np.arange(l, r+1)
+        lo = (x[j]+x[np.maximum(j-1, 0)])/2
+        hi = (x[j]+x[np.minimum(j+1, n-1)])/2
+        overlap = np.maximum(0., np.minimum(hi, right)-np.maximum(lo, left))
+        share = overlap / (hi-lo) / max(1., 96*(right-left))
+        factor = np.clip(1/width/1.8, .8, 3.)
+        q[j] = np.maximum(q[j], 1.8*np.sqrt(.8**2 + share*(factor**2-.8**2)))
     return q
 
-def masking_relief(freqs, smoothed_db):
-    """Small down-weight for errors sitting near much louder broad energy.
-
-    This is intentionally conservative. It prevents the perceptual score from
-    overreacting to small ripples on top of dominant bass/midbass energy, but it
-    never hides a real error completely.
-    """
-    smoothed_db = np.asarray(smoothed_db, dtype=float)
-    broad = octave_smooth_log(freqs, smoothed_db, 1.0)
-    relief = np.where(broad > smoothed_db + 3.0, 0.72, 1.0)
-    return np.clip(relief, 0.65, 1.0)
 
 def perceptual_score(freqs, dev_db, left_db=None, right_db=None, band=(60.0, 16000.0),
                      mask=None, conf=None):
@@ -2286,17 +2290,20 @@ def perceptual_score(freqs, dev_db, left_db=None, right_db=None, band=(60.0, 160
     W = loudness_weight(freqs) * c
     peak_term = np.maximum(sm, 0.0)
     dip_term = 0.6 * np.maximum(-sm, 0.0)
-    tonal = wrms((peak_term + dip_term)[sel] * masking_relief(freqs[sel], sm[sel]), W[sel])
+    # A target residual contains no information about programme masking.
+    tonal = wrms((peak_term + dip_term)[sel], W[sel])
 
     local = np.where(sel, dev_db - sm, 0.0)
-    q_proxy = local_peak_q_proxy(freqs, local)
+    q_proxy = np.ones_like(local)
+    for run in _runs(sel):
+        q_proxy[run] = local_peak_q_proxy(freqs[run], local[run])
     resonance_weight = band_weight(freqs, 1500.0, 6000.0, floor=0.05) * c
     resonance_term = np.maximum(local, 0.0) * np.clip(q_proxy / 1.8, 0.8, 3.0)
     resonance = wrms(resonance_term[sel], resonance_weight[sel])
 
     stereo = 0.0
     if left_db is not None and right_db is not None:
-        lr = erb_smooth(freqs, np.asarray(left_db, dtype=float) - np.asarray(right_db, dtype=float))
+        lr = masked_erb_smooth(freqs, np.asarray(left_db, dtype=float) - np.asarray(right_db, dtype=float), sel)
         stereo_weight = band_weight(freqs, 700.0, 5000.0, floor=0.0) * c
         stereo = wrms(np.abs(lr[sel]), stereo_weight[sel])
 
@@ -4644,7 +4651,8 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
                 removal_credit_db=0.05, local_check=None,
                 boost_check=None, fixed_anchor=False, boost_ceiling_db=None,
                 partner_target_db=None, partner_weight=0.0, lens='erb',
-                erb_tolerance_db=0.01, cut_ceiling=True, add_cut_retry=False, add_local_cut_gate_db=None):
+                erb_tolerance_db=0.01, cut_ceiling=True, add_cut_retry=False, add_local_cut_gate_db=None,
+                finalist_score=None):
     """Greedy, deterministic refinement of an existing PEQ bank.
 
     deviations: list of per-position deviation-from-target arrays measured
@@ -4804,6 +4812,7 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
                 moves.append(('add', None, new, list(bank) + [new]))
 
         best = None
+        shortlist = []
         net_now = cascade_db(f, [b for b in bank if b is not None], fs=fs)
         for action, i, new, trial in moves:
             net = cascade_db(f, [b for b in trial if b is not None], fs=fs)
@@ -4857,8 +4866,23 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
             # credit so it wins near-ties, never over a clearly better edit
             # (removing an over-cut and adding it back elsewhere is churn).
             key = d_mean - (removal_credit_db if action == 'remove' else 0.0)
-            if best is None or key < best[0]:
-                best = (key, action, i, new, trial, s, d_mean, gate, se, erb_cost)
+            shortlist.append((key, action, i, new, trial, s, d_mean, gate, se, erb_cost))
+        if shortlist:
+            shortlist.sort(key=lambda row: row[0])
+            best = shortlist[0]
+            if finalist_score is not None:
+                # Keep the fitter's feasibility and repeat guards. Judge the
+                # shortlist using the caller's exact final reference and mask.
+                viable = []
+                for row in shortlist[:8]:
+                    delta = cascade_db(f, [b for b in row[4] if b is not None], fs=fs)-old_db
+                    cost = finalist_score(delta)
+                    if cost is None:
+                        continue
+                    if row[1]=='remove':
+                        cost -= removal_credit_db
+                    viable.append((cost, row))
+                best = min(viable, key=lambda item: item[0])[1] if viable else None
         if best is None:
             break
         _key, action, i, new, trial, s, d_mean, gate, se, erb_cost = best

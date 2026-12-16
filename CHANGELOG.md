@@ -4,6 +4,13 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- 1.39.0 prioritises full-system decisions, checks uncorrelated stereo,
+  tightens system bounds and replays saved stereo finalists. Single-bank
+  refinement rechecks shortlists with its final tonal and partner judge.
+  Separate alignment from gain and protect local bass windows. Isolate
+  smoothing at support gaps and use physical resonance widths. Report
+  controlled track votes separately from unverified preference logs.
+
 - Stereo refinement scores the measured pair, pan positions and optionally
   the whole system during search. Separate low-mid and vocal checks, three
   retained alternatives at each depth, timed junction fallback, optional

@@ -33,6 +33,33 @@ def _balance_moves(f, current, used, band, mismatch):
                        for side, idx, old in ((0, i, left), (1, j, right))]
 
 
+RANK_VERSION = 'stereo.2'
+
+
+def decision(metrics, margin):
+    """One primary tonal objective. Correlated views cannot buy extra votes."""
+    m = metrics
+    solo, lr = m['solo'], m['lr']
+    primary = m.get('system', m.get('centre', solo))
+    spatial = min(lr, m['region']) < -margin and lr < 0 and solo <= .02
+    if primary < -margin:
+        reason = 'primary_tone'
+    # Opposite L/R corrections can widen the unknown-phase interval even
+    # when the independent stereo sum is unchanged. Permit a bounded tie
+    # only for a clear balance win, never a local regression.
+    elif spatial and primary <= .25 and m.get('uncorrelated', solo) <= .02:
+        reason = 'balance'
+    elif primary <= .02 and solo < -margin:
+        reason = 'solo_in_primary_tie'
+    elif primary <= .02 and m['removals_only'] and solo <= .02 and lr <= .02:
+        reason = 'simpler'
+    else:
+        reason = None
+    priority = ('primary_tone','balance','solo_in_primary_tie','simpler',None).index(reason)
+    key = (priority, primary, lr, m.get('intermediate', 0.), solo, m['count'])
+    return key, reason
+
+
 def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings=None, move_checks=None, together=None, finalist_check=None, system=None):
     if not np.isfinite(fs) or fs <= 0 or not 1 <= max_edits <= 8:
         raise ValueError('confirmed positive DSP rate and 1-8 edits required')
@@ -151,7 +178,22 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
                         continue
                     cost = float(np.mean([c['after']['total'] for c in cards]))
                     choices.append((cost, lr, side, i, action, b, new))
-            options.append(sorted(choices, key=lambda x: x[:2])[:6])
+            picks = sorted(choices, key=lambda x: x[:2])[:6]
+            # Also admit moves the solo shortlist would miss. Use a cheap
+            # common-transfer estimate only for discovery, never acceptance.
+            if together is not None:
+                reference = system[1] if system is not None else together
+                residual = (reference-target)[sel]
+                residual = residual-np.median(residual)
+                def proxy(c):
+                    trial = list(current[side])
+                    trial[c[3]] = c[-1]
+                    change = side_eval(side,tuple(trial))[0][sel]
+                    return np.mean((residual+change)**2)
+                for c in sorted(choices,key=proxy)[:3] + sorted(choices,key=lambda c:c[1])[:2]:
+                    if c not in picks:
+                        picks.append(c)
+            options.append(picks)
         moves = [[c] for group in options for c in group]
         moves += [[a, b] for a in options[0] for b in options[1]]
         if remaining >= 2:
@@ -165,7 +207,7 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
     beam = [[] for _ in range(max_edits+1)]
     beam[0] = [((0.,),old,[])]
     seen = {tuple(map(tuple,old))}
-    finalists = []
+    finalists, records = [], []
     margin = max(margins)
     def projection(pair):
         return stereo_pan.project(f, [*mean,together], sel, old,
@@ -196,40 +238,47 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
                 cost,lr,regional = result
                 dc,dl = cost-base_cost, lr-base_lr
                 # Score changes in dB relative to keeping the original.
-                score = dc + .5*dl
+                metrics = dict(solo=float(dc), lr=float(dl), region=float(min(regional)), count=count)
                 if together is not None:
                     pr = projection(pair)
                     if pr['status']!='bounded':
                         reject('combined_or_pan_guard')
                         continue
                     a = pr['target_assessment']
-                    score += a['centre_change_db'] + .5*a['intermediate_change_db']
+                    metrics.update(centre=a['centre_change_db'], intermediate=a['intermediate_change_db'],
+                                   uncorrelated=a['uncorrelated_change_db'])
                 if system is not None:
                     system_report = full(pair)
                     if system_report['status']!='bounded':
                         reject('system_guard')
                         continue
-                    score += system_report['rms_change_db']
+                    metrics['system'] = system_report['rms_change_db']
                 steps = history+move
-                key = (score,cost,lr,count)
+                metrics['removals_only'] = all(c[4]=='remove' for c in steps)
+                key, reason = decision(metrics, margin)
                 state = (key,pair,steps)
-                if score <= .02:
+                if key[1] <= .02:
                     beam[count].append(state)
-                improves = (-dc>margin or (min(dl,min(regional)) < -margin and dl<0 and dc<=.02)) and score<0
-                simpler = (all(c[4]=='remove' for c in steps) and dc<=.02 and dl<=.02 and score<=.02)
-                if improves or simpler:
-                    finalists.append(state)
+                if reason:
+                    finalists.append((state,metrics,reason))
     current, edits, chosen = old, [], None
-    for key,pair,history in sorted(finalists,key=lambda v:v[0]):
-        if finalist_check and not finalist_check(pair):
+    for (key,pair,history),metrics,reason in sorted(finalists,key=lambda v:v[0][0]):
+        passed = None if chosen is not None else (not finalist_check or bool(finalist_check(pair)))
+        records.append(dict(metrics=metrics, reason=reason, passed=passed,
+                            changes=[[c[2],c[3],c[-1]] for c in history]))
+        if passed is None:
+            continue
+        if not passed:
             reject('junction_or_headroom')
             continue
         current,chosen = pair,key
         for _,_,side,i,action,before,new in history:
             edits.append(dict(side=('left','right')[side],index=i,action=action,old=before,new=new))
-        break
     search = dict(unique_candidates=len(seen)-1,finalists=len(finalists),rejected=rejected,
-                  beam_width=3, score_change=None if chosen is None else float(chosen[0]),
+                  beam_width=3, score_change=None if chosen is None else float(chosen[1]),
+                  ranking_version=RANK_VERSION, margin=margin, reviewed=records,
+                  winner=next((r['reason'] for r in records if r['passed']), 'keep_current'),
+                  primary='system' if system is not None else 'centre' if together is not None else 'solo',
                   scope='system, pair and solos' if system is not None else 'measured pair and solos' if together is not None else 'solos only')
     final, cards, lr = evaluate(current)
     return {'search':search, **({'system_projection':full(current)} if system is not None else {}), **({'pan_projection':projection(current)} if together is not None else {}),
