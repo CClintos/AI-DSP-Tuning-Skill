@@ -434,10 +434,10 @@ def _uniform_log_step(freqs):
     return float(d.mean())
 
 
-def erb_smooth(freqs, y):
-    """Average over one ERB centred on each bin (the ear's integration width)."""
+def erb_smooth(freqs, y, domain='db'):
+    """Average a log ratio in dB. For SPL use power_smooth_db or domain='power'."""
     f = np.asarray(freqs, dtype=float)
-    return _box_smooth(f, y, 1 + 0.5 * erb_hz(f) / f)
+    return _box_smooth(f, y, 1 + 0.5 * erb_hz(f) / f, domain)
 
 
 # The finest structure a decision is judged at. ERB is the right width for broadband
@@ -449,12 +449,20 @@ def erb_smooth(freqs, y):
 RESOLUTION_OCT = 1.0 / 6.0
 
 
-def resolution_smooth(freqs, y):
+def resolution_smooth(freqs, y, domain='db'):
     """Average over the FINER of one ERB and RESOLUTION_OCT (1/6 octave): 1/6
     octave below ~3 kHz, where ERB is coarser, and ERB above, where it is finer."""
     f = np.asarray(freqs, dtype=float)
     ratio = np.minimum(1 + 0.5 * erb_hz(f) / f, 2.0 ** (RESOLUTION_OCT / 2.0))
-    return _box_smooth(f, y, ratio)
+    return _box_smooth(f, y, ratio, domain)
+
+
+def power_smooth_db(freqs, spl, lens='erb', mask=None):
+    """Average energy per bin on the common grid. Smooth SPL and target separately."""
+    if lens not in LENSES:
+        raise ValueError('unsupported smoothing lens')
+    smooth = erb_smooth if lens == 'erb' else resolution_smooth
+    return _masked_smooth(freqs, spl, mask, lambda f, y: smooth(f, y, domain='power'))
 
 
 def masked_resolution_smooth(freqs, y, mask=None):
@@ -474,9 +482,18 @@ def lens_smooth(freqs, y, lens='erb', mask=None):
     raise ValueError('lens must be one of %s' % (LENSES,))
 
 
-def _box_smooth(f, y, ratio):
+def _box_smooth(f, y, ratio, domain='db'):
     """Box average over [f/ratio, f*ratio] around each bin (ratio per bin)."""
     y = np.asarray(y, dtype=float)
+    if domain == 'power':
+        if not np.isfinite(y).all():
+            raise ValueError('mask unsupported SPL bins before power smoothing')
+        p = 10.0 ** (y / 10.)
+        # Deep stopbands following loud bins can disappear in a cumulative sum.
+        # Recompute those windows locally below.
+        y = p
+    elif domain != 'db':
+        raise ValueError('expected db or power')
     dlog = _uniform_log_step(f)
     if dlog is not None:
         half = np.maximum(1, np.round(np.log(ratio) / dlog).astype(int))
@@ -488,7 +505,12 @@ def _box_smooth(f, y, ratio):
         lo = np.searchsorted(f, f / ratio, side='left')
         hi = np.searchsorted(f, f * ratio, side='right')
     csum = np.concatenate([[0.0], np.cumsum(y)])
-    return (csum[hi] - csum[lo]) / np.maximum(hi - lo, 1)
+    sums = csum[hi] - csum[lo]
+    if domain == 'power':
+        for i in np.flatnonzero(sums < 1e-8 * csum[hi]):
+            sums[i] = y[lo[i]:hi[i]].sum()
+        return 10 * np.log10(sums / (hi - lo))
+    return sums / np.maximum(hi - lo, 1)
 
 def _runs(mask):
     edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
@@ -1804,7 +1826,7 @@ def anchor_sensitivity_report(freqs, measured_db, target_db, candidate_band,
     for band in anchor_bands_list:
         offset = target_anchor_offset(freqs, measured_db, target_db,
                                       confidence=confidence, anchor_bands=(band,))
-        dev = erb_smooth(freqs, measured_db - (target_db + offset))
+        dev = power_smooth_db(freqs, measured_db) - power_smooth_db(freqs, target_db) - offset
         sel = (freqs >= candidate_band[0]) & (freqs <= candidate_band[1])
         if not np.any(sel):
             continue
@@ -1996,9 +2018,9 @@ def historical_repeatability(values, stable_sd_db=0.3, meaningful_db=0.5):
 # measure_tilt() is the diagnostic half: where the measured (or target) curve
 # actually sits, in plain language, so you can decide which way to nudge.
 def voice_target(freqs, base_target_db, tilt_db_per_oct=0.0,
-                 bass_shelf_db=0.0, bass_shelf_hz=100.0,
-                 presence_db=0.0, presence_hz=3000.0, presence_width_oct=0.8,
-                 air_db=0.0, air_hz=9000.0, pivot_hz=1000.0, shelf_slope=1.4):
+                 bass_shelf_db=0.0, bass_shelf_hz=120.0,
+                 presence_db=0.0, presence_hz=2200.0, presence_width_oct=0.8,
+                 air_db=0.0, air_hz=6000.0, pivot_hz=1000.0, shelf_slope=1.4, fs=None):
     """Apply broad VOICING adjustments on top of a base target curve. Returns a
     new target array; feed it to fit_peq exactly like any other target. All
     knobs default to 0 (= base curve unchanged). This shapes the target only --
@@ -2012,13 +2034,20 @@ def voice_target(freqs, base_target_db, tilt_db_per_oct=0.0,
                         typical good-in-car range; a studio-flat (~0) target
                         tends to sound bright/thin in a cabin.
       bass_shelf_db   : low-shelf lift/cut below bass_shelf_hz. "More weight."
-      presence_db     : gentle broad bell at presence_hz (~3 kHz), width in
+      presence_db     : gentle broad bell at presence_hz (~2.2 kHz), width in
                         octaves. "More forward" (+) / "more laid back" (-).
-      air_db          : high-shelf above air_hz (~9 kHz). "More air" / tame top.
+      air_db          : high-shelf above air_hz (~6 kHz). "More air" / tame top.
     """
     f = np.asarray(freqs, float)
     out = np.asarray(base_target_db, float).copy()
     out = out + tilt_db_per_oct * np.log2(f / pivot_hz)
+    if fs is not None:
+        if not np.isfinite(fs) or fs <= 2*np.max(f):
+            raise ValueError('invalid voicing sample rate')
+        return (out + low_shelf_db(f, bass_shelf_hz, .7, bass_shelf_db, fs)
+                + peaking_db(f, presence_hz, .7, presence_db, fs)
+                + high_shelf_db(f, air_hz, .7, air_db, fs))
+    # No hardware rate supplied. Shape an abstract target only.
     if bass_shelf_db:
         out = out + bass_shelf_db * 0.5 * (1.0 - np.tanh(np.log2(f / bass_shelf_hz) * shelf_slope))
     if air_db:
@@ -2040,7 +2069,7 @@ def measure_tilt(freqs, spl_db, band=(120.0, 10000.0), good_lo=-1.0, good_hi=-0.
     sounding bright and thin. Use this on the measured System Sum to see where
     you are, and on a candidate voiced target to see where you're aiming."""
     f = np.asarray(freqs, float)
-    y = erb_smooth(f, np.asarray(spl_db, float))
+    y = power_smooth_db(f, np.asarray(spl_db, float))
     sel = (f >= band[0]) & (f <= band[1])
     if np.count_nonzero(sel) < 4:
         raise ValueError('band does not overlap enough of the axis')
@@ -2232,9 +2261,8 @@ def wrms(values, weights=None):
 def local_peak_q_proxy(freqs, local_db, min_prom_db=0.5):
     """Approximate how narrow/prominent positive local excess is.
 
-    This is not a literal acoustic Q measurement; it is a cheap resonance-risk
-    proxy for scoring. Broad tonal errors should be handled by normal ERB score,
-    while narrow upper-mid peaks deserve extra caution.
+    Estimate Q from half-prominence width for weighting, without treating
+    single-point combs as high-priority driver resonances.
     """
     freqs = np.asarray(freqs, dtype=float)
     local_db = np.asarray(local_db, dtype=float)
@@ -2257,15 +2285,13 @@ def local_peak_q_proxy(freqs, local_db, min_prom_db=0.5):
         right = np.interp(half, pos[r-1:r+1][::-1], x[r-1:r+1][::-1])
         # Weight a physical width, never just the highest sample.
         width = max(right-left, 1/24)
-        # Preserve approximately the legacy 96 PPO excess energy while
-        # spreading it over the lobe. Fractional edge bins avoid step changes.
+        # Q = centre / bandwidth, with fractional edge coverage.
         j = np.arange(l, r+1)
         lo = (x[j]+x[np.maximum(j-1, 0)])/2
         hi = (x[j]+x[np.minimum(j+1, n-1)])/2
         overlap = np.maximum(0., np.minimum(hi, right)-np.maximum(lo, left))
-        share = overlap / (hi-lo) / max(1., 96*(right-left))
-        factor = np.clip(1/width/1.8, .8, 3.)
-        q[j] = np.maximum(q[j], 1.8*np.sqrt(.8**2 + share*(factor**2-.8**2)))
+        factor = 1 / (2**(width/2) - 2**(-width/2))
+        q[j] = np.maximum(q[j], 1 + (factor-1)*overlap/(hi-lo))
     return q
 
 
@@ -2273,7 +2299,7 @@ def perceptual_score(freqs, dev_db, left_db=None, right_db=None, band=(60.0, 160
                      mask=None, conf=None):
     """Composite score for car-audio tuning decisions.
 
-    It keeps broad tonal error, but separately penalizes narrow upper-mid peaks
+    It keeps broad tonal error, but separately scores upper-mid and treble peaks
     and L/R mismatch in the image-critical band. Dips cost less than peaks so
     the app remains biased against filling nulls.
     """
@@ -2293,12 +2319,26 @@ def perceptual_score(freqs, dev_db, left_db=None, right_db=None, band=(60.0, 160
     # A target residual contains no information about programme masking.
     tonal = wrms((peak_term + dip_term)[sel], W[sel])
 
-    local = np.where(sel, dev_db - sm, 0.0)
+    local = np.zeros_like(dev_db)
     q_proxy = np.ones_like(local)
     for run in _runs(sel):
+        x, y = freqs[run], dev_db[run]
+        # Compare the resolved response to a two-octave background.
+        # Limit the positive term to real excess so a hole cannot create peaks.
+        fine = _box_smooth(x, y, 2**(1/12))
+        # Require both flanks. A single deep trough next to a flat
+        # shoulder must not turn that shoulder into a resonance.
+        lo = np.searchsorted(x, x/2)
+        hi = np.searchsorted(x, x*2, side='right')
+        i = np.arange(len(x))
+        sums = np.r_[0., np.cumsum(fine)]
+        left = (sums[i+1]-sums[lo])/(i+1-lo)
+        right = (sums[hi]-sums[i])/(hi-i)
+        local[run] = np.minimum(fine, fine - np.maximum(left, right))
         q_proxy[run] = local_peak_q_proxy(freqs[run], local[run])
-    resonance_weight = band_weight(freqs, 1500.0, 6000.0, floor=0.05) * c
-    resonance_term = np.maximum(local, 0.0) * np.clip(q_proxy / 1.8, 0.8, 3.0)
+    resonance_weight = band_weight(freqs, 1500.0, 9500.0, floor=0.05) * c
+    # Heuristic attenuation of ~3 dB per doubling above Q4.
+    resonance_term = np.maximum(local, 0.0) * np.sqrt(np.minimum(1., 4./q_proxy))
     resonance = wrms(resonance_term[sel], resonance_weight[sel])
 
     stereo = 0.0
@@ -2841,7 +2881,9 @@ def tune_scorecard(freqs, traces, target_db,
             return float(np.median(values[selection]))
         return weighted_median(values[selection], weights)
 
-    dev = erb_smooth(freqs, traces['System Sum'] - target_db)
+    valid = authority_mask & (authority_conf > 0)
+    dev = (power_smooth_db(freqs, traces['System Sum'], mask=valid)
+           - power_smooth_db(freqs, target_db, mask=valid))
     inb = metric_selection(inband)
     w = np.ones_like(freqs); w[(freqs >= img_band[0]) & (freqs <= img_band[1])] = 1.8
     out = {'sum_rms_db': round(wrms(dev[inb], authority_conf[inb]), 2),
@@ -2850,12 +2892,12 @@ def tune_scorecard(freqs, traces, target_db,
     out['worst_dev_db'] = round(float(np.max(
         np.abs(dev[worst_sel]) * authority_conf[worst_sel])), 1)
     if 'FL Low' in traces and 'FR Low' in traces:
-        b = erb_smooth(freqs, traces['FL Low'] - traces['FR Low'])
+        b = masked_erb_smooth(freqs, traces['FL Low'] - traces['FR Low'], valid)
         s = metric_selection(mid_bal_band)
         out['mid_balance_db'] = round(authority_median(b, s), 2)
         out['mid_balance_abs_rms_db'] = round(wrms(b[s], authority_conf[s]), 2)
     if 'FL High' in traces and 'FR High' in traces:
-        b = erb_smooth(freqs, traces['FL High'] - traces['FR High'])
+        b = masked_erb_smooth(freqs, traces['FL High'] - traces['FR High'], valid)
         s = metric_selection(tw_bal_band)
         out['tweeter_balance_db'] = round(authority_median(b, s), 2)
         out['tweeter_balance_abs_rms_db'] = round(wrms(b[s], authority_conf[s]), 2)
@@ -2930,7 +2972,7 @@ def merge_near_duplicates(freqs, bands, fs=FS, max_oct=1.0 / 12.0, max_q_ratio=1
 
 
 def limit_stacked_boosts(freqs, bands, cap_db=3.0, band=(20.0, 20000.0), slack_db=0.25,
-                         dev_db=None):
+                         dev_db=None, fs=FS):
     """Split a proposal into the bands to keep and the boosts that stack.
 
     The fitters cap each band's boost (g_lim, +3 dB) but not the cascade, and
@@ -2947,7 +2989,7 @@ def limit_stacked_boosts(freqs, bands, cap_db=3.0, band=(20.0, 20000.0), slack_d
     left = [b for b in bands if b[2] > 0]
     stacked = []
     while left:
-        fits = [b for b in left if np.max(cascade_db(f, kept + [b])) <= cap_db + slack_db]
+        fits = [b for b in left if np.max(cascade_db(f, kept + [b], fs=fs)) <= cap_db + slack_db]
         stacked.extend(b for b in left if b not in fits)    # only grows from here
         if not fits:
             break
@@ -2955,7 +2997,7 @@ def limit_stacked_boosts(freqs, bands, cap_db=3.0, band=(20.0, 20000.0), slack_d
             pick = fits[0]
         else:
             pick = min(fits, key=lambda b: audibility_score(
-                freqs, dev_db + cascade_db(freqs, kept + [b]), band=band))
+                freqs, dev_db + cascade_db(freqs, kept + [b], fs=fs), band=band))
         kept.append(pick)
         left = [b for b in fits if b != pick]
     order = {b: i for i, b in enumerate(bands)}
@@ -5921,7 +5963,7 @@ def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, m
 
 
 def lr_match_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5,
-                  max_bands=3, max_cut_db=-6.0, target_db=None):
+                  max_bands=3, max_cut_db=-6.0, target_db=None, fs=FS):
     """Propose L/R cuts only where the louder side also exceeds the target.
 
     A common target anchor is fixed after the proposed attenuation trim.
@@ -5970,11 +6012,11 @@ def lr_match_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5,
             excess = np.minimum(np.maximum(current[side]-current[other], 0),
                                 np.maximum(current[side]-target, 0))
             candidates, _rep = fit_peq(f, excess, band, n_bands_max=max_bands,
-                                       g_lim=(max_cut_db, 0.0), min_gain=0.75, fit_smoothed=True)
+                                       g_lim=(max_cut_db, 0.0), min_gain=0.75, fit_smoothed=True, fs=fs)
             for F, Q, G in candidates:
                 if G >= 0:
                     continue
-                proposed = current[side] + cascade_db(f, [(F, Q, G)])
+                proposed = current[side] + cascade_db(f, [(F, Q, G)], fs=fs)
                 old_deficit = np.maximum(-erb_smooth(f, original[side]-target), 0)
                 new_deficit = np.maximum(-erb_smooth(f, proposed-target), 0)
                 improves = (error(proposed-current[other]) < error(current[side]-current[other])

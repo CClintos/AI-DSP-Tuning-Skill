@@ -223,7 +223,7 @@ def ir_from_spectrum(freqs, spl_db, phase_deg, fs=48000.0, n=None):
 
 # ---------------------------------------------------------------- analysis
 def _bandpass(ir, fs, f0, frac=1.0):
-    """CAUSAL octave-band filter (Butterworth, forward only).
+    """Causal Butterworth. frac is width in octaves (1/3 for a third octave).
 
     Causality is not a detail here. An FFT-masked or filtfilt (zero-phase)
     filter smears energy BACKWARDS in time, so the pre-arrival region -- the
@@ -244,71 +244,66 @@ def _bandpass(ir, fs, f0, frac=1.0):
     return sosfilt(sos, ir)
 
 
-def _noise_floor_db(band, pk, fs):
-    """Floor in dB relative to the band's peak.
-
-    Preferred estimate is the PRE-arrival region (before any signal exists).
-    Many real REW IR exports keep little or no pre-delay, so we fall back to
-    the far TAIL -- by which point a car-cabin decay is long finished, leaving
-    only the measurement/reconstruction floor. Returns None only when neither
-    region is usable, rather than inventing a number."""
-    peak = np.abs(band[pk])
-    if peak <= 0:
+def _floor_power(band, fs, f0):
+    """Tail mean square. Avoid the bandpass filter's delayed onset as a noise estimate."""
+    last = band[int(.9*len(band)):]
+    if len(last) < max(64, fs/f0):
         return None
-    guard = int(0.005 * fs)
-    if pk - guard >= int(0.010 * fs):
-        pre = np.abs(band[:pk - guard])
-        if pre.size:
-            return 20 * np.log10(np.median(pre) / peak + 1e-30)
-    tail = np.abs(band[int(len(band) * 0.9):])
-    if tail.size >= 64:
-        return 20 * np.log10(np.median(tail) / peak + 1e-30)
-    return None
+    return max(float(np.mean(last**2)), 1e-60)
 
 
 def decay_band(ir, fs, f0, drop=20.0, frac=1.0, floor_margin=3.0):
-    """Guarded decay time for one band.
+    """Fit the Schroeder slope after RMS floor truncation.
 
-    Returns a dict with 't_ms' (None if unreliable), the estimated noise floor,
-    the time the decay reaches that floor, and an explicit 'reliable' flag +
-    reason. The guard is the point of this function: a T-value is only returned
-    if the -drop dB crossing happens BEFORE the decay reaches floor_margin dB of
-    the noise floor."""
+    t_ms spans the requested drop starting at -5 dB. The T10, T20 and
+    early decay time fields are extrapolated to 60 dB in seconds.
+    """
+    if not np.isfinite(drop) or drop <= 0:
+        raise ValueError('decay drop must be positive')
     band = _bandpass(ir, fs, f0, frac)
-    pk = int(np.argmax(np.abs(band)))
-    nf = _noise_floor_db(band, pk, fs)
-    tail = band[pk:]
-    e = tail ** 2
-    sch = np.cumsum(e[::-1])[::-1]
-    sch = 10 * np.log10(sch / (sch[0] + 1e-30) + 1e-30)
-    hit = np.where(sch <= -drop)[0]
-    t_ms = float(hit[0] / fs * 1000.0) if len(hit) else None
-    out = {'hz': f0, 'drop_db': drop, 't_ms': t_ms,
-           'noise_floor_db': None if nf is None else round(nf, 1),
-           'floor_reached_ms': None, 'reliable': False, 'reason': ''}
-    if nf is None:
-        out['reason'] = 'no pre-arrival region to estimate a noise floor'
+    width = max(1, round(fs * max(.002, .5/f0)))
+    power = band[:len(band)//width*width].reshape(-1,width)**2
+    frames = power.mean(axis=1)
+    floor = _floor_power(band,fs,f0)
+    out = dict(hz=f0, drop_db=drop, t_ms=None, noise_floor_db=None,
+               floor_reached_ms=None, reliable=False, reason='insufficient decay range',
+               t10_s=None, t20_s=None, edt_s=None)
+    if floor is None or len(frames)<5 or not np.all(np.isfinite(frames)) or max(frames)<=floor:
         return out
-    env_db = 20 * np.log10(np.abs(tail) / (np.abs(band[pk]) + 1e-30) + 1e-30)
-    win = max(1, int(0.002 * fs))
-    smooth = np.array([env_db[i:i + win].max() for i in range(0, len(env_db) - win, win)])
-    tt = np.arange(len(smooth)) * win / fs * 1000.0
-    reach = np.where(smooth <= nf + floor_margin)[0]
-    t_floor = float(tt[reach[0]]) if len(reach) else None
-    out['floor_reached_ms'] = None if t_floor is None else round(t_floor, 1)
-    if t_ms is None:
-        out['reason'] = 'decay never reaches -%g dB' % drop
-    elif t_floor is not None and t_ms >= t_floor:
-        out['reason'] = ('-%g dB crossing (%.1f ms) is at/after the noise floor '
-                         '(%.1f ms) -- not a real decay time' % (drop, t_ms, t_floor))
-        out['t_ms'] = None
-    elif nf > -(drop + floor_margin):
-        out['reason'] = ('noise floor only %.1f dB below peak -- cannot resolve '
-                         'a -%g dB decay' % (-nf, drop))
-        out['t_ms'] = None
-    else:
-        out['reliable'] = True
-        out['reason'] = 'ok'
+    pk = int(np.argmax(frames))
+    nf = 10*np.log10(floor/frames[pk])
+    out['noise_floor_db'] = round(float(nf),1)
+    # Require consecutive floor frames to avoid mistaking a beat for the end.
+    low = frames[pk:] <= floor*10**(floor_margin/10)
+    hit = np.flatnonzero(low[:-1] & low[1:])
+    if not hit.size:
+        return out
+    stop = pk + int(hit[0])
+    out['floor_reached_ms'] = round((stop-pk)*width/fs*1000,1)
+    if stop-pk < 3:
+        return out
+    energy = band[pk*width:stop*width]**2
+    sch = np.cumsum(energy[::-1])[::-1]
+    sch = 10*np.log10(np.maximum(sch/sch[0],1e-60))
+
+    def fit(start, span):
+        end = start+span
+        if -nf < end+max(floor_margin,10.):
+            return None
+        sel = np.flatnonzero((sch >= -end) & (sch <= -start))
+        if len(sel)<3 or sel[-1]+width>=len(sch):
+            return None
+        # Refuse an apparent slope caused by truncation near the noise floor.
+        if frames[pk+sel[-1]//width] <= floor*10**(floor_margin/10):
+            return None
+        x = sel - np.mean(sel)
+        slope = np.sum(x*sch[sel])/np.sum(x*x)
+        return float(-60/(fs*slope)) if slope < 0 else None
+
+    out.update(t10_s=fit(5,10), t20_s=fit(5,20), edt_s=fit(0,10))
+    t60 = fit(5,drop)
+    if t60 is not None:
+        out.update(t_ms=t60*drop*1000/60, reliable=True, reason='ok')
     return out
 
 
@@ -323,18 +318,20 @@ def csd(ir, fs, bands=DEFAULT_BANDS, slices_ms=(0, 2, 5, 10, 20, 40, 80), frac=1
     rows = []
     for f0 in bands:
         band = _bandpass(ir, fs, f0, frac)
-        pk = int(np.argmax(np.abs(band)))
-        peak = np.abs(band[pk])
-        nf = _noise_floor_db(band, pk, fs)
+        from scipy.signal import hilbert
+        env = np.abs(hilbert(np.pad(band,(0,len(band)))))[:len(band)]
+        pk = int(np.argmax(env))
+        peak = env[pk]
+        floor = _floor_power(band,fs,f0)
+        nf = None if floor is None or peak <= 0 else float(10*np.log10(2*floor/peak**2))
         vals = []
         for ms in slices_ms:
             i = pk + int(ms / 1000.0 * fs)
             if i >= len(band):
                 vals.append(None)
                 continue
-            w = max(1, int(0.001 * fs))
-            v = 20 * np.log10(np.abs(band[max(i - w, 0):i + w]).max() / (peak + 1e-30) + 1e-30)
-            vals.append(None if (nf is not None and v <= nf + 3.0) else round(float(v), 1))
+            v = 20*np.log10(env[i]/(peak+1e-30)+1e-30)
+            vals.append(None if nf is None or v <= nf+3 else round(float(v),1))
         rows.append({'hz': f0, 'noise_floor_db': None if nf is None else round(nf, 1),
                      'slices_ms': list(slices_ms), 'levels_db': vals})
     return rows
@@ -459,7 +456,18 @@ def comb_matches(arrivals, dip_freqs_hz, tol_frac=0.12):
 
 
 # ---------------------------------------------------------------- CLI
+def _mdat_ir(path):
+    import mdat
+    ir = (mdat.select(path).get('sweep') or {}).get('ir')
+    if not ir:
+        raise ValueError('a sweep with a saved impulse is required')
+    return np.asarray(ir['samples'],float), float(ir['sample_rate_hz']), ir['start_time_s']
+
+
 def _load_any(path, fs_hint=48000.0):
+    import mdat
+    if mdat.is_spec(path):
+        return _mdat_ir(path)[:2]
     if path.lower().endswith('.wav'):
         return load_ir_wav(path)
     return load_ir_text(path)
@@ -496,10 +504,13 @@ def _main():
     a = ap.parse_args()
 
     if a.cmd == 'fdw':
-        if os.path.exists(a.out) and os.path.samefile(a.out, a.ir):
+        import mdat
+        if os.path.exists(a.out) and os.path.samefile(a.out, mdat.split_spec(a.ir)[0]):
             sys.exit('error: --out %s is the input impulse response; choose a new file '
                      'for the direct-sound export' % a.out)
-        if a.ir.lower().endswith('.wav'):
+        if mdat.is_spec(a.ir):
+            ir, fs, t0 = _mdat_ir(a.ir)
+        elif a.ir.lower().endswith('.wav'):
             ir, fs = load_ir_wav(a.ir)
             t0 = 0.0
             if a.t0_ms is None:
@@ -513,7 +524,7 @@ def _main():
         f = 20.0 * 2 ** (np.arange(int(round(np.log2(20000.0 / 20.0) * 96)) + 1) / 96.0)
         f = f[f < fs / 2]
         spl, ph = fdw_response(ir, fs, f, cycles=a.cycles, t0_s=t0)
-        with open(a.out, 'w', encoding='utf-8') as fh:
+        with open(a.out, 'x', encoding='utf-8') as fh:
             fh.write('* direct-sound response, %g-cycle frequency-dependent window '
                      '(decay.py fdw)\n* Freq(Hz) SPL(dB) Phase(degrees)\n' % a.cycles)
             for fk, sk, pk in zip(f, spl, ph):
@@ -524,15 +535,18 @@ def _main():
     if a.cmd == 't20':
         ir, fs = _load_any(a.ir)
         print('IR: %d samples @ %g Hz (%.0f ms)' % (len(ir), fs, len(ir) / fs * 1000))
-        print('\n%6s %10s %12s %12s  %s' % ('Hz', 'T%g' % a.drop, 'floor dB', 'floor @ms', 'status'))
-        for r in decay_report(ir, fs, drop=a.drop, frac=a.frac):
+        print('\n%6s %10s %12s %12s  %s' % ('Hz', 'span %gdB' % a.drop, 'floor dB', 'floor @ms', 'status'))
+        rows = decay_report(ir, fs, drop=a.drop, frac=a.frac)
+        for r in rows:
             t = '%.1f ms' % r['t_ms'] if r['t_ms'] is not None else '--'
             print('%6d %10s %12s %12s  %s' % (
                 r['hz'], t,
                 '--' if r['noise_floor_db'] is None else '%.1f' % r['noise_floor_db'],
                 '--' if r['floor_reached_ms'] is None else '%.1f' % r['floor_reached_ms'],
                 'OK' if r['reliable'] else r['reason']))
-        ok = sum(1 for r in decay_report(ir, fs, drop=a.drop, frac=a.frac) if r['reliable'])
+            print('       ' + '  '.join('%s %s' % (label, '--' if r[key] is None else '%.3f s' % r[key])
+                                      for label,key in [('EDT','edt_s'),('T10','t10_s'),('T20','t20_s')]))
+        ok = sum(1 for r in rows if r['reliable'])
         print('\n%d bands reliable. If most are not, the capture lacks dynamic range '
               '-- average more, raise level, or use a smaller --drop (e.g. 10).' % ok)
 

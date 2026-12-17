@@ -63,17 +63,17 @@ def fitting_evidence(args, freqs, sess):
     return kw, report
 
 
-def enforce_ceiling(freqs, bands, ceiling):
+def enforce_ceiling(freqs, bands, ceiling, fs=tunelib.FS):
     kept = list(bands)
     rejected = []
     if ceiling is None:
         return kept, rejected
-    while np.any(tunelib.cascade_db(freqs, kept) > ceiling + 0.1):
+    while np.any(tunelib.cascade_db(freqs, kept, fs=fs) > ceiling + 0.1):
         indices = [i for i, b in enumerate(kept) if b[2] > 0]
         if not indices:
             break
-        excess = tunelib.cascade_db(freqs, kept) - ceiling
-        idx = max(indices, key=lambda i: float(np.max(np.where(excess > 0.1, tunelib.cascade_db(freqs, [kept[i]]), 0))))
+        excess = tunelib.cascade_db(freqs, kept, fs=fs) - ceiling
+        idx = max(indices, key=lambda i: float(np.max(np.where(excess > 0.1, tunelib.cascade_db(freqs, [kept[i]], fs=fs), 0))))
         rejected.append(kept.pop(idx))
     return kept, rejected
 
@@ -151,12 +151,15 @@ def bass_trials(args):
         target_path = os.path.join(os.path.dirname(__file__), '..', 'assets', 'default_incar_target.txt')
     target = measure.load_target(target_path, f)
     anchor = float(np.median((measured - target)[ref]))
-    measured_before = tunelib.audibility_score(f, measured - target - anchor, band=band, mask=sel)
+    def score(db):
+        return tunelib.audibility_score(f, db - target - anchor, band=band, mask=sel, lens='resolution')
+    measured_before = score(measured)
     # Every trial is compared with the model's OWN unchanged prediction, never
     # with the measured capture: otherwise the model error (allowed up to 1.5 dB
     # RMS) is counted as part of every change, and the zero-change trial itself
     # fails the reference-band and local-regression guards.
-    before = tunelib.audibility_score(f, predicted - target - anchor, band=band, mask=sel)
+    before = score(predicted)
+    erb_before = tunelib.audibility_score(f, predicted - target - anchor, band=band, mask=sel, lens='erb')
     ceiling, limits = (load_limits(args.limits, f) if args.limits else (None, []))
     delays, gains = list(args.delays_ms), list(args.gains_db)
     if not delays or not gains or len(delays) * len(gains) * (2 if args.try_invert else 1) > 100:
@@ -165,15 +168,20 @@ def bass_trials(args):
         raise ValueError('bass trials are limited to +/-10 ms and +/-6 dB relative changes')
     rows = []
     base_error = np.abs(tunelib.masked_erb_smooth(f, predicted - target - anchor, sel))
+    base_fine = np.abs(tunelib.lens_smooth(f, predicted - target - anchor, 'resolution', sel))
     for delay in delays:
         for gain in gains:
             for invert in ([False, True] if args.try_invert else [False]):
                 changed = sub * 10 ** (gain / 20) * np.exp(-2j * np.pi * f * delay / 1000) * (-1 if invert else 1)
                 db = 20 * np.log10(np.maximum(np.abs(front + changed), 1e-12))
-                after = tunelib.audibility_score(f, db - target - anchor, band=band, mask=sel)
+                after = score(db)
+                erb_after = tunelib.audibility_score(f, db - target - anchor, band=band, mask=sel, lens='erb')
                 error = np.abs(tunelib.masked_erb_smooth(f, db - target - anchor, sel))
+                fine = np.abs(tunelib.lens_smooth(f, db - target - anchor, 'resolution', sel))
                 veto = []
-                if np.max((error - base_error)[sel]) > 2:
+                if erb_after > erb_before + 1e-8:
+                    veto.append('broad ERB balance worsens')
+                if max(np.max((error - base_error)[sel]),np.max((fine - base_fine)[sel])) > 2:
                     veto.append('new local tonal regression exceeds 2 dB')
                 if ceiling is not None and np.any(gain > ceiling[sel] + 0.1):
                     veto.append('gain exceeds measured clean-output limit')
@@ -181,10 +189,11 @@ def bass_trials(args):
                     veto.append('reference band changed; bass-only assumption is invalid')
                 rows.append({'delay_change_ms': float(delay), 'gain_change_db': float(gain),
                              'invert_sub': invert, 'score_db': round(after, 4),
+                             'erb_improvement_db': round(erb_before - erb_after, 4),
                              'improvement_db': round(before - after, 4), 'rejection_reasons': veto})
     rows.sort(key=lambda x: x['score_db'])
     candidates = [r for r in rows if not r['rejection_reasons'] and r['improvement_db'] > 0.25]
-    return {'predicted_not_measured': True, 'baseline_score_db': round(before, 4),
+    return {'predicted_not_measured': True, 'lens':'resolution', 'baseline_score_db': round(before, 4),
             'measured_baseline_score_db': round(measured_before, 4),
             'model_rms_error_db': round(rms, 3), 'band_hz': list(band), 'limits': limits,
             'candidate': candidates[0] if candidates else None, 'trials': rows,
@@ -234,7 +243,7 @@ def stereo_propose(args):
                    if args.target == 'default' else args.target)
     target = measure.load_target(target_path, f)
     raw_sides = {side: curve.copy() for side, curve in sides.items()}
-    level_diagnostic = tunelib.lr_match_cuts(f, sides['left'], sides['right'], band=band)
+    level_diagnostic = tunelib.lr_match_cuts(f, sides['left'], sides['right'], band=band, fs=fs)
     trim = level_diagnostic['trim']
     if trim:
         sides[trim['side']] = sides[trim['side']] + trim['trim_db']

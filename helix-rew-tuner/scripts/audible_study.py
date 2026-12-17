@@ -79,17 +79,31 @@ def _bass_tiebreak(viable, positions, base):
     if check['status']=='hold_for_review':
         return {'status':'hold_for_review','reason':'check late energy and complex sum at every position'}
     for item in close:
-        changes = []
+        changes, masking = [], []
         for pos in check['positions']:
             trials = {r['sub_delay_change_ms']:r for r in pos['trials']}
             before = trials[0.]['notes']
             after = trials[item['delay_change_ms']]['notes']
             # Floor very weak residuals to avoid rewarding numerical silence.
-            def level(x):
-                return max(-50.,x['residual_vs_quieter_next_db'])
-            changes.append(float(np.median([level(y)-level(x) for x,y in zip(before,after)])))
+            other = 'residual_vs_quieter_next_db'
+            # Older reports only have one ratio. Never mix ratios within
+            # a comparison. Current articulation always supplies both.
+            decay_field = 'residual_vs_first_db'
+            ratios = [decay_field in x for x in before+after]
+            if (not before or len(before)!=len(after) or (any(ratios) and not all(ratios))
+                    or any(other not in x for x in before+after)):
+                return {'status':'hold_for_review','reason':'incomplete burst ratios'}
+            key = decay_field if all(ratios) else other
+            def change(field):
+                return [max(-50.,y[field])-max(-50.,x[field]) for x,y in zip(before,after)]
+            changes.append(float(np.median(change(key))))
+            masking.append(max(change(other)))
         item['worst_position_residual_change_db'] = max(changes)
-    best = min(close,key=lambda r:r['worst_position_residual_change_db'])
+        item['worst_next_note_change_db'] = max(masking)
+    safe = [r for r in close if r['worst_next_note_change_db']<=0.]
+    if not safe:
+        return {'status':'kept_tonal_order'}
+    best = min(safe,key=lambda r:r['worst_position_residual_change_db'])
     old = close[0]['worst_position_residual_change_db']
     if best['worst_position_residual_change_db'] <= min(0.,old-.5):
         viable.remove(best)

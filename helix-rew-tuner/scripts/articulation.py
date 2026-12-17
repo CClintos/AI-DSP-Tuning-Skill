@@ -56,14 +56,23 @@ def _response(h, fs):
     t = np.arange(n)/fs
     env = signal.windows.tukey(n,.35)
     def note(hz):
-        return signal.fftconvolve(h,env*np.sin(2*np.pi*hz*t))
+        stimulus = env*np.sin(2*np.pi*hz*t)
+        y = signal.fftconvolve(h,stimulus)
+        # Estimate arrival for this note and trial. Search only the +/-40 ms
+        # capture tolerance plus 15 ms of trial delay, excluding late echoes.
+        corr = signal.correlate(y,stimulus,mode='valid',method='fft')
+        lo,hi = round(.005*fs),round(.115*fs)
+        start = lo+int(np.argmax(abs(corr[lo:hi+1])))
+        if start+2*n+round(.100*fs)>len(y):
+            raise ValueError('incomplete burst decay window')
+        return y,start
+    notes = {hz:note(hz) for hz in (45,60,80,100)}
     result = []
     for f1,f2 in ((45,60),(60,80),(80,100),(100,80)):
-        y,z = note(f1),note(f2)
-        # h has 60 ms of leading context relative to the common reference.
-        start = round(.06*fs)
+        y,start = notes[f1]
+        z,second_start = notes[f2]
         first = _energy(y[start:start+n])
-        second = _energy(z[start:start+n])*.25
+        second = _energy(z[second_start:second_start+n])*.25
         if min(first,second) <= 1e-15:
             raise ValueError('insufficient output for burst comparison')
         for gap in (40,100):
@@ -166,7 +175,8 @@ def early_spectrum(samples, fs, band):
     if len(centres)<2:
         raise ValueError('need two complete third octaves')
     levels = []
-    for end in (3,5,20):
+    windows = [1.2,3.,8.,20.]
+    for end in windows:
         right = round(fs*end/1000)
         excerpt = x[peak-left:peak+right].copy()
         fade = max(2,round(.0005*fs))
@@ -177,7 +187,7 @@ def early_spectrum(samples, fs, band):
         levels.append([_db(np.mean(power[(axis>=c/2**(1/6))&(axis<c*2**(1/6))])) for c in centres])
     levels = np.array(levels)
     shape = levels-levels.mean(axis=1,keepdims=True)
-    return dict(centres_hz=centres.round(1).tolist(),windows_ms=[3,5,20],
+    return dict(centres_hz=centres.round(1).tolist(),windows_ms=windows,
                 relative_spectra_db=shape.round(3).tolist(),
                 window_spread_db=np.ptp(shape,axis=0).round(3).tolist(),
                 later_to_early_energy_db=round(_db(_energy(x[peak+round(.005*fs):peak+round(.020*fs)])/

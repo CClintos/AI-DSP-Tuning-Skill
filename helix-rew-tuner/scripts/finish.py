@@ -257,7 +257,7 @@ def passband_overlap(chans, low=None, high=None, min_hz=300.0):
 
 
 # ------------------------------------------------------------------ sub
-def sub_stopband(freqs, db, live, floor=None, above_hz=120.0):
+def sub_stopband(freqs, db, live, floor=None, above_hz=120.0, system_mid_db=None):
     band = capture_audit.passband(freqs, db, 'sub')
     if band is None:
         return {'verdict': 'insufficient_data', 'why': 'no sub passband found'}
@@ -271,6 +271,9 @@ def sub_stopband(freqs, db, live, floor=None, above_hz=120.0):
     rel = float(sm[k] - ref)
     out = {'passband_hz': [round(band[0]), round(band[1])], 'loudest_above_hz': round(float(freqs[k])),
            'level_above_rel_db': round(rel, 1)}
+    if system_mid_db is not None:
+        out['level_relative_to_system_mid_db'] = round(float(sm[k] - system_mid_db), 1)
+        out['reference_note'] = 'Only compare system levels at identical capture gain and playback level.'
     if floor is not None and np.isfinite(floor[k]) and sm[k] - floor[k] < 10.0:
         out.update(verdict='noise_limited', why='the capture is within 10 dB of the noise floor there')
     elif rel > -20.0:
@@ -283,25 +286,38 @@ def sub_stopband(freqs, db, live, floor=None, above_hz=120.0):
     return out
 
 
-def sub_harmonics(dist_freqs, harmonics, band=(20.0, 100.0)):
-    """Harmonics against Fielder & Benjamin's limits, third-octave by third-octave."""
-    centres = [c for c in capture_audit.THIRD_OCT if band[0] <= c <= band[1]]
+def sub_harmonics(dist_freqs, harmonics, band=(20.0, 100.0), noise_db=None):
+    """Peak resolved ratio per third octave. Explicitly prequalified arrays may omit noise."""
+    f = np.asarray(dist_freqs, float)
+    base = np.asarray(harmonics['fundamental'], float)
+    floor = np.full_like(f, -np.inf) if noise_db is None else np.asarray(noise_db, float)
+    if (floor.shape != f.shape or any(np.shape(x) != f.shape for x in harmonics.values())
+            or not np.all(np.isfinite(f)) or np.any(np.diff(f) <= 0)):
+        raise ValueError('distortion and noise need one shared ascending axis')
     rows, worst = [], None
-    for c in centres:
-        i = int(np.argmin(np.abs(dist_freqs - c)))
-        fund = float(harmonics['fundamental'][i])
-        row = {'hz': round(float(c), 1), 'fundamental_db': round(fund, 1), 'harmonics_pct': {},
-               'over_limit': []}
+    for c in capture_audit.THIRD_OCT:
+        if not band[0] <= c <= band[1]:
+            continue
+        sel = (f >= c/2**(1/6)) & (f < c*2**(1/6)) & np.isfinite(base) & (base >= floor+10)
+        if noise_db is not None:
+            sel &= np.isfinite(floor)
+        row = dict(hz=round(float(c),1), fundamental_db=round(float(np.median(base[sel])),1)
+                   if sel.any() else None, harmonics_pct={}, over_limit=[], noise_limited=[])
         for order in sorted(k for k in harmonics if k != 'fundamental'):
-            pct = 100.0 * 10.0 ** ((float(harmonics[order][i]) - fund) / 20.0)
+            values = np.asarray(harmonics[order],float)
+            valid = np.flatnonzero(sel & np.isfinite(values) & (values >= floor+10))
+            if not valid.size:
+                row['noise_limited'].append(order)
+                continue
+            i = valid[np.argmax(values[valid]-base[valid])]
+            pct = float(100 * 10**((values[i]-base[i])/20))
             row['harmonics_pct'][order] = round(pct, 2)
             limit = FB_LIMITS_PCT.get(order, FB_HIGHER_PCT)
             if pct > limit:
-                row['over_limit'].append({'order': order, 'pct': round(pct, 2), 'limit_pct': limit,
-                                          'lands_hz': round(order * float(c))})
-                excess = pct / limit
-                if worst is None or excess > worst[0]:
-                    worst = (excess, order, float(c), pct, limit)
+                row['over_limit'].append(dict(order=order, pct=round(pct,2), limit_pct=limit,
+                                              excitation_hz=float(f[i]), lands_hz=round(order*f[i])))
+                if worst is None or pct/limit > worst[0]:
+                    worst = (pct/limit, order, float(f[i]), pct, limit)
         rows.append(row)
     summary = None
     if worst:
@@ -310,7 +326,8 @@ def sub_harmonics(dist_freqs, harmonics, band=(20.0, 100.0)):
                    % (order, pct, c, limit, order * c,
                       ' -- where bass can be located, a reason for a rear sub to be heard'
                       if order * c >= 100 else ''))
-    return {'bands': rows, 'worst': summary, 'verdict': 'over_limit' if worst else 'within_limits'}
+    return {'bands': rows, 'worst': summary, 'verdict': 'over_limit' if worst else (
+        'within_limits' if rows and all(r['harmonics_pct'] and not r['noise_limited'] for r in rows) else 'noise_limited')}
 
 
 # ------------------------------------------------------------------ decay
@@ -322,7 +339,7 @@ def fazenda_threshold(hz):
 
 
 def decay_check(ir, fs, bands=DECAY_BANDS):
-    """T60 (3x the -20 dB time of the band's Schroeder decay) per third-octave
+    """T60 from the -5 to -25 dB slope per third-octave
     against the music thresholds. A band whose decay is no longer than the
     analysis filter's own is not resolvable (and such short decays are far
     under the thresholds anyway)."""
@@ -331,15 +348,18 @@ def decay_check(ir, fs, bands=DECAY_BANDS):
     impulse[int(0.1 * fs)] = 1.0
     rows = []
     for f0 in bands:
-        meas = decay.decay_band(ir, fs, f0, drop=20.0, frac=3.0)
-        own = decay.decay_band(impulse, fs, f0, drop=20.0, frac=3.0)
+        meas = decay.decay_band(ir, fs, f0, drop=20.0, frac=1.0/3.0)
+        own = decay.decay_band(impulse, fs, f0, drop=20.0, frac=1.0/3.0)
         thr = fazenda_threshold(f0)
         row = {'hz': f0, 'threshold_s': round(thr, 2), 't60_s': None, 'verdict': None}
-        if meas['t_ms'] is None:
+        row.update(edt_s=meas['edt_s'], t10_s=meas['t10_s'], t20_s=meas['t20_s'])
+        if own['t20_s'] is None:
+            row.update(verdict='unreliable', why='filter decay unresolved')
+        elif meas['t_ms'] is None:
             row.update(verdict='unreliable', why=meas['reason'])
         else:
             t60 = 3.0 * meas['t_ms'] / 1000.0
-            own_t60 = 3.0 * (own['t_ms'] or 0.0) / 1000.0
+            own_t60 = own['t20_s']
             row['t60_s'] = round(t60, 2)
             if t60 <= 1.5 * own_t60:
                 row['verdict'] = 'not_resolvable'
@@ -412,6 +432,7 @@ def finish_cmd(args):
                                                           'low', 'high', 'floor', 'target', 'heard')},
               'evidence': EVIDENCE, 'summary': [], 'listening_checklist': LISTENING,
               'listening_sheet': SHEET_NOTE}
+    system_mid = None
     if args.system:
         f, s, _ph, _c = measure.load_text_export(args.system)
         db = measure.resample_log(f, s, GRID)
@@ -426,7 +447,10 @@ def finish_cmd(args):
         anchor = tunelib.target_anchor_offset(GRID, db, target, confidence=live.astype(float))
         dev = db - (target + anchor)
         peaks, dips = residual_peaks(GRID, dev, live, args.noise_db, max_peaks=args.max_peaks)
-        ripple = nbd(GRID, _smooth(GRID, db, 24.0))
+        mid = (GRID>=500) & (GRID<=2000)
+        if np.all(live[mid]):
+            system_mid = float(np.median(db[mid]))
+        ripple = nbd(GRID[live], _smooth(GRID, dev, 24.0)[live])
         report['tone'] = {'nbd_db': None if ripple is None else round(ripple, 2),
                           'residual_peaks': peaks, 'leave_alone_dips': dips,
                           'emma_bands': tunelib.emma_band_balance(GRID, dev, live),
@@ -501,12 +525,12 @@ def finish_cmd(args):
     if args.sub:
         f, s, _ph, _c = measure.load_text_export(args.sub)
         db = measure.resample_log(f, s, GRID)
-        sub = {'stopband': sub_stopband(GRID, db, measure.support_mask(f, GRID), floor)}
+        sub = {'stopband': sub_stopband(GRID, db, measure.support_mask(f, GRID), floor, system_mid_db=system_mid)}
         import mdat
         if mdat.is_spec(args.sub):
             m = mdat.select(args.sub)
             if m.get('harmonics') and m.get('noise_floor'):
-                sub['harmonics'] = sub_harmonics(m['noise_floor'][0], m['harmonics'])
+                sub['harmonics'] = sub_harmonics(m['noise_floor'][0], m['harmonics'], noise_db=m['noise_floor'][1])
                 sub['harmonics']['note'] = 'at the level of that sweep; distortion grows with level'
         if sub['stopband'].get('verdict') == 'leaking':
             report['summary'].append('sub: ' + sub['stopband']['advice'])

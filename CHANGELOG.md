@@ -4,6 +4,8 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- 1.45.0 checks bass decay in third octaves, gates sub harmonics against noise, separates tonal improvement from level, and checks the final proposed cascade at the supplied rate.
+
 - 1.44.0 adds joint common EQ search for RTA, matched MMM repeat screening and optional L/R/Both summation checks. All lifts remain trials.
 
 - 1.43.0 adds hearing-weighted common EQ refinement, compares against

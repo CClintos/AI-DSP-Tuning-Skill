@@ -890,7 +890,7 @@ def _load_session(args, freqs):
     target_db = measure.load_target(target_path, freqs)
     voice_knobs = _parse_voice(args.voice)
     if voice_knobs:
-        target_db = tunelib.voice_target(freqs, target_db, **voice_knobs)
+        target_db = tunelib.voice_target(freqs, target_db, fs=getattr(args, 'dsp_rate', None), **voice_knobs)
 
     sc = aligned = None
     repeatability = None
@@ -1454,6 +1454,60 @@ def _sitting_groups(args, sess, notes):
 # Top edge = the skill's moving-mic ceiling (finish.IMAGE_TOP_HZ, EMMA treble band). At
 # 12 kHz a real car's 12.5-14 kHz drifted to +2.6 dB over a day of L/R-led edits and
 # nothing scored it.
+def bound_proposal_cuts(f, bank, fs):
+    # Bound the cuts even if every boost is removed during validation.
+    bounded = list(bank)
+    while bounded:
+        cuts = np.array([tunelib.peaking_db(f, hz, q, min(g, 0.), fs=fs)
+                         for hz,q,g in bounded])
+        excess = tunelib.cut_ceiling_db(f) - cuts.sum(axis=0)
+        if max(excess) <= 0:
+            break
+        i = int(np.argmin(cuts[:, np.argmax(excess)]))
+        hz,q,g = bounded[i]
+        if g >= -.25:
+            bounded.pop(i)
+        else:
+            bounded[i] = (hz, q, g+.25)
+    return bounded
+
+
+def refit_bounded_cuts(f, bounded, dev, band, mask, fs):
+    # One pass over widths and depths, preserving centres and never
+    # increasing Q. Only for single captures with no held-out labels.
+    bank = list(bounded)
+    def scores(b):
+        d = tunelib.cascade_db(f, b, fs=fs)
+        return np.array([tunelib.audibility_score(f, dev+d, band=band, mask=mask, lens=l)
+                         for l in ('resolution', 'erb')])
+    best = scores(bank)
+    for i,(hz,q,g) in enumerate(bank):
+        if g >= 0:
+            continue
+        for width in (q, round(q*.95,2), round(q*.9,2)):
+            if width < .5:
+                continue
+            for gain in np.arange(g-1,g+1.01,.25):
+                if not -15 <= gain <= -.5:
+                    continue
+                trial = bank[:i]+[(hz,width,float(gain))]+bank[i+1:]
+                if bound_proposal_cuts(f,trial,fs) != trial:
+                    continue
+                loss = scores(trial)
+                if np.all(loss < best):
+                    best,bank = loss,trial
+    return bank
+
+
+def proposal_exceeds_limits(freqs, rows, fs, ceiling):
+    if not rows:
+        return False
+    bank = [(r['f_hz'], r['q'], r['gain_db']) for r in rows]
+    net = tunelib.cascade_db(freqs, bank, fs=fs)
+    return (not np.all(np.isfinite(net)) or tunelib.deepens_past_ceiling(freqs, 0., net)
+            or np.max(net) > 3.25 or (ceiling is not None and np.any(net > ceiling + .1)))
+
+
 PROPOSE_FIT_BAND = (60.0, 16000.0)
 
 
@@ -1723,8 +1777,18 @@ def propose(args):
                          'same response within %.2f dB in one slot, and judged as the one change it is'
                          % (' and '.join('%.1f Hz Q%.2f %+.2f dB' % tuple(b) for b in m['from']),
                             m['to'][0], m['to'][1], m['to'][2], m['max_difference_db']))
-    bands, stacked = tunelib.limit_stacked_boosts(freqs, bands, band=band, dev_db=dev_db)
-    bands, limited = audible.enforce_ceiling(freqs, bands, evidence_kw.get('boost_ceiling_db'))
+    bounded = bound_proposal_cuts(freqs, bands, fs)
+    if list(map(tuple,bands)) != bounded:
+        notes.append('Reduced cuts to respect combined depth limits.')
+        if band_validation:
+            # Never transfer held-out evidence to an untested edit.
+            bands = [b for b in bands if b in bounded]
+        elif deviations is None:
+            bands = refit_bounded_cuts(freqs, bounded, dev_db, band, mask, fs)
+        else:
+            bands = bounded
+    bands, stacked = tunelib.limit_stacked_boosts(freqs, bands, band=band, dev_db=dev_db, fs=fs)
+    bands, limited = audible.enforce_ceiling(freqs, bands, evidence_kw.get('boost_ceiling_db'), fs=fs)
     if lens == 'resolution':
         bands = _lenses_agree(freqs, bands, dev_db, band, mask, fs, notes)
 
@@ -1844,6 +1908,11 @@ def propose(args):
             row = max(kept,key=lambda r:r['gain_db'])
             kept.remove(row)
             rejected.append(dict(row,reason='combined lift exceeds midbass guard'))
+    # Removing a cut may expose a refused boost, so veto the entire
+    # interacting proposal instead of silently dropping one filter.
+    if proposal_exceeds_limits(freqs, kept, fs, evidence_kw.get('boost_ceiling_db')):
+        rejected.extend(dict(r, reason='final cascade exceeds cut or boost ceiling') for r in kept)
+        kept.clear()
     final = [(r['f_hz'], r['q'], r['gain_db']) for r in kept]
 
     eq = tunelib.cascade_db(freqs, final, fs=fs)
@@ -3023,13 +3092,17 @@ def voice_variants(args):
             curve_spec = curve_spec or spec
             edits.append(edit)
         F, Q, G = curve_spec
-        shelf = (tunelib.low_shelf_db(freqs, F, Q, G) if kind == 'bass' else
-                 tunelib.high_shelf_db(freqs, F, Q, G) if kind == 'treble' else
-                 tunelib.peaking_db(freqs, F, Q, G))
+        rate = getattr(args, 'dsp_rate', None)
+        if rate is not None and (not np.isfinite(rate) or rate <= 40000):
+            raise ValueError('invalid variant sample rate')
+        response = {'bass': tunelib.low_shelf_db, 'treble': tunelib.high_shelf_db}.get(
+            kind, tunelib.peaking_db)
+        shelf = response(freqs, F, Q, G, fs=rate or tunelib.FS)
         loud = loudness.equal_loudness_change_db(freqs, program, program + shelf)
         name = '%s%+.2fdB' % (kind, step)
         path = os.path.join(out_dir, name + '.afpx')
         row = {'variant': name, 'file': path, 'edits': edits, 'knobs': {kind: G},
+               'preview_rate_hz': rate or tunelib.FS, 'rate_confirmed': rate is not None,
                'loudness_status': 'provisional: use voice-match on actual candidate system captures',
                'predicted_loudness_change_db': round(loud, 2),
                'ab_make': ('pipeline.py ab-make --a %s --b %s --loudness-db %.2f --out-dir '
@@ -3224,7 +3297,10 @@ def lr_match(args):
                                    % tunelib.FS)
     else:
         result = tunelib.lr_match_cuts(freqs[live], left[live], right[live], band=band,
-                                       flag_db=args.flag_db, target_db=target[live])
+                                       flag_db=args.flag_db, target_db=target[live],
+                                       fs=getattr(args, 'dsp_rate', None) or tunelib.FS)
+        if not getattr(args, 'dsp_rate', None):
+            result['notes'].append('Preview at 96 kHz only. Confirm --dsp-rate before use.')
     # Two solos of one driver group (told from their names and levels) are
     # not two sides: what they say holds for that driver's channels only.
     import mmm
@@ -3813,6 +3889,7 @@ def build_parser():
     vv = sub.add_parser('voice-variants', help='single-filter voicing variants for a blind A/B')
     vv.add_argument('--afpx', required=True)
     vv.add_argument('--out-dir', required=True)
+    vv.add_argument('--dsp-rate', type=float)
     vv.add_argument('--bass-channels', nargs='+', type=int)
     vv.add_argument('--treble-channels', nargs='+', type=int)
     vv.add_argument('--bass-db', nargs='+', type=float, help='e.g. -1 1')

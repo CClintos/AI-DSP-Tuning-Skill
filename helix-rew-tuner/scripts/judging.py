@@ -191,9 +191,9 @@ def scorecard(freqs, before_dev, after_dev, support, tolerance_db=0.5):
                                 'before keeping this' % ', '.join(worse))
     shape = repeat_review(f, [before], after-before, live)
     out['shape_review'] = shape
-    if verdict == 'improved' and np.ptp((after-before)[live]) < 1e-7:
+    if verdict == 'improved' and shape['worst_change'] >= -tolerance:
         out['verdict'] = 'tie'
-        out['tie_action'] = 'Level only. Review gain separately from tonal shape.'
+        out['tie_action'] = 'No clear level-matched shape gain. Review level separately.'
     return out
 
 

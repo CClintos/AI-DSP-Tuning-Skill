@@ -17,7 +17,7 @@ ARCHIVE_NAME = f"{SKILL_DIR_NAME}.skill"
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 TEXT_SUFFIXES = {".html", ".json", ".md", ".py", ".toml", ".txt", ".yaml", ".yml"}
 
-SKILL_VERSION = "1.44.0"
+SKILL_VERSION = "1.45.0"
 
 SKILL_WRAPPER = f"""\
 ---
@@ -45,6 +45,7 @@ not confirmed edit by edit.
 
 | The user wants | Read first | Then |
 |---|---|---|
+| Bass ringing, roughness or distortion | Use `finish` with the matching system capture and available sweep. Check the noise floor before interpreting harmonics. |
 | Persistent bass dip, solo/pair mismatch or crossover migration | `references/midbass.md` | Use `--midbass-spec` in fitting and timing. Optimize a shared response with `common-eq`. |
 | A tune, EQ proposal, timing, imaging or bass decision, or a re-measure check | `references/core_workflow.md` in full | Follow it step by step. With captures in hand, `pipeline.py next --captures <them>` lists every command they can feed: run those, then act in the `order` it gives. |
 | To write any change to an `.afpx` | core_workflow, `references/tune_plan_schema.md`, `references/afpx_format.md` | `pipeline.py plan`, confirm each edit, `pipeline.py apply`. |

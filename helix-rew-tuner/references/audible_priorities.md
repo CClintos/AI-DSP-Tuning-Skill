@@ -127,7 +127,7 @@ Keep development and held-out recordings separate. A missing vote is unknown.
 - In audible-study a version 1 section can be supplied as
   {"version":1,"early":{"captures":["saved.mdat::#1"],"band_hz":[500,4000]}}.
   Use timed impulses in the driver's passband. Compare relative third-octave
-  shapes at 3, 5 and 20 ms after the largest arrival. Large window spread
+  shapes at 1.2, 3, 8 and 20 ms after the largest arrival. Large window spread
   flags sensitivity to time structure. Early energy can contain reflections
   and a filter's own ringing. Do not call it isolated direct sound or
   convert it to an automatic cut. Delays are saved metadata, not new estimates.

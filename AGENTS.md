@@ -675,6 +675,13 @@ measurement that explains it, or says that none does.
 
 ## Candidate judging beyond the target curve
 
+Use `finish` with matching sweep data to investigate ringing. Read T20 as a
+decay slope extrapolated to 60 dB. Insufficient decay range or missing noise
+evidence is inconclusive. Check shape after level matching and the fixed
+reference for safety. Treat broad resonance scores as screening heuristics.
+Supply the confirmed --dsp-rate for proposals, stereo, variants and refinement.
+Do not use a preview rate to choose settings.
+
 For a recurring bass dip or inconsistent solo and pair captures, read
 `references/midbass.md` and run its checks before considering boost or delay.
 Use `--midbass-spec` to enforce those checks. For measured sums use

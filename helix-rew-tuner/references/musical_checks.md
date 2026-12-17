@@ -122,8 +122,10 @@ For bass_area using named .mdat sweeps at two or more positions, opt in with
 `"impulse_tiebreak":true,"shared_time_and_gain":true,"gains_db":[0],"try_invert":false`.
 Use identical timing and gains within each position. Only viable trials
 within 0.1 dB of the best worst-position tonal gain enter the comparison.
-Supply at most 14 close delays. Compare the median residual against the next
-note at each position, flooring residual ratios at -50 dB. Change order
+Supply at most 14 close delays. Align each burst to its correlation peak.
+At each position compare the median change in residual energy relative to
+the first note, flooring ratios at -50 dB. A worse ratio against any
+quieter following note rules out promotion. Change order
 only when the worst position improves over the original tonal winner by at
 least 0.5 dB and does not worsen versus the current setting. The thresholds
 are ranking rules. A failed sum or noise check holds the choice. Listen to

@@ -69,6 +69,7 @@ def _db(p):
 
 
 def _smooth_power(freqs, p, frac):
+    """Linear powers in and out. smooth_oct already averages in power internally."""
     if not frac:
         return p
     return _p(capture_audit.smooth_oct(freqs, _db(p), frac))
