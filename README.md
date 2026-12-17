@@ -18,6 +18,8 @@ Auto EQ can be a useful starting point. This skill goes further by combining mea
 
 For example, a dip in the bass might be improved with EQ, or it might be caused by speakers cancelling each other. The skill can compare left, right and combined measurements to help investigate before suggesting a boost. It also checks nearby frequencies, so improving one area doesn't unnecessarily worsen another.
 
+The assistant can work with a set of measurements to build a fuller picture of the system. It can compare individual speakers with the combined response, look at left and right separately, and check repeated measurements or different listening positions. That can help identify problems that appear consistently, find where speakers may be interacting, and spot changes that only help in one position. The conclusions depend on which measurements are available and how consistently they were taken.
+
 A capable frontier model can use your context to adapt the workflow and explain its decisions in conversation. Results depend on the model, the information you provide and the measurements available. A good score or graph cannot guarantee better sound. Listen and remeasure after changes.
 
 ## Moving microphone measurements
