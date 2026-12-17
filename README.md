@@ -1,50 +1,57 @@
 # AI DSP Tuning Skill
 
-A car audio tuning skill for Claude, ChatGPT and other AI assistants that can run code and access your files. It uses Room EQ Wizard measurements to help tune an existing system, diagnose problems and check whether changes worked.
+Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-Current version (currently `1.44.0`).
+The current version is (currently `1.44.0`).
+
+## How it helps
+
+Your car, speakers, listening position and musical preferences all affect the result. The skill gives a capable AI assistant a tuning workflow and tools to examine that context alongside your measurements.
+
+It can help you improve the overall balance, investigate bass that sounds weak or uneven, check the left and right sides, and work towards a more centred soundstage. It can also examine an existing tune, suggest practical changes and compare fresh measurements after you try them.
+
+## What makes it different
+
+Many automatic EQ tools focus on bringing a measured curve closer to a target. That can be useful, but a better-looking graph alone doesn't guarantee better sound.
+
+This skill combines measurement analysis and DSP calculations with the reasoning of the AI model you choose. The assistant can take account of your car, equipment, current tune, listening notes and goals. It can explain the trade-offs, compare options and ask for another measurement when the evidence is unclear.
+
+For example, a dip in the bass could be a response that EQ can improve or a cancellation between speakers. The skill can compare left, right and combined measurements before suggesting a change. It also looks at nearby frequencies so that fixing one area doesn't unnecessarily worsen another.
+
+A capable frontier model can help make sense of the wider picture and adapt the workflow to your system. Its conclusions depend on the measurements and model used. Suggested changes still need listening and remeasurement.
+
+## Moving microphone measurements
+
+If you tune with the moving mic method (MMM), you can use your REW RTA measurements to analyse and optimise EQ. Repeated captures help the skill find changes that hold up across measurements. Left, right and combined captures can help it investigate midbass summation.
+
+MMM shows the averaged frequency response. Timed sweeps are still needed for phase and delay analysis.
 
 ## Get started
 
-Give your AI assistant this link and ask it to install the skill:
+Ask an AI assistant with access to your files and code execution:
 
 ```text
 Install and use the car audio DSP tuning skill from https://github.com/CClintos/AI-DSP-Tuning-Skill
 ```
 
-Alternatively, download [helix-rew-tuner.skill](helix-rew-tuner.skill) for Claude. For Claude Code, the [skill folder](helix-rew-tuner/) can also be installed in your skills directory. Codex can use the repository's `AGENTS.md` when working in the checkout.
+You can also download [helix-rew-tuner.skill](helix-rew-tuner.skill) for Claude. Claude Code can use the [skill folder](helix-rew-tuner/) in its skills directory. Codex can use the repository's `AGENTS.md` when working in the checkout. The analysis tools need Python 3.10 or later, NumPy and SciPy.
 
-For full analysis and tune-file output, use an assistant with access to your files and a Python environment. It needs Python 3.10 or later, NumPy and SciPy. Your assistant can check the setup and install the requirements.
+## What to give it
 
-## What to provide
+- Your current DSP tune and DSP model, if available.
+- REW measurements as an `.mdat` session or text exports.
+- A target curve, if you have one. A default is included.
+- What you like about the sound and what you want to improve.
 
-- Your current DSP tune file and DSP model, if available.
-- Your REW `.mdat` session or text exports. Moving microphone measurements (MMM/RTA) are welcome.
-- Your target curve, if you have one. A default is included.
-- What you hear and what you want to improve.
+You can start with measurements alone, or ask the assistant to help plan a measurement session.
 
-You can start with measurements alone. The assistant can also help plan captures if you have not measured the system yet.
+## Supported DSP files
 
-## What it can help with
+Helix and Audiotec Fischer `.afpx` files are supported. The format has been verified on a Helix P SIX DSP MK2. Check compatibility with your model before relying on a written tune.
 
-- Find and prioritise tonal problems, bass integration, left/right balance and imaging issues.
-- Optimise EQ using MMM measurements, including repeat checks and shared-system EQ.
-- Compare left, right and combined measurements to investigate midbass summation and dips.
-- Use suitable timed sweeps to investigate delay, polarity and phase alignment.
-- Compare proposed changes with the existing tune and check new measurements after a change.
-- Use listening notes alongside the measurements to guide the final adjustments.
-
-MMM captures show the averaged frequency response. They do not provide the phase or timing information needed to determine a delay correction. Predictions are a starting point for listening and remeasurement.
-
-## Supported files
-
-Helix and Audiotec Fischer `.afpx` tune files are supported. The format has been verified on a Helix P SIX DSP MK2. Check compatibility with your model before relying on a written tune.
-
-DSP PC-Tool 6 `.pct6` files without passwords and Alpine `.jssh` presets have beta support. Other DSPs can use the REW analysis and enter recommendations manually. See the [format references](helix-rew-tuner/references/) for details and limitations.
+DSP PC-Tool 6 `.pct6` files without passwords and Alpine `.jssh` presets have beta support. For other DSPs, the assistant can analyse REW measurements and suggest settings for manual entry. See the [format references](helix-rew-tuner/references/) for details.
 
 The skill creates a separate output file, asks for confirmation of individual edits and does not write crossover changes. Keep your original tune and remeasure after applying changes.
-
-## More information
 
 [How it works](docs/how-it-works.md) · [Changelog](CHANGELOG.md) · [Developer documentation](docs/development.md)
 
