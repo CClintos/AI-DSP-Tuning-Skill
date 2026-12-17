@@ -679,7 +679,10 @@ For a recurring bass dip or inconsistent solo and pair captures, read
 `references/midbass.md` and run its checks before considering boost or delay.
 Use `--midbass-spec` to enforce those checks. For measured sums use
 `common-eq` with independent verification before comparing shared filters.
-For 1.43 refinement, saved early impulses, stereo evidence, target-aware timing and blind replay read
+For MMM start with cuts. Reserve a separate walk and supply same-level
+`--mmm-pair LEFT RIGHT BOTH` when available. See `references/midbass.md`
+before trying `--matched-mmm`. Keep all lifts experimental.
+For 1.44 refinement, saved early impulses, stereo evidence, target-aware timing and blind replay read
 `references/audible_priorities.md`. Report the primary comparison and any
 local veto. Treat listening evidence as specific to level and environment.
 

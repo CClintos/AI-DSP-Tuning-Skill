@@ -98,7 +98,7 @@ cannot prove independence. Never combine unrelated sessions.
 - The optimiser adds up to three digital bells to the existing measured
   response. It evaluates worst-pass target RMS using a fixed median anchor
   per capture. It checks local quarter-octave losses, common shift, ERB and
-  resolution scores. A single RTA fit caps Q at 4. No edit is an option.
+  resolution scores. The initial single RTA fit caps Q at 4. No edit is an option.
 - The optional `--trial-lift` allows one shared lift up to 1.5 dB in the
   middle window, only for a target-relative depth of at least 2 dB on each
   fit trace. Sweep phase blocks remove lifts before fitting. MMM has no
@@ -138,12 +138,64 @@ on the dense grid). A loss above 0.35 dB holds a result on either scan.
 The reported steps belong to the initial search. Use filters for the
 final candidates. Review verification separately, never fit on its scores.
 
-The default --trial-lift ceiling stays 1.5 dB. Only when explicitly
+The default --trial-lift ceiling stays 1.5 dB. For the sweep branch, when
 testing unsmoothed system sweeps, add --trial-max-db 2, 2.5 or 3 to
 explore narrower positive bells up to Q8 within that ceiling. Changes
 above 1.5 dB or Q5 require a trusted phase band and an ALLOW verdict
 without low-confidence flags on each fitting sweep. A missing objection
 cannot rule out cancellation. The extended trial always has empty
-plan_edits. No extension applies to RTA or moving-mic measurements.
+plan_edits. For RTA use the separate 1.44 checks below.
 The operator must check that paths are common and linear, verify clean
 headroom, and test independent repeats at matched listening level.
+
+## MMM-only common EQ in 1.44
+
+Measure the complete system with its current DSP active. Use periodic pink noise,
+octave RTA, power averaging (Forever), fixed input and generator gain, no SPL
+alignment and no smoothing. Reset averaging before each independent walk over
+the same head volume. Keep the seat, doors, mic calibration and route fixed.
+Use 1/24 or finer and aim for at least 32 averages. Reserve walk C in advance.
+With only A, use the result for diagnosis. With A and B use B for verification.
+
+~~~text
+python scripts/pipeline.py common-eq --sums A.txt B.txt --verify-sums C.txt --dsp-rate 96000 --mmm-pair L.txt R.txt Both.txt --out cuts.json
+~~~
+
+Substitute the actual DSP rate. Omit the pair option without three valid
+captures. For the contributing pair, mute other sources and play the same
+correlated signal per side at the original per-channel level, left alone,
+right alone and together. Use identical averaging and motion. In each
+window the tool integrates linear powers L, R and B. It reports
+10 log10(B/(L+R)) and (B-L-R)/(2 sqrt(LR)). Missing headers, a normalized
+term outside ±1 in any window, a middle deficit of 1 dB or more, or a middle
+side imbalance above 10 dB veto lifts. Check capture matching first. Neither
+sign of the relative phase nor a delay follows from those powers. The two
+projected changes use measured B and modelled independent L+R respectively.
+
+The shared filter multiplies every contributing path once. In a linear system
+it scales spatial power by the same squared magnitude at each frequency,
+approximately for finite RTA bins. It cannot change the summation ratio at
+a frequency. Never use this projection for a change to one driver.
+
+The joint search compares one or two bells with the previous fit using the
+same scoring and loss limits. It retains a three-bell incumbent unless beaten.
+With confirmed export resolution of 1/24 or finer, at least 16 averages,
+unsmoothed dense data and matching format fields, cuts may reach Q6 and
+3.5 dB. Beyond the initial Q or 2.5 dB, every fit pass must show excess
+over at least 75% of the bell core and mean excess of at least 70% of the cut.
+Read mmm_cut_q_max separately from the seed fit_q_max. Where coverage permits,
+shift the measured response by ±1/24 octave against frozen filters and target.
+A dense loss above 0.35 dB rejects a replacement or holds the incumbent.
+A null mmm_shift_loss_db means insufficient extended coverage. These are
+engineering sensitivity checks. Only independent measurements verify a fit.
+
+To compare an experimental lift, add --trial-lift. For a larger trial add
+--matched-mmm --trial-max-db 3 only after confirming independent full walks
+and the unchanged linear setup above. Requires the same data quality as
+precise cuts, two or more fitting walks with distinct shapes, at least 3 dB
+depth on every pass and RMS of the pointwise range after anchoring no more
+than 0.8 dB across the band and 0.6 dB in the dip. Check mmm_repeat for vetoes.
+Above 1.5 dB or the seed Q limit, the core must average at least the requested
+bell gain below target on every pass and its pointwise range must stay within
+1.25 dB. Maximum Q7 for these lifts. All positive trials remain held even with
+good verification. Compare at matched loudness and remeasure any actual change.

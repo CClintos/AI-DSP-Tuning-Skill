@@ -201,3 +201,69 @@ class CommonTests(unittest.TestCase):
         self.assertTrue(np.all(result<=cap))
         self.assertEqual(0.,min(result))
         self.assertEqual(.2,min(cap))
+
+    def test_repeat_mmm_uses_only_fitting_walks(self):
+        self.a.trial_lift=True
+        self.a.trial_max_db=3
+        self.a.sums.append(self.path('second.txt',75+self.peak+self.dip+.1*np.cos(.1*self.f)))
+        self.assertEqual(eq.command(self.a)['search']['trial_ceiling_db'],1.5)
+        self.a.matched_mmm=True
+        row=eq.command(self.a)
+        self.assertIn('extended_mmm_trial',row['hold_reasons'])
+        self.assertTrue(any(g>1.5 for _,_,g in row['filters']))
+        self.assertEqual(row['plan_edits'],[])
+        self.a.verify_sums=[self.path('opposite.txt',75-self.peak-self.dip)]
+        bad=eq.command(self.a)
+        self.assertEqual(row['filters'],bad['filters'])
+        self.assertIn('verification',bad['hold_reasons'])
+
+    def test_mmm_shape_and_averaging(self):
+        self.a.trial_lift=self.a.matched_mmm=True
+        self.a.trial_max_db=3
+        for change,reason in [(0,'duplicate_shape'),(self.peak,'unstable_shape')]:
+            self.a.sums=self.a.sums[:1]+[self.path('second.txt',76+self.peak+self.dip+change)]
+            trial=eq.command(self.a)['search']
+            self.assertEqual(1.5,trial['trial_ceiling_db'])
+            self.assertIn(reason,trial['mmm_repeat']['extension_blocks'])
+        p=Path(self.a.sums[0])
+        p.write_text(p.read_text().replace('32 averages','4 averages'))
+        self.assertEqual(5,eq.command(self.a)['search']['mmm_cut_q_max'])
+
+    def test_duplicate_verification_level_shift(self):
+        self.hardware()
+        self.a.verify_sums=[self.path('copy.txt',79+self.peak+self.dip)]
+        row=eq.command(self.a)
+        self.assertIn('duplicate_verification_shape',row['hold_reasons'])
+        self.assertFalse(row['plan_edits'])
+
+    def test_mmm_pair_veto_and_transfer(self):
+        self.a.trial_lift=True
+        y=72+self.dip
+        self.a.mmm_pair=[self.path('left.txt',y),self.path('right.txt',y+.1),
+                         self.path('both.txt',y-.1)]
+        row=eq.command(self.a)
+        pair=row['search']['mmm_pair']
+        self.assertEqual(pair['lift_veto'],'destructive_sum')
+        self.assertTrue(all(g<0 for _,_,g in row['filters']))
+        np.testing.assert_allclose(pair['independent_change_db'],pair['correlated_change_db'],atol=1e-9)
+        self.a.mmm_pair[2]=self.path('big.txt',y+8)
+        self.assertEqual(eq.command(self.a)['search']['mmm_pair']['lift_veto'],'inconsistent_pair')
+        self.a.mmm_pair[2]=self.a.verify_sums[0]
+        with self.assertRaises(ValueError):
+            eq.command(self.a)
+
+    def test_precise_cuts_are_guarded(self):
+        self.a.max_bands=1
+        row=eq.command(self.a)
+        self.assertIsNotNone(row['search']['mmm_shift_loss_db'])
+        self.assertEqual(6,row['search']['mmm_cut_q_max'])
+        self.assertLessEqual(len(row['filters']),1)
+        self.assertLessEqual(max(row['search']['fit']['dense_loss_db']),.30)
+        self.assertTrue(all(g<0 for _,_,g in row['filters']))
+
+    def test_shift_warning_cannot_release(self):
+        self.hardware()
+        with patch('mmm_eq.shifted_residuals',side_effect=lambda paths,f,*rest: np.zeros((2,len(f)))):
+            row=eq.command(self.a)
+        self.assertIn('mmm_shift_sensitivity',row['hold_reasons'])
+        self.assertFalse(row['plan_edits'])

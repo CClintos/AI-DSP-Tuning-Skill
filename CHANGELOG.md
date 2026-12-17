@@ -4,6 +4,8 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- 1.44.0 adds joint common EQ search for RTA, matched MMM repeat screening and optional L/R/Both summation checks. All lifts remain trials.
+
 - 1.43.0 adds hearing-weighted common EQ refinement, compares against
   the 1.42 seed and allows separately requested sweep-only extended trials.
   Preserves cuts-only defaults and prevents boost release.

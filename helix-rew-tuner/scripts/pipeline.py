@@ -3721,14 +3721,18 @@ def build_parser():
     ce = sub.add_parser('common-eq', help='optimize identical PEQ additions on measured system sums')
     ce.add_argument('--sums', nargs='+', required=True)
     ce.add_argument('--verify-sums', nargs='+', default=[])
+    ce.add_argument('--matched-mmm', action='store_true',
+                    help='confirm independent full walks with unchanged preset, level, mic and linear path')
+    ce.add_argument('--mmm-pair', nargs=3, metavar=('LEFT','RIGHT','BOTH'),
+                    help='matched same-level correlated RTA captures for the contributing pair')
     ce.add_argument('--dsp-rate', type=float, required=True)
     ce.add_argument('--target', default='default')
     ce.add_argument('--band', nargs=2, type=float, default=[80,320])
     ce.add_argument('--windows', nargs=6, type=float, default=[135,165,175,205,215,250])
     ce.add_argument('--max-bands', type=int, choices=[1,2,3], default=2)
-    ce.add_argument('--trial-lift', action='store_true', help='test a shared lift up to 1.5 dB, never release it')
+    ce.add_argument('--trial-lift', action='store_true', help='test a shared lift (default ceiling 1.5 dB), never release it')
     ce.add_argument('--trial-max-db', type=float, choices=[1.5,2.,2.5,3.], default=1.5,
-                    help='optional sweep-only ceiling for screened trials, never for plan edits')
+                    help='optional screened sweep or matched MMM ceiling for screened trials, never for plan edits')
     ce.add_argument('--all-paths', action='store_true', help='confirm all contributors selected exactly once')
     ce.add_argument('--signal-path', choices=['linear','unknown','dynamic'], default='unknown')
     ce.add_argument('--afpx')

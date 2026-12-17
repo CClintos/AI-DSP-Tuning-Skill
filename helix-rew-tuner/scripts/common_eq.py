@@ -302,6 +302,21 @@ def command(args):
     if requested not in (1.5,2.,2.5,3.) or (requested>1.5 and not args.trial_lift):
         raise ValueError('expanded trial requires --trial-lift and a supported ceiling')
     max_lift = requested if kinds=={'sweep'} and all(h['unsmoothed'] is True for h in headers[:len(args.sums)]) else 1.5
+    is_mmm = kinds == {'rta'}
+    pair_paths = getattr(args,'mmm_pair',None)
+    matched = getattr(args,'matched_mmm',False)
+    pair = None
+    if is_mmm:
+        import mmm_eq
+        fit_headers = headers[:len(args.sums)]
+        repeat = mmm_eq.repeat_check(local,live,masks,dev,fit_headers,requested,matched,args.sums)
+        max_lift = repeat['ceiling_db']
+        if pair_paths:
+            pipeline._independent_capture_paths(list(pair_paths)+args.verify_sums)
+            stereo_pan.distinct(list(pair_paths)+args.verify_sums)
+            pair = mmm_eq.pair_check(pair_paths,local,masks,fit_headers)
+    elif pair_paths or matched:
+        raise ValueError('MMM options require RTA sums')
     cap = np.full(len(f),max_lift)
     if args.limits:
         cap = np.minimum(cap,audible.load_limits(args.limits,f)[0])
@@ -336,6 +351,8 @@ def command(args):
     # Hold positive gain unless the explicit trial is requested. A trial
     # never bypasses an excess-delay, persistent-dip or headroom veto.
     allow = args.trial_lift and not (review and review['block_lift'])
+    if pair and pair['lift_veto']:
+        allow = False
     phase = dict(blocked=0, status='unavailable')
     if allow and 'sweep' in kinds:
         try:
@@ -368,7 +385,18 @@ def command(args):
                     return True
         return False
     selected,delta,result = polish(local,dev,live,masks,fs,selected,delta,result,screen,
-                                   cap[region],q_max,max_lift)
+                                   cap[region],q_max,1.5 if is_mmm else max_lift)
+    if is_mmm:
+        cut_q = 6 if repeat['precise_cuts'] else q_max
+        result['mmm_cut_q_max'] = cut_q
+        shifted = mmm_eq.shifted_residuals(args.sums,local,target,live)
+        selected,delta,result = mmm_eq.optimize(local,dev,live,masks,fs,count,allow,check,
+                                                cap[region],q_max,max_lift,selected,delta,result,cut_q,shifted)
+        result['mmm_shift_loss_db'] = (None if shifted is None else
+                                       float(np.max(dense_losses(local,shifted,delta[None,:]))))
+        result.update(mmm_repeat=repeat,mmm_pair=pair)
+        if pair:
+            pair.update(mmm_eq.project_pair(pair_paths,local,masks,delta))
     result['trial_ceiling_db'] = max_lift if allow else 0.
     expanded = any(g>1.5 or (g>0 and q>q_max) for _,q,g in selected)
     result['extended_trial'] = expanded
@@ -376,6 +404,8 @@ def command(args):
         phase['fit'] = [tunelib.gate_boost_bands(field,selected,fs=fs)[1]['worst'] for field in fields]
     result['phase_gate'] = phase
     held = []
+    if is_mmm and (result['mmm_shift_loss_db'] or 0.)>.35:
+        held.append('mmm_shift_sensitivity')
     if max(result['fit']['dense_loss_db']) > .35:
         held.append('local_loss')
     if any(h['unsmoothed'] is not True for h in headers):
@@ -384,6 +414,8 @@ def command(args):
         held.append('no_shared_slots')
     if args.verify_sums:
         test = traces(args.verify_sums,local,target,live)
+        if is_mmm and any(np.std(row-fit)<1e-6 for row in test for fit in dev):
+            held.append('duplicate_verification_shape')
         assessment = metrics(local,test,live,masks,delta)
         result['verification'] = assessment
         if min(assessment['erb_gain_db']+assessment['resolution_gain_db']) < -.02:
@@ -397,7 +429,7 @@ def command(args):
     else:
         held.append('no_verification')
     if expanded:
-        held.append('extended_sweep_trial')
+        held.append('extended_mmm_trial' if is_mmm else 'extended_sweep_trial')
     if any(g>0 for _,_,g in selected):
         held.append('positive_gain_trial')
         if args.verify_sums and 'sweep' in kinds:
