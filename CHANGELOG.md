@@ -4,6 +4,11 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- 1.41.0 adds read-only midbass diagnostics to audible-study. Test LR24
+  capture changes, persistent dips, excess delay, ideal phase ceilings,
+  common versus grouped EQ and crossover changes. Mixed captures hold.
+  No changes to bank optimization or preset writes.
+
 - 1.40.0 compares three existing-bank MMM searches, reviews per-pass shape
   and common level, and intersects stereo system bounds with covariance
   limits. Adds target-aware timing, capture compatibility and reconstruction

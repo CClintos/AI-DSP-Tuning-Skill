@@ -17,7 +17,7 @@ ARCHIVE_NAME = f"{SKILL_DIR_NAME}.skill"
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 TEXT_SUFFIXES = {".html", ".json", ".md", ".py", ".toml", ".txt", ".yaml", ".yml"}
 
-SKILL_VERSION = "1.40.0"
+SKILL_VERSION = "1.41.0"
 
 SKILL_WRAPPER = f"""\
 ---
@@ -45,6 +45,7 @@ not confirmed edit by edit.
 
 | The user wants | Read first | Then |
 |---|---|---|
+| Persistent bass dip, solo/pair mismatch or crossover migration | `references/midbass.md` | Run the read-only midbass section of `audible-study` before EQ or timing. |
 | A tune, EQ proposal, timing, imaging or bass decision, or a re-measure check | `references/core_workflow.md` in full | Follow it step by step. With captures in hand, `pipeline.py next --captures <them>` lists every command they can feed: run those, then act in the `order` it gives. |
 | To write any change to an `.afpx` | core_workflow, `references/tune_plan_schema.md`, `references/afpx_format.md` | `pipeline.py plan`, confirm each edit, `pipeline.py apply`. |
 | Anything with a `.pct6` | `references/pct6_format.md` in full, then core_workflow | Beta: no-password saves only. |

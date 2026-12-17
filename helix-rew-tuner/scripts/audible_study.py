@@ -314,7 +314,8 @@ def study(spec, base):
         raise ValueError('audible-study requires version 1 manifest')
     import articulation
     import listening
-    extra = {'early': articulation.early_review, 'articulation': articulation.articulation, 'vocal_load': listening.vocal_load,
+    import midbass
+    extra = {'midbass': midbass.review, 'early': articulation.early_review, 'articulation': articulation.articulation, 'vocal_load': listening.vocal_load,
              'quadrature': listening.quadrature, 'spatial_contrast': lambda x,b: listening.contrast(x),
              'seat_motion': lambda x,b: listening.seat(x)}
     names = {*extra, 'bass_area', 'workload', 'stability', 'crossovers', 'stage', 'volume', 'rattles'}
