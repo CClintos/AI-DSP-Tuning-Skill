@@ -55,6 +55,6 @@ The skill creates a separate output file, asks for confirmation of individual ed
 
 [How it works](docs/how-it-works.md) · [Changelog](CHANGELOG.md) · [Developer documentation](docs/development.md)
 
-The skill includes work derived from [ayukhno/autosound-tuning-skill](https://github.com/ayukhno/autosound-tuning-skill) and methods from [DIMOSUS/Resonalyze](https://github.com/DIMOSUS/Resonalyze). See [research notes](docs/research/2026-10-01-imaging-and-resonalyze.md) for details.
+The boost check adapts a method from [autosound-tuning-skill](https://github.com/ayukhno/autosound-tuning-skill). Some imaging and alignment techniques were informed by [Resonalyze](https://github.com/DIMOSUS/Resonalyze). The [research notes](docs/research/2026-10-01-imaging-and-resonalyze.md) describe those contributions.
 
 [MIT License](LICENSE)
