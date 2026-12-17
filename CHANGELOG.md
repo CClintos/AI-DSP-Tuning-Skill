@@ -2,7 +2,7 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
-## Unreleased
+## 1.45.0
 
 - Use `diagnose-heard`, `listening-level`, `road-noise`, `hardware-inspect` and `rear-fill` for advisory checks. Screen transient and excursion risk with `peak-budget` (explicit DSP rate required with AFPX). Compare a joint shelf and PEQ preview via `refine --allow-shelves`.
 
@@ -11,6 +11,8 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 - Use `driver-stress`, `frames` or `audition` to investigate saved evidence and preview EQ.
 
 - 1.45.0 checks bass decay in third octaves, gates sub harmonics against noise, separates tonal improvement from level, and checks the final proposed cascade at the supplied rate.
+
+## 1.44.0
 
 - 1.44.0 adds joint common EQ search for RTA, matched MMM repeat screening and optional L/R/Both summation checks. All lifts remain trials.
 

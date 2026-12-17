@@ -28,6 +28,14 @@ If you tune with the moving mic method (MMM), you can use your REW RTA measureme
 
 MMM shows the averaged frequency response. Timed sweeps are still needed for phase and delay analysis.
 
+## New in v1.45
+
+- **More reliable MMM tuning.** Repeated passes and variation within a saved recording help the skill judge whether an EQ change is bigger than the measurement noise. With repeated passes it can preview a broad shelf alongside narrower EQ cuts.
+- **Find out why bass sounds slow or uneven.** Timed REW sweeps can reveal ringing in individual bass bands, harmonics that make a subwoofer easier to localise, and signs that a driver is struggling at the measured level.
+- **Check what moves the soundstage.** Compare measurements near each ear or at several head positions to investigate vocals that pull sideways, lose focus or change height with pitch. Phase trials use timed sweeps.
+- **Start with what you hear.** Describe muddy vocals, sharp S sounds or weak kick. The skill checks which measurements support each explanation and suggests up to two level-matched listening comparisons. It can also preview EQ changes on a WAV clip over headphones.
+- **Check everyday listening and playback limits.** Estimate what road noise masks, compare voicing at different levels, and use verified routing and speaker specs to screen for peak overload and excessive cone travel. Rear-fill checks and read-only DSP inspection help review more complex setups.
+
 ## Get started
 
 Ask an AI assistant with access to your files and code execution:
@@ -44,7 +52,7 @@ You can also download [helix-rew-tuner.skill](helix-rew-tuner.skill) for Claude.
 - Your audio equipment, including the DSP, amplifiers, speakers, subwoofer and source unit.
 - Where the speakers and subwoofer are installed and which DSP channels drive them. Photos or a simple description can help.
 - Your current DSP tune file and any relevant details about the setup, such as active or passive crossovers, sound treatment and amplifier settings.
-- REW measurements as an `.mdat` session or text exports, along with how and where they were taken.
+- REW measurements as an `.mdat` session or text exports, along with how and where they were taken. Include isolated speakers and combined captures from the same preset and playback level when available. For timing or distortion questions, include the original timed sweeps.
 - A target curve, if you have one. A default is included.
 - What you listen to, what you like about the sound and what you want to improve.
 
