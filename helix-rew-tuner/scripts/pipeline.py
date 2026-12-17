@@ -2260,6 +2260,26 @@ def source_audit(args):
     return report
 
 
+def stage_drift(reports):
+    # Compare the same bands with the same kind of usable cues at every position.
+    by_band = [{(b['f_lo'],b['f_hi']): b for b in r['bands']} for r in reports]
+    rows, levels = [], []
+    for key in sorted(set.intersection(*(set(d) for d in by_band))):
+        group = [d[key] for d in by_band]
+        ild = [b.get('ild_db') for b in group]
+        if all(x is not None for x in ild):
+            levels.append(dict(band_hz=key, left_minus_right_db=ild,
+                               range_db=round(max(ild)-min(ild),3)))
+        if len({b['time_cue_used'] for b in group}) != 1:
+            continue
+        pulls = [b['pull'] for b in group]
+        rows.append(dict(band_hz=key, pulls=pulls, range=round(max(pulls)-min(pulls),4),
+                         time_cue_used=group[0]['time_cue_used']))
+    return dict(status='advisory' if rows else 'missing_evidence', bands=rows,
+                level_drift=levels,
+                max_change=max((r['range'] for r in rows),default=None))
+
+
 def imaging(args):
     """Where does the image sit, as a function of frequency? (roadmap item 04)"""
     freqs = measure.common_grid(20.0, 20000.0, 96)
@@ -2323,6 +2343,7 @@ def imaging(args):
               'verdict': pull['verdict'],
               'spread': pull['spread'], 'mean_pull': pull['mean_pull'],
               'phase_split': pull.get('phase_split', []),
+              'cue_split': pull.get('cue_split', []),
               'bands': pull['bands'], 'notes': notes}
     if emma:
         instruments = dict(zip(tunelib.EMMA_IMAGING_BANDS, tunelib.EMMA_IMAGING_INSTRUMENTS))
@@ -2337,6 +2358,16 @@ def imaging(args):
     near_side = getattr(args, 'near_side', None)
     if near_side:
         report['centre_steering'] = tunelib.centre_steering(rows, near_side)
+    if getattr(args,'position',None):
+        import stereo_pan
+        from argparse import Namespace
+        paths = [args.solo_l,args.solo_r]+[p for pair in args.position for p in pair]
+        _independent_capture_paths(paths)
+        stereo_pan.distinct(paths)
+        extra = [imaging(Namespace(**dict(vars(args),solo_l=l,solo_r=r,position=None)))
+                 for l,r in args.position]
+        report['other_positions'] = extra
+        report['stage_drift'] = stage_drift([report]+extra)
     return report
 
 
@@ -3401,6 +3432,14 @@ def lr_match(args):
         notes.append('the band %.0f-%.0f Hz reaches outside the passband this pair shares (%.0f-%.0f Hz): a '
                      'stopband inside the band can put the trim on the wrong side -- pass --band inside the '
                      'passband (`next` prints it)' % (band + pair))
+    import stereo_refine
+    pair_banks = [[(b['f_hz'],b['q'],b['gain_db']) for b in result['cuts'] if b['side']==s]
+                  for s in ('left','right')]
+    risk = stereo_refine.phase_change([[],[]],pair_banks,getattr(args,'dsp_rate',None))
+    result['phase_change'] = risk
+    if risk['status'] != 'screened' and result['cuts']:
+        result['apply_recommendation'] = 'hold_for_review'
+        notes.append('Check differential filter phase at the confirmed rate before applying.')
     result.update({'meta': {'left': args.left, 'right': args.right, 'target': str(target_path),
                             'band_hz': [round(band[0], 1), round(band[1], 1)],
                             'scope': 'driver_pair' if pair else 'whole_sides',
@@ -3881,6 +3920,18 @@ def build_parser():
     pr.add_argument('--limits', help='quality-check report from this driver/preset/level; constrain additional gain')
     _capture_args(pr)
 
+    bi = sub.add_parser('binaural', help='compare a mono centre at two ear positions')
+    bi.add_argument('--captures', nargs=4, required=True, metavar=('LL','LR','RL','RR'))
+    bi.add_argument('--shared-clock', action='store_true', help='confirm fixed timing across ear positions')
+    bi.add_argument('--out')
+    lrph = sub.add_parser('lr-phase', help='screen L/R phase options from timed solos')
+    lrph.add_argument('--left', required=True)
+    lrph.add_argument('--right', required=True)
+    lrph.add_argument('--dsp-rate', type=float, required=True)
+    lrph.add_argument('--band', type=float, nargs=2, default=[100,1500])
+    lrph.add_argument('--afpx')
+    lrph.add_argument('--channels', type=int, nargs=2)
+    lrph.add_argument('--out')
     stress = sub.add_parser('driver-stress', help='inspect saved sweep harmonics and early energy')
     stress.add_argument('--captures', nargs='+', required=True)
     stress.add_argument('--out')
@@ -4073,6 +4124,8 @@ def build_parser():
 
     im = sub.add_parser('imaging',
                         help='predicted image position vs frequency from solo L/R')
+    im.add_argument('--position', nargs=2, action='append', metavar=('LEFT','RIGHT'),
+                    help='additional matched position, repeat for each pair')
     im.add_argument('--solo-l', required=True)
     im.add_argument('--solo-r', required=True)
     im.add_argument('--bands', choices=('default', 'emma'), default='default',
@@ -4124,7 +4177,7 @@ def build_parser():
 
     cp = sub.add_parser('capture-plan', help='what to capture, named, with REW settings and limits')
     cp.add_argument('--goal', nargs='+', default=['tone', 'lr', 'bass'],
-                    help='tone lr bass xo stability repeat frames validate, or all (default: tone lr bass); bass3 (by name only): the sweeps bass-optimize needs')
+                    help='tone lr bass xo stability repeat frames validate, binaural (by name), or all (default: tone lr bass); bass3 (by name only): the sweeps bass-optimize needs')
     cp.add_argument('--afpx', help='the tune: bass junctions and per-driver crossover checks from it')
     cp.add_argument('--sample-rate', type=float, default=48000.0, help='REW input rate')
     cp.add_argument('--fft', type=int, default=65536)
@@ -4139,8 +4192,12 @@ def build_parser():
                                        'height overlaps, sub, bass decay and a listening sheet '
                                        '(writes nothing)')
     fi.add_argument('--system', help='full-system capture (MMM or sweep): residual low-Q peaks')
-    fi.add_argument('--left', nargs='+', help='left-side solo capture(s), power-summed')
-    fi.add_argument('--right', nargs='+', help='right-side solo capture(s), power-summed')
+    fi.add_argument('--matched-solos',action='store_true',
+                    help='confirm same position, gain and timing reference for driver solos')
+    fi.add_argument('--height-pair', nargs=2, metavar=('LOW_SOLO','HIGH_SOLO'),
+                    help='matched-level low and high mounted solo captures')
+    fi.add_argument('--left', nargs='+', help='left-side matched solos at one position')
+    fi.add_argument('--right', nargs='+', help='right-side matched solos at one position')
     fi.add_argument('--floor', nargs='+', help='band-limited solos and/or a moving ambient capture')
     fi.add_argument('--sub', help='sub-only capture; a .mdat sweep adds its harmonics')
     fi.add_argument('--ir', nargs='+', help='impulse responses (file.mdat::sweep, .wav or text) for bass decay')
@@ -4467,7 +4524,7 @@ def _dispatch(args):
     elif args.cmd == 'apply':
         print(json.dumps(apply_plan(args.plan), indent=2))
     elif args.cmd in ('analyze', 'propose', 'source-audit', 'imaging', 'junction', 'probe', 'align', 'peak-budget',
-                      'common-eq', 'driver-stress', 'audition', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
+                      'common-eq', 'binaural', 'lr-phase', 'driver-stress', 'audition', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
                       'acoustic-xo', 'bass-optimize',
@@ -4485,7 +4542,10 @@ def _dispatch(args):
         import common_eq
         import driver_stress
         import audition
-        report = {'driver-stress': driver_stress.command, 'audition': audition.command,
+        import binaural
+        import lr_phase
+        report = {'binaural': binaural.command, 'lr-phase': lr_phase.command,
+                  'driver-stress': driver_stress.command, 'audition': audition.command,
                   'common-eq': common_eq.command, 'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
                   'imaging': imaging, 'junction': junction, 'probe': probe, 'align': align_cmd, 'peak-budget': peak_budget_cmd,
                   'refine': refine, 'ab-make': ab_make,

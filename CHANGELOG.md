@@ -4,6 +4,8 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- Compare ear positions with `binaural`, assess image drift and inspect `lr-phase` trials before considering a change.
+
 - Use `driver-stress`, `frames` or `audition` to investigate saved evidence and preview EQ.
 
 - 1.45.0 checks bass decay in third octaves, gates sub harmonics against noise, separates tonal improvement from level, and checks the final proposed cascade at the supplied rate.

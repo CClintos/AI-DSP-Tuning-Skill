@@ -663,6 +663,20 @@ measurement that explains it, or says that none does.
 
 ## Candidate judging beyond the target curve
 
+Use `capture-plan --goal binaural` and `binaural --captures LL LR RL RR`
+(speaker first, ear second). Keep the reference speaker fixed per position.
+Use --shared-clock only with confirmed common loopback timing across positions.
+Sequential captures approximate ear responses. They cannot prove perceived
+centre or isolate glass reflections. In imaging, repeat --position L R for
+additional positions. Compare the same speakers and preset. Review level
+drift separately when timing quality differs. Opposing time and level cues
+can hide behind a centred average. Inspect phase_change in lr-match and
+stereo-refine, including differential group delay. With timed solos run
+`lr-phase --left L --right R --band LO HI --dsp-rate HZ`. Check measured
+pair and adjacent junctions before considering a phase-only plan. In finish
+use --height-pair LOW_SOLO HIGH_SOLO for acoustic overlap. Confirm --matched-solos
+only with fixed position, shared timing and identical levels across drivers.
+
 Run `driver-stress --captures file.mdat::#1 file.mdat::#2` on solo sweeps.
 Treat early reflections and buzz candidates as hypotheses. Use --limits with
 a matching solo selector to withhold boosts in suspect regions. A missing

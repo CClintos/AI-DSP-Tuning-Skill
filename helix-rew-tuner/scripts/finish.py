@@ -184,7 +184,7 @@ def image_balance(freqs, left_db, right_db, live, left_phase=None, right_phase=N
         focus = 'focused' if spread <= 0.25 else 'loose' if spread <= 0.5 else 'smeared'
         row.update(mean_pull=round(mean, 2), mean_pull_db=round(mean * FULL_SCALE_DB, 1),
                    spread=round(spread, 2), spread_db=round(spread * FULL_SCALE_DB, 1),
-                   centre=centre, focus=focus,
+                   centre=centre, focus=focus, cue_split=pulled['cue_split'],
                    widest_swing_hz=[round(worst['f_lo']), round(worst['f_hi'])],
                    time_cue_used=any(b['time_cue_used'] for b in pulled['bands']))
         out.append(row)
@@ -407,19 +407,74 @@ SHEET_NOTE = ('score the listening on assets/emma_listening_sheet.html (or copy 
               'it) and pass its export to finish --heard')
 
 
-def _side(paths):
-    rows, live = [], np.ones_like(GRID, dtype=bool)
-    for p in paths:
-        f, s, _ph, _c = measure.load_text_export(p)
-        rows.append(measure.resample_log(f, s, GRID))
-        live &= measure.support_mask(f, GRID)
-    return 10.0 * np.log10(sum(10.0 ** (r / 10.0) for r in rows)), live
+def _summed_side(items, timed, direct=None):
+    """Use measured phase only where every contributor has supported timing."""
+    amplitudes = np.array([10**(item['db']/20) for item in items])
+    db = 10*np.log10(np.sum(amplitudes**2, axis=0))
+    if not np.any(timed):
+        return db, None
+    z = sum(item['complex'] for item in items)
+    db[timed] = 20*np.log10(np.maximum(1e-12,np.abs(z[timed])))
+    good = timed & (np.abs(z) > .01*amplitudes.sum(axis=0))
+    phase = np.where(good,np.angle(z, deg=True),np.nan)
+    if direct is not None:
+        active = GRID >= 1000
+        total = sum(direct)
+        ok = good[active] & (np.abs(total) > .01*np.abs(direct).sum(axis=0))
+        phase[active] = np.where(ok,np.angle(total,deg=True),np.nan)
+    return db,phase
+
+
+def stereo_sides(left, right, matched):
+    import align
+    import mdat
+    import stereo_pan
+    paths = list(left)+list(right)
+    if matched:
+        stereo_pan.distinct(paths)
+    items = [measure.load_complex(p,GRID,require_phase=False) for p in paths]
+    live = np.logical_and.reduce([v['support'] for v in items])
+    timed = np.logical_and.reduce([v['phase_support'] for v in items])
+    refs = {str(v['header']['timing_reference_text']).lower() for v in items}
+    if (len(refs)!=1 or measure.shared_timing_problem(*items) or measure.timing_unstated(*items)
+            or (len(items)>2 and not matched)):
+        timed[:] = False
+    direct = None
+    if timed.any() and all(mdat.is_spec(p) for p in paths):
+        try:
+            direct = [align.direct_response(p,GRID[GRID>=1000]) for p in paths]
+        except ValueError:
+            # No direct-window claim when one side lacks a usable IR.
+            direct = None
+    n = len(left)
+    ldb,lph = _summed_side(items[:n],timed,direct[:n] if direct else None)
+    rdb,rph = _summed_side(items[n:],timed,direct[n:] if direct else None)
+    if lph is not None and not np.any(np.isfinite(lph)&np.isfinite(rph)):
+        lph = rph = None
+    return ldb,rdb,live,lph,rph,dict(coherent_bins=int(timed.sum()),
+                                      power_only_bins=int((live & ~timed).sum()),
+                                      fdw_above_1khz=bool(direct))
+
+
+def acoustic_overlap(low,high,live):
+    """Compare measured solos at unchanged gain. This cannot establish perceived height."""
+    sel = live & (GRID>=300) & (GRID<=4000)
+    if not sel.any():
+        return dict(status='missing_evidence',regions=[])
+    a,b = [tunelib.power_smooth_db(GRID,row,lens='resolution',mask=live) for row in (low,high)]
+    active = sel & (b >= max(b[sel])-15)
+    overlap = active & (a>=b-12)
+    regions = [[round(GRID[k][0]),round(GRID[k][-1])] for k in tunelib._runs(overlap)
+               if len(GRID[k])>=8]
+    return dict(status='height_risk' if regions else 'no_sustained_overlap_detected',
+                regions=regions, note='Matched level and position required. Check height by ear.')
 
 
 def finish_cmd(args):
     import mmm
     heard = getattr(args, 'heard', None)
-    if not any((args.system, args.left, args.sub, args.ir, args.afpx, heard)):
+    pair = getattr(args,'height_pair',None)
+    if not any((args.system, args.left, args.sub, args.ir, args.afpx, heard, pair)):
         raise ValueError('give at least one of --system, --left/--right, --sub, --ir, --afpx or --heard')
     if bool(args.left) != bool(args.right):
         raise ValueError('--left and --right go together')
@@ -429,7 +484,7 @@ def finish_cmd(args):
         sheet = scoresheet.load(heard)          # checked before any capture is read
     floor = mmm._floor(args.floor, GRID) if args.floor else None
     report = {'meta': {k: getattr(args, k, None) for k in ('system', 'left', 'right', 'sub', 'ir', 'afpx',
-                                                          'low', 'high', 'floor', 'target', 'heard')},
+                                                          'low', 'high', 'floor', 'target', 'heard', 'height_pair')},
               'evidence': EVIDENCE, 'summary': [], 'listening_checklist': LISTENING,
               'listening_sheet': SHEET_NOTE}
     system_mid = None
@@ -465,19 +520,11 @@ def finish_cmd(args):
                                      % (p['height_db'], p['hz'], p['q'], p['suggested_cut']['gain_db'],
                                         p['fit_band_hz'][0], p['fit_band_hz'][1]))
     if args.left:
-        ldb, llive = _side(args.left)
-        rdb, rlive = _side(args.right)
-        live = llive & rlive
+        ldb,rdb,live,lph,rph,projection = stereo_sides(
+            args.left,args.right,getattr(args,'matched_solos',False))
         if floor is not None:
             have = np.isfinite(floor)
             live &= ~have | ((np.minimum(ldb, rdb) >= np.where(have, floor, -np.inf) + 10.0))
-        lph = rph = None
-        if len(args.left) == 1 and len(args.right) == 1:
-            lc = measure.load_complex(args.left[0], GRID, require_phase=False)
-            rc = measure.load_complex(args.right[0], GRID, require_phase=False)
-            if lc['phase_deg'] is not None and rc['phase_deg'] is not None and \
-                    measure.shared_timing_problem(lc, rc) is None:
-                lph, rph = lc['phase_deg'], rc['phase_deg']
         played = np.zeros_like(GRID, dtype=bool)
         for path in list(args.left) + list(args.right):
             band = capture_audit.load_capture(path)['passband']
@@ -502,11 +549,12 @@ def finish_cmd(args):
                 report['summary'].append('%s band %s (%.1f dB): a level or time job for imaging / '
                                          'centre_steering' % (b['instrument'], b['centre'], b['mean_pull_db']))
         report['imaging'] = {'bands': bands, 'time_cue': time_cue, 'phase_split': split,
+                             'projection': projection,
                              'notes': ['pull: +1 is fully left, -1 fully right (16 dB or 1 ms is a full '
                                        'shift); focus is the spread of the band\'s third-octave slices',
-                                       'level only: MMM captures carry no time cue -- timed sweeps of each '
+                                       'level only: need matched timing. For several drivers confirm --matched-solos. Sweeps of each '
                                        'side add it' if not time_cue else
-                                       'level and time from the two timed captures']}
+                                       'time fitted only where every contributor has valid phase']}
     if args.afpx:
         import afpx
         chans = afpx.channels(afpx.decode(args.afpx))
@@ -522,6 +570,15 @@ def finish_cmd(args):
                 report['summary'].append('pairs %s and %s share %d-%d Hz: %s'
                                          % (o['pairs'][0], o['pairs'][1], o['overlap_hz'][0],
                                             o['overlap_hz'][1], o['advice']))
+    if pair:
+        import stereo_pan
+        stereo_pan.distinct(pair)
+        low,high = [measure.load_complex(p,GRID,require_phase=False) for p in pair]
+        live = low['support'] & high['support']
+        if floor is not None:
+            live &= np.minimum(low['db'],high['db'])>=floor+10
+        report.setdefault('height',{'overlaps':[]})['acoustic'] = acoustic_overlap(
+            low['db'],high['db'],live)
     if args.sub:
         f, s, _ph, _c = measure.load_text_export(args.sub)
         db = measure.resample_log(f, s, GRID)

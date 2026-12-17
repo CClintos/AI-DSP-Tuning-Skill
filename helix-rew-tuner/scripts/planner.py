@@ -26,7 +26,7 @@ import capture_audit
 
 GOALS = ('tone', 'lr', 'bass', 'xo', 'stability', 'repeat', 'frames', 'validate')
 # Asked for by name only: 'all' does not add fifteen sweeps to a session.
-EXTRA_GOALS = ('bass3',)
+EXTRA_GOALS = ('bass3','binaural')
 BASS3_POSITIONS = 5
 CREST_DB = capture_audit.PINK_CREST_DB
 HEADROOM_DB = 3.0
@@ -212,6 +212,18 @@ def plan(goals, chans=None, sample_rate=48000, fft=65536, seconds=25.0, mic_mode
                   '--average "System Sum run 1" --peak "System Sum run 1 peak" --repeat "System Sum '
                   'run 2" --frames-mean <frames mean file> -- trusted, advisory or remove for each '
                   'simulation-checked tool']
+    if 'binaural' in goals:
+        for ear in 'LR':
+            for speaker in 'LR':
+                caps.append(_cap('Ear '+speaker+ear, 'TIMED SWEEP, front '+speaker+
+                                 ' only, mic just outside '+ear+' ear entrance, seated',
+                                 'Keep head fixed and gain unchanged. Measure both speakers '
+                                 'separately before moving the mic. Use unsmoothed sweeps on '
+                                 'one fixed loopback reference for cross-ear timing.',
+                                 goal='binaural', kind='sweep'))
+        steps.append('pipeline.py binaural --captures "Ear LL" "Ear LR" "Ear RL" "Ear RR" '
+                     '(speaker then ear). Add --shared-clock only with a verified common '
+                     'loopback time base and identical IR gain.')
     if 'bass3' in goals:
         where = ('head centre', 'a hand to the left', 'a hand to the right', 'a hand forward', 'a hand back')
         for p in range(1, BASS3_POSITIONS + 1):

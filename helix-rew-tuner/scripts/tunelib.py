@@ -3801,10 +3801,16 @@ def image_pull(band_rows, ictd_full_scale_ms=1.0, icld_full_scale_db=16.0,
             cue = 'time' if abs(p_time) > abs(p_lvl) else 'level'
         else:
             cue = 'level (time cue unusable)' if r.get('itd_us') is not None else 'level only'
+        conflict = abs(p_lvl-p_time) if usable else None
+        split_cues = bool(usable and p_lvl*p_time < 0 and conflict > .25)
         rows.append({'f_lo': r['f_lo'], 'f_hi': r['f_hi'],
                      'pull': round(pull, 3), 'dominant_cue': cue,
                      'ild_db': r['ild_db'], 'itd_us': r.get('itd_us'),
                      'itd_fit_quality': r.get('itd_fit_quality'),
+                     'cue_conflict': round(conflict,3) if usable else None,
+                     'cue_split': split_cues,
+                     'pull_level': round(p_lvl,3),
+                     'pull_time': round(p_time,3) if usable else None,
                      'time_cue_used': usable,
                      'phase_offset_deg': r.get('phase_offset_deg'),
                      'side': 'left' if pull > 0.02 else 'right' if pull < -0.02 else 'centre'})
@@ -3812,7 +3818,7 @@ def image_pull(band_rows, ictd_full_scale_ms=1.0, icld_full_scale_db=16.0,
 
     if not pulls:
         return {'bands': rows, 'spread': None, 'mean_pull': None,
-                'verdict': 'insufficient_data'}
+                'verdict': 'insufficient_data', 'phase_split': [], 'cue_split': []}
     spread = float(max(pulls) - min(pulls))
     mean_pull = float(np.mean(pulls))
     verdict = ('smeared' if spread >= 2 * flag_pull else
@@ -3833,7 +3839,8 @@ def image_pull(band_rows, ictd_full_scale_ms=1.0, icld_full_scale_db=16.0,
     if split and verdict != 'smeared':
         verdict = 'phase_split'
     return {'bands': rows, 'spread': round(spread, 3),
-            'mean_pull': round(mean_pull, 3), 'verdict': verdict, 'phase_split': split}
+            'mean_pull': round(mean_pull, 3), 'verdict': verdict, 'phase_split': split,
+            'cue_split': [row for row in rows if row['cue_split']]}
 
 
 def centre_steering(band_rows, near_side, far_leads_ms=(0.0, 0.1, 0.2, 0.3, 0.4),

@@ -311,6 +311,26 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
             'prediction_sample_rate_hz': fs, 'predicted_not_measured': True}
 
 
+def phase_change(old, new, fs):
+    if fs is None:
+        return dict(status='missing_evidence')
+    if not np.isfinite(fs) or fs<=8000:
+        raise ValueError('invalid DSP rate')
+    f = np.geomspace(200,4000,1024)
+    def response(bank):
+        h = np.ones(len(f),complex)
+        for b in bank:
+            if b is not None:
+                h *= tunelib.peaking_H(f,*b,fs=fs)
+        return h
+    l,r = [response(after)/response(before) for before,after in zip(old,new)]
+    twist = float(np.max(abs(np.angle(l/r,deg=True))))
+    gd = float(1000*np.max(abs(tunelib.interaural_group_delay_ms(f,l,r))))
+    return dict(max_lr_phase_twist_deg=twist, interaural_gd_us=gd,
+                status='hold_for_review' if twist>45 or gd>500 else 'screened',
+                warning=gd>150, predicted_not_measured=True)
+
+
 def command(args):
     import afpx
     import audible
@@ -426,10 +446,12 @@ def command(args):
 
     result = refine_pair(f,runs,target,banks,live,band,args.dsp_rate,args.max_edits,limits,checks,
                          together=together,finalist_check=finalist,system=system)
+    risk = phase_change(result['old_banks'],result['banks'],args.dsp_rate)
+    result['phase_change'] = risk
     if routing:
         result['routing'] = dict(before=routing(),after=route_report(result['banks']))
     guards = [junction(s,tuple(bank)) for s,bank in enumerate(result['banks'])]
-    pan_hold = together is None or result['pan_projection']['status']!='bounded'
+    pan_hold = risk['status']!='screened' or together is None or result['pan_projection']['status']!='bounded'
     for e in result['edits']:
         s = 0 if e['side'] == 'left' else 1
         e['channel'] = selected[s]
