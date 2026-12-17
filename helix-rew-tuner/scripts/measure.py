@@ -405,6 +405,17 @@ def resample_phase(freqs_src, phase_deg, freqs_dst):
     return resample_log(freqs_src, unwrapped, freqs_dst)
 
 
+def coherence_grid(axis, coh, grid):
+    """Require both source bins for interpolation. Zero outside recorded support."""
+    if coh is None:
+        return None
+    if not np.isfinite(coh).all() or np.any((coh<0)|(coh>1)):
+        raise ValueError('expected coherence between 0 and 1')
+    lo = np.clip(np.searchsorted(axis,grid,side='right')-1,0,len(axis)-1)
+    hi = np.clip(np.searchsorted(axis,grid),0,len(axis)-1)
+    return np.where(support_mask(axis,grid),np.minimum(coh[lo],coh[hi]),0.)
+
+
 def load_complex(path, freqs_dst, require_phase=True):
     """One loader for every phase-bearing analysis.
 
@@ -428,6 +439,9 @@ def load_complex(path, freqs_dst, require_phase=True):
            'support': support_mask(f, freqs_dst), 'header': read_export_header(path),
            'phase_check': None, 'phase_limit_hz': None,
            'phase_support': np.zeros_like(freqs_dst, dtype=bool)}
+    out['coherence'] = coherence_grid(f,_coh,freqs_dst)
+    if _coh is not None:
+        out['support'] &= out['coherence']>=.75
     if ph is not None:
         chk = phase_step_check(f, ph)
         out['phase_check'] = chk

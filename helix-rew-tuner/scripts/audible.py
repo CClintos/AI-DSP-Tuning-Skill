@@ -10,11 +10,30 @@ import tunelib
 
 
 def load_limits(path, freqs):
+    import mdat
+    if mdat.is_spec(str(path)):
+        import driver_stress
+        data = driver_stress.inspect(str(path))
+        profile = data['distortion']
+        if profile['status'] != 'measured':
+            raise ValueError('no noise-qualified harmonic evidence for --limits')
+        # This can withhold gain only. No qualified bin certifies headroom.
+        blocked = []
+        for row in profile['bands']:
+            if row['hold_boost']:
+                hz = row['centre_hz']
+                blocked.append(dict(band_hz=[hz/2**(1/6),hz*2**(1/6)],
+                                    reason='elevated resolved higher harmonic'))
+        for row in data['field'].get('features', []):
+            if row['advice']=='block_boost':
+                hz = row['hz']
+                blocked.append(dict(band_hz=[hz/2**(1/12),hz*2**(1/12)],
+                                    reason='possible reflection null'))
+        return _limit_mask(blocked, freqs)
     with open(path, encoding='utf-8-sig') as fh:
         report = json.load(fh)
     if not isinstance(report, dict) or type(report.get('version')) is not int or report.get('version') != 1 or not isinstance(report.get('evidence'), dict):
         raise ValueError('--limits requires a version-1 quality-check report')
-    ceiling = np.full(len(freqs), 3.0)
     blocked = []
     evidence = report['evidence']
     for step in evidence.get('compression', {}).get('steps', []):
@@ -24,6 +43,11 @@ def load_limits(path, freqs):
     for row in evidence.get('distortion', {}).get('comparison', []):
         if row.get('status') == 'harmonic_regression':
             blocked.append({'band_hz': row['band_hz'], 'reason': 'absolute harmonics rose at matched fundamental level'})
+    return _limit_mask(blocked, freqs)
+
+
+def _limit_mask(blocked, freqs):
+    ceiling = np.full(len(freqs), 3.0)
     for row in blocked:
         lo, hi = map(float, row['band_hz'])
         if not np.isfinite([lo, hi]).all() or not 0 < lo < hi:

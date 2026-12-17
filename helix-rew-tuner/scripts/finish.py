@@ -544,6 +544,10 @@ def finish_cmd(args):
             ir, fs = _load_ir(spec)
             d = decay_check(ir, fs)
             report['bass_decay'][spec] = d
+            import mdat
+            if mdat.is_spec(spec):
+                import driver_stress
+                report.setdefault('sweep_evidence', {})[spec] = driver_stress.inspect(spec)
             if d['advice']:
                 report['summary'].append('%s: %s' % (spec, d['advice']))
     report['voicing_options'] = [

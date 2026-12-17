@@ -663,6 +663,23 @@ measurement that explains it, or says that none does.
 
 ## Candidate judging beyond the target curve
 
+Run `driver-stress --captures file.mdat::#1 file.mdat::#2` on solo sweeps.
+Treat early reflections and buzz candidates as hypotheses. Use --limits with
+a matching solo selector to withhold boosts in suspect regions. A missing
+harmonic is unknown. Within-pass spread from frames accompanies the robust
+text file automatically. Keep the matching _stability.json beside it.
+Use --spatial-spread for an explicit path. It cannot establish repeatability.
+For timed sweeps only, align --joint explores combinations. Use bass-optimize
+--confirmed-phase-zero only after verifying a compatible channel Phase control,
+zero setting and sub LP. Check every affected junction.
+For a short music clip run `audition --audio music.wav --report common.json
+--dsp-rate HZ --out-dir NEW` with the common-eq report. Alternatively replace
+--report with --before-afpx A --after-afpx B --channels LEFT RIGHT to preview
+the selected outputs' PEQ and shelves alone. Use the actual numeric rate and
+channel indices. The headphone comparison ignores routing, crossover, bypass,
+timing and cabin effects. Use ab-result --key NEW/audition_key.json --choices
+X Y ... after listening. Keep these trials separate from in-car preferences.
+
 Use `finish` with matching sweep data to investigate ringing. Read T20 as a
 decay slope extrapolated to 60 dB. Insufficient decay range or missing noise
 evidence is inconclusive. Check shape after level matching and the fixed

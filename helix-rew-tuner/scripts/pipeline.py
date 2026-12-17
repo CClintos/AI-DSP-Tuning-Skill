@@ -793,6 +793,7 @@ def _load_session(args, freqs):
     profile = _load_capture_profile(args, notes)
     support = np.ones_like(freqs, dtype=bool)
     raw_positions, positions_db, kept_index = {}, [], []
+    coherence = []
     if (getattr(args, 'capture', None) == 'mmm' and args.positions):
         _independent_capture_paths(args.positions)
         if len(args.positions) > 1 and any(_capture_id(p) is None for p in args.positions):
@@ -801,6 +802,8 @@ def _load_session(args, freqs):
                          'a measured repeatability claim')
     for i, p in enumerate(args.positions or []):
         f, s, _ph, _coh = measure.load_text_export(p)
+        if _coh is not None:
+            coherence.append(measure.coherence_grid(f,_coh,freqs))
         raw_positions[p if p not in raw_positions else '%s (#%d)' % (p, i + 1)] = (f, s)
     duplicates = tunelib.detect_duplicate_traces(raw_positions) if raw_positions else []
     dropped = {label for grp in duplicates for label in grp[1:]}
@@ -819,6 +822,8 @@ def _load_session(args, freqs):
     measurement_header = None
     if args.measurement:
         f, s, ph, _coh = measure.load_text_export(args.measurement)
+        if _coh is not None:
+            coherence.append(measure.coherence_grid(f,_coh,freqs))
         primary_db = measure.resample_log(f, s, freqs)
         measurement_phase, meas_axis = ph, f
         measurement_header = measure.read_export_header(args.measurement)
@@ -832,6 +837,13 @@ def _load_session(args, freqs):
     else:
         raise ValueError('need --measurement or --positions')
 
+    blocked = np.zeros_like(support)
+    if coherence:
+        blocked = support & (np.min(coherence,axis=0)<.75)
+        if np.any(blocked):
+            notes.append('Low coherence excluded. Phase checks held across coherence gaps.')
+            measurement_phase = None
+            support &= ~blocked
     ambient = None
     floor_files = getattr(args, 'noise_floor', None) or []
     if getattr(args, 'ambient', None) or floor_files:
@@ -928,6 +940,30 @@ def _load_session(args, freqs):
             notes.append('bass below 250 Hz weighted by the peak trace\'s stability%s'
                          % (': moves with head position at ' + ', '.join(stability['moving_hz'])
                             if stability['moving_hz'] else ' (nothing moves much)'))
+    sidecar = getattr(args,'spatial_spread',None)
+    if sidecar and (capture!='mmm' or not args.measurement or args.positions):
+        raise ValueError('--spatial-spread requires one robust --measurement with --capture mmm')
+    if capture=='mmm':
+        import frames
+        for capture_path in (args.positions or [args.measurement]):
+            path = sidecar
+            if not path and str(capture_path).endswith('_robust.txt') and _capture_id(capture_path):
+                candidate = str(capture_path)[:-len('_robust.txt')]+'_stability.json'
+                if os.path.isfile(candidate):
+                    path = candidate
+            if not path:
+                continue
+            spread = frames.load_spread(path,capture_path,_capture_id(capture_path),freqs)
+            unstable = support & (spread>2.5)
+            blocked |= unstable
+            weight = np.clip((2.5-spread)/1.3,0.,1.)
+            conf = np.minimum(support.astype(float) if conf is None else conf,weight)
+            notes.append('Within-run block spread from %s reduces EQ confidence. '
+                         'No boost or Q above 3 in unstable regions.' % path)
+            stability = dict(stability or {}, spatial_spread=path,
+                             unstable_hz=_mask_runs(freqs,blocked))
+    if conf is not None and not np.any(conf>0):
+        raise ValueError('no reliable bins for fitting')
     auto = _auto_profile(args, notes)
     anchor_conf = conf if conf is not None else support.astype(float)
     anchor = tunelib.target_anchor_offset(freqs, basis_db, target_db, confidence=anchor_conf)
@@ -942,6 +978,7 @@ def _load_session(args, freqs):
         'target_db': target_db, 'voice_knobs': voice_knobs,
         'basis_db': basis_db, 'deviation_source': source, 'aligned': aligned,
         'mask': mask, 'conf': conf, 'support': support, 'gate_floor_hz': gate_floor,
+        'low_authority': blocked,
         'duplicates': duplicates, 'notes': notes,
         'anchor': anchor, 'dev_db': basis_db - (target_db + anchor),
         'capture': capture, 'repeatability': repeatability, 'ambient': ambient,
@@ -1640,6 +1677,20 @@ def _kept_set_agrees(freqs, bands, dev_db, band, mask, fs, notes, tol_db=0.01):
     return bands, dropped
 
 
+def _unstable_move(f, blocked, old, new, fs):
+    if not np.any(blocked):
+        return None
+    def transfer(b):
+        return tunelib.peaking_db(f[blocked],*b,fs=fs) if b is not None else 0.
+    if np.any(transfer(new)-transfer(old)>.1):
+        return 'additional gain in unstable or low-coherence region'
+    if new is not None and new[1]>3:
+        lo,hi = tunelib.peq_region(*new[:2])
+        if np.any(blocked & (f>=lo) & (f<=hi)):
+            return 'Q above 3 in unstable or low-coherence region'
+    return None
+
+
 def propose(args):
     """Deterministic EQ proposal: fit, gate boosts, predict. Writes nothing.
 
@@ -1760,7 +1811,7 @@ def propose(args):
         deviations = None
         bands, fit_report = tunelib.fit_peq(
             freqs, dev_db, band, n_bands_max=args.max_bands, mask=mask, fit_smoothed=True,
-            cut_seed_retry=mmm, fs=fs, **qkw)
+            cut_seed_retry=mmm, fs=fs, conf=conf, **qkw)
         if mmm:
             notes.append('one MMM run: already a spatial average, so the fit is not chasing '
                          'one mic spot -- capture the same tune a second time to measure '
@@ -1835,6 +1886,10 @@ def propose(args):
         verdict = gate.get((float(F), float(Q), float(G)))
         row = {'f_hz': F, 'q': Q, 'gain_db': G,
                'kind': 'boost' if G > 0 else 'cut', 'boost_gate': verdict}
+        why = _unstable_move(freqs,sess['low_authority'],None,(F,Q,G),fs)
+        if why:
+            rejected.append(dict(row,reason=why))
+            continue
         validation = band_validation.get((F, Q, G))
         if validation:
             for key in ('confidence', 'action', 'stability', 'held_out_help',
@@ -1894,6 +1949,18 @@ def propose(args):
             rejected.append({'f_hz': F, 'q': Q, 'gain_db': G, 'kind': 'cut' if G < 0 else 'boost',
                              'boost_gate': None, 'reason': why})
         kept = [r for r in kept if (r['f_hz'], r['q'], r['gain_db']) in set(agreed)]
+    unstable = sess['low_authority']
+    if np.any(unstable):
+        for row in list(kept):
+            why = _unstable_move(freqs,unstable,None,(row['f_hz'],row['q'],row['gain_db']),fs)
+            if why:
+                kept.remove(row)
+                rejected.append(dict(row,reason=why))
+        while kept and np.any(tunelib.cascade_db(freqs[unstable],[
+                (r['f_hz'],r['q'],r['gain_db']) for r in kept],fs=fs)>.1):
+            row = max(kept,key=lambda r:r['gain_db'])
+            kept.remove(row)
+            rejected.append(dict(row,reason='combined gain in unstable region'))
     if evidence.get('midbass',{}).get('block_lift'):
         # Recheck after all removals. A rejected cut can expose a boost.
         blocked = evidence['midbass']['band']
@@ -2516,6 +2583,12 @@ def refine(args):
                         'where it acts' % (v['local_change_db'], v['local_resolution_db']))
             return None
 
+    unstable = sess['low_authority']
+    if np.any(unstable):
+        prior_check = local_check
+        def local_check(action,old,new):
+            return (_unstable_move(freqs,unstable,old,new,fs) or
+                    (prior_check(action,old,new) if prior_check else None))
     guards = load_guards(args.afpx, notes)
     gcheck = guard_check(guards, args.channels, freqs, fs=fs)
     mcheck = guard_move_check(guards, args.channels, freqs, fs)
@@ -2554,6 +2627,8 @@ def refine(args):
         return card
 
     def finalist_score(delta):
+        if np.any(delta[unstable]>.1):
+            return None
         card = judge_transfer(delta)
         if card['verdict'] == 'regressed':
             return None
@@ -2823,6 +2898,10 @@ def ab_result(args):
                          for lab in AB_LABELS},
              'loudness_matched_db': key.get('trim_db'), 'note': args.note}
     log_path = os.path.join(os.path.dirname(os.path.abspath(args.key)), 'ab_log.json')
+    if key.get('mode') == 'headphone_eq_preview':
+        entry['mode'] = key['mode']
+        if getattr(args, 'context', None):
+            raise ValueError('headphone previews cannot establish in-car preferences')
     if getattr(args, 'context', None):
         import mmm
         entry['context'] = mmm.load_preference_context(args.context)
@@ -3393,8 +3472,15 @@ def align_cmd(args):
             raise ValueError(refusal)
         positions.append({'lower': loaded[0]['complex'], 'upper': loaded[1]['complex'],
                           'together': loaded[2]['complex'] if args.together else None})
+    import mdat
+    direct = None
+    if fc>=1000 and all(mdat.is_spec(p) for p in args.lower+args.upper):
+        direct = [dict(lower=align_mod.direct_response(l,freqs),upper=align_mod.direct_response(u,freqs))
+                  for l,u in zip(args.lower,args.upper)]
     rep = align_mod.align(freqs, positions, fc, float(args.dsp_rate),
-                          tone_band=args.tone_band, labels=args.labels)
+                          tone_band=args.tone_band, labels=args.labels, direct=direct,
+                          joint=getattr(args,'joint',False))
+    rep['meta']['dual_window'] = direct is not None
     rep['meta']['window'] = 'direct-sound (FDW)' if args.direct_sound else 'as exported'
     rep['notes'] = sorted(set(notes)) + rep['notes']
     return rep
@@ -3640,6 +3726,7 @@ def _selftest():
 
 
 def _capture_args(parser):
+    parser.add_argument('--spatial-spread',help='frames stability JSON matching the robust MMM export')
     parser.add_argument('--capture', choices=('sweep', 'mmm'), default='sweep',
                         help='mmm: a moving-mic RTA average -- each --positions file is a '
                              'repeat run of the same tune, not a seat')
@@ -3794,6 +3881,17 @@ def build_parser():
     pr.add_argument('--limits', help='quality-check report from this driver/preset/level; constrain additional gain')
     _capture_args(pr)
 
+    stress = sub.add_parser('driver-stress', help='inspect saved sweep harmonics and early energy')
+    stress.add_argument('--captures', nargs='+', required=True)
+    stress.add_argument('--out')
+    au = sub.add_parser('audition', help='blind headphone preview of an EQ change')
+    au.add_argument('--audio', required=True)
+    au.add_argument('--dsp-rate', type=float, required=True)
+    au.add_argument('--report')
+    au.add_argument('--before-afpx')
+    au.add_argument('--after-afpx')
+    au.add_argument('--channels', type=int, nargs='+')
+    au.add_argument('--out-dir', required=True)
     ce = sub.add_parser('common-eq', help='optimize identical PEQ additions on measured system sums')
     ce.add_argument('--sums', nargs='+', required=True)
     ce.add_argument('--verify-sums', nargs='+', default=[])
@@ -4006,6 +4104,7 @@ def build_parser():
     al.add_argument('--tone-band', nargs=2, type=float, metavar=('LO', 'HI'),
                     help='overlap whose third-octaves must not lose level (default crossover/2.6 to x2.3)')
     al.add_argument('--labels', nargs='+', help='names for the positions')
+    al.add_argument('--joint', action='store_true',help='also test delay with polarity or Phase')
     al.add_argument('--direct-sound', action='store_true',
                     help='the exports are direct-sound (decay.py fdw) responses')
     al.add_argument('--out')
@@ -4178,6 +4277,8 @@ def build_parser():
     bo.add_argument('--right', nargs='+', required=True, help='right midbass alone, same positions, same order')
     bo.add_argument('--band', nargs=2, type=float, default=[40.0, 200.0], metavar=('LO', 'HI'))
     bo.add_argument('--target', default='default', help='house curve: default or a file')
+    bo.add_argument('--confirmed-phase-zero',action='store_true',
+                    help='confirm sub fine Phase mode at zero degrees and supplied low-pass reference')
     bo.add_argument('--dsp-rate', type=float, required=True, help='confirmed internal DSP rate')
     bo.add_argument('--max-delay-ms', type=float, default=10.0,
                     help='how far the sub may move against the others, either way')
@@ -4366,7 +4467,7 @@ def _dispatch(args):
     elif args.cmd == 'apply':
         print(json.dumps(apply_plan(args.plan), indent=2))
     elif args.cmd in ('analyze', 'propose', 'source-audit', 'imaging', 'junction', 'probe', 'align', 'peak-budget',
-                      'common-eq', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
+                      'common-eq', 'driver-stress', 'audition', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
                       'acoustic-xo', 'bass-optimize',
@@ -4382,7 +4483,10 @@ def _dispatch(args):
         import stereo_refine
         import bassopt
         import common_eq
-        report = {'common-eq': common_eq.command, 'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
+        import driver_stress
+        import audition
+        report = {'driver-stress': driver_stress.command, 'audition': audition.command,
+                  'common-eq': common_eq.command, 'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
                   'imaging': imaging, 'junction': junction, 'probe': probe, 'align': align_cmd, 'peak-budget': peak_budget_cmd,
                   'refine': refine, 'ab-make': ab_make,
                   'ab-result': ab_result, 'mmm-compare': mmm_compare,

@@ -43,7 +43,28 @@ W_WORST, W_SPATIAL, W_HOLE = 0.5, 0.5, 0.5
 KEEP_SIMPLER_DB = 0.2                   # a more complex rung must beat a simpler one by this
 MIN_GAIN_DB = 0.3                       # below this nothing is worth entering
 LOSS_CAP_DB = 20.0                      # one deep null must not outvote the band
-LADDER = ('now', 'polarity', 'delay', 'delay_polarity', 'allpass')
+LADDER = ('now', 'polarity', 'delay', 'delay_polarity', 'channel_phase', 'allpass')
+
+
+def overlap_lag(f, mids, sub):
+    """Energy-weighted group delay difference in ms at each seat.
+
+    Uses the same overlap weight on both branches so common flight time
+    and identical crossover phase cancel. A cycle ambiguity at a single
+    frequency is resolved only by the slope across adjacent bins.
+    """
+    w = np.abs(sub*mids)*np.gradient(f)
+    if np.any(w.sum(axis=1)<=0):
+        raise ValueError('no shared sub and midbass energy')
+    phase = np.unwrap(np.angle(sub*mids.conj()),axis=1)
+    gd = -1000*np.gradient(phase,2*np.pi*f,axis=1)
+    return (w*gd).sum(axis=1)/w.sum(axis=1)
+
+
+def unilateral_delay_ms(hz,q,fs):
+    f = np.geomspace(500,4000,257)
+    h = tunelib.allpass_H(f,hz,q,2,fs)
+    return float(np.max(np.abs(tunelib.interaural_group_delay_ms(f,h))))
 
 
 def band_matrix(freqs, band):
@@ -112,6 +133,8 @@ def _transfer(f, S, L, R, setting, fs):
     ap = setting.get('allpass')
     A = tunelib.allpass_H(f, ap['f_hz'], ap['q'], 2, fs) if ap else None
     sub = S * (A if ap and ap['on'] == 'sub' else 1.0)
+    if setting.get('phase_deg'):
+        sub = sub * tunelib.helix_phase_rotation_H(f,setting['phase_deg'],setting['reference_hz'],fs)
     mids = L * (A if ap and ap['on'] == 'left' else 1.0) + R * (A if ap and ap['on'] == 'right' else 1.0)
     pol = -1.0 if setting['sub_polarity'] == 'inverted' else 1.0
     rot = np.exp(-2j * np.pi * f * setting['sub_delay_samples'] / fs)
@@ -123,7 +146,8 @@ def evaluate(f, S, L, R, setting, target, W, fs, centres):
     mids, sub = _transfer(f, S, L, R, setting, fs)
     coherent = np.abs(S) + np.abs(L) + np.abs(R)
     r = score_batch(mids, sub[None], coherent, target, W)
-    return {'score_db': round(float(r['score'][0]), 3), 'sum_loss_db': round(float(r['sum_loss'][0]), 3),
+    return {'overlap_lag_ms':overlap_lag(f,mids,sub).round(3).tolist(),
+            'score_db': round(float(r['score'][0]), 3), 'sum_loss_db': round(float(r['sum_loss'][0]), 3),
             'worst_band_loss_db': round(float(r['worst'][0]), 3),
             'worst_band_hz': round(float(centres[int(r['worst_band'][0])]), 1),
             'spatial_std_db': round(float(r['spatial'][0]), 3), 'hole_db': round(float(r['hole'][0]), 3),
@@ -135,7 +159,7 @@ def _setting(samples, inverted, allpass, fs):
             'sub_polarity': 'inverted' if inverted else 'normal', 'allpass': allpass}
 
 
-def search(f, S, L, R, target, W, fs, max_delay_ms=10.0, allpass=True):
+def search(f, S, L, R, target, W, fs, max_delay_ms=10.0, allpass=True, phase_ref=None):
     """Best setting per rung of the ladder: {rung: (setting, score)}.
 
     S, L, R are [positions, bins] complex, in-band. The sub's delay is
@@ -147,10 +171,17 @@ def search(f, S, L, R, target, W, fs, max_delay_ms=10.0, allpass=True):
     coarse = np.arange(-n, n + 1) * (DELAY_STEP_MS / 1000.0)
     fine = int(math.ceil(DELAY_STEP_MS / 1000.0 * fs))
 
+    if not np.isfinite([fs,max_delay_ms]).all() or fs<=8000 or not 0<=max_delay_ms<=100:
+        raise ValueError('invalid DSP rate or delay span')
+    original = np.abs(overlap_lag(f,L+R,S))
     def best_delay(mids, sub, pol, taus):
         rot = np.exp(-2j * np.pi * f[None, :] * taus[:, None])
         r = score_batch(mids, pol * sub[None] * rot[:, None, :], coherent, target, W)
-        k = int(np.argmin(r['score'] + 1e-4 * np.abs(taus) * 1000.0))     # a tie goes to the smaller move
+        # A practically identical narrowband sum can be one cycle late.
+        # Exclude candidates that add >5 ms of mismatch at ANY position.
+        lags = np.abs(overlap_lag(f,mids,sub)[None,:]+1000*taus[:,None])
+        r['score'][np.any(lags>original+5.,axis=1) | (abs(taus)>max_delay_ms/1000)] = np.inf
+        k = int(np.argmin(r['score'] + 1e-4 * np.abs(taus) * 1000.0))
         return float(taus[k]), float(r['score'][k])
 
     def solve(mids, sub, pols, taus=None):
@@ -173,6 +204,15 @@ def search(f, S, L, R, target, W, fs, max_delay_ms=10.0, allpass=True):
     out['delay'] = (_setting(samples, inv, None, fs), s)
     samples, inv, s = solve(plain, S, (1.0, -1.0))
     out['delay_polarity'] = (_setting(samples, inv, None, fs), s)
+    if phase_ref is not None:
+        out['channel_phase'] = out['delay_polarity']
+        for angle in np.arange(tunelib.HELIX_PHASE_STEP_DEG,tunelib.HELIX_PHASE_MAX_DEG+.01,
+                               tunelib.HELIX_PHASE_STEP_DEG):
+            A = tunelib.helix_phase_rotation_H(f,angle,phase_ref,fs)
+            samples,inv,s = solve(plain,S*A,(1.,-1.))
+            if s < out['channel_phase'][1]-1e-9:
+                setting = dict(_setting(samples,inv,None,fs),phase_deg=float(angle),reference_hz=phase_ref)
+                out['channel_phase'] = (setting,s)
     if allpass:
         out['allpass'] = out['delay_polarity']
         for on in ('sub', 'left', 'right'):
@@ -180,6 +220,8 @@ def search(f, S, L, R, target, W, fs, max_delay_ms=10.0, allpass=True):
                 if not f[0] <= f0 <= f[-1] * 1.25:
                     continue
                 for q in APF_Q:
+                    if on!='sub' and unilateral_delay_ms(f0,q,fs)>.5:
+                        continue
                     A = tunelib.allpass_H(f, f0, q, 2, fs)
                     sub = S * A if on == 'sub' else S
                     mids = (L * A if on == 'left' else L) + (R * A if on == 'right' else R)
@@ -202,6 +244,9 @@ def choose(found):
 def how_to_enter(setting, fs):
     """What to type into PC-Tool for one setting, in words."""
     lines = []
+    if setting.get('phase_deg'):
+        lines.append('set sub channel Phase from zero to %g degrees at %g Hz' %
+                     (setting['phase_deg'],setting['reference_hz']))
     n, ms = setting['sub_delay_samples'], abs(setting['sub_delay_ms'])
     if setting['sub_polarity'] == 'inverted':
         lines.append('invert the polarity of the sub channel (from what it is now)')
@@ -248,7 +293,7 @@ def crossover_alternatives(freqs, sel, S, L, R, target, W, fs, sub_lp, mid_hp, m
 
 
 def optimise(freqs, sub, left, right, band=BAND, fs=96000.0, target_db=None, max_delay_ms=10.0,
-             allpass=True, sub_lp=None, mid_hp=None):
+             allpass=True, sub_lp=None, mid_hp=None, confirmed_phase_zero=False):
     """The whole analysis on arrays: sub, left and right are lists of complex
     responses on `freqs`, one per mic position, in the same position order."""
     freqs = np.asarray(freqs, dtype=float)
@@ -259,7 +304,10 @@ def optimise(freqs, sub, left, right, band=BAND, fs=96000.0, target_db=None, max
         raise ValueError('sub, left and right need the same number of positions and bins in the band')
     target = np.zeros(len(f)) if target_db is None else np.asarray(target_db, dtype=float)[sel]
     centres, W = band_matrix(f, band)
-    found = search(f, S, L, R, target, W, fs, max_delay_ms, allpass)
+    if confirmed_phase_zero and (not sub_lp or not allpass):
+        raise ValueError('channel Phase requires the sub low-pass and enabled all-pass search')
+    found = search(f, S, L, R, target, W, fs, max_delay_ms, allpass,
+                   sub_lp['hz'] if confirmed_phase_zero else None)
     rung = choose(found)
     now = evaluate(f, S, L, R, found['now'][0], target, W, fs, centres)
     ladder = []
@@ -349,10 +397,12 @@ def bass_optimize_cmd(args):
     report = optimise(freqs, [x['complex'] for x in loaded['sub']], [x['complex'] for x in loaded['left']],
                       [x['complex'] for x in loaded['right']], band=band, fs=fs, target_db=target,
                       max_delay_ms=float(args.max_delay_ms), allpass=not args.no_allpass,
-                      sub_lp=sub_lp, mid_hp=mid_hp)
+                      sub_lp=sub_lp, mid_hp=mid_hp, confirmed_phase_zero=getattr(args,'confirmed_phase_zero',False))
     if review:
         report['midbass'] = review
     rec = report['recommended']
+    notes.append('The overlap lag is a weighted phase-slope proxy. The 5 ms worsening limit and '
+                 '0.5 ms unilateral 500-4000 Hz group-delay guard are engineering screens.')
     if rec['rung'] == 'leave_as_is':
         notes.append('nothing here beats the current setting by %.1f dB of score: leave it' % MIN_GAIN_DB)
     elif rec['settings'].get('allpass') and rec['settings']['allpass']['on'] != 'sub':

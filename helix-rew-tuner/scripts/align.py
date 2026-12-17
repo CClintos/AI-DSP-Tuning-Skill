@@ -54,7 +54,7 @@ def third_octave_change(freqs, lower, upper, H, band):
     return out
 
 
-def default_candidates(crossover_hz, fs, max_delay_ms=None, delay_step_samples=1):
+def default_candidates(crossover_hz, fs, max_delay_ms=None, delay_step_samples=1, joint=False):
     """Delay up to one crossover period either way (in DSP samples), polarity,
     and every Phase-control step. Each: (label, chain_response kwargs)."""
     period_ms = 1000.0 / float(crossover_hz)
@@ -69,7 +69,23 @@ def default_candidates(crossover_hz, fs, max_delay_ms=None, delay_step_samples=1
     for k in range(1, int(round(tunelib.HELIX_PHASE_MAX_DEG / step)) + 1):
         a = k * step
         out.append(('phase %.3f deg' % a, {'phase_deg': a, 'phase_reference_hz': float(crossover_hz)}))
+    if joint:
+        # Bound the extra search to a sample-snapped eighth-period grid.
+        rotations = [(label,kw) for label,kw in out if 'delay_ms' not in kw]
+        for samples in sorted(set(np.rint(np.linspace(-n,n,17)).astype(int))-{0}):
+            ms = 1000.*samples/fs
+            for label,kw in rotations:
+                out.append(('%s and delay %+d samples' % (label,samples),dict(kw,delay_ms=float(ms))))
     return out
+
+
+def direct_response(path,f):
+    import decay
+    x,rate,start = decay._mdat_ir(path)
+    if max(f)>=rate/2 or not np.isfinite(x).all() or not np.isfinite(start):
+        raise ValueError('invalid or insufficient timed impulse for direct alignment')
+    db,phase = decay.fdw_response(x,rate,f,cycles=8.,t0_s=start)
+    return 10**(db/20)*np.exp(1j*np.deg2rad(phase))
 
 
 def model_check(freqs, lower, upper, together, band):
@@ -83,7 +99,7 @@ def model_check(freqs, lower, upper, together, band):
 
 
 def align(freqs, positions, crossover_hz, fs, junction_band=None, tone_band=None,
-          candidates=None, labels=None):
+          candidates=None, labels=None, direct=None, joint=False):
     """positions: [{'lower': complex, 'upper': complex, 'together': complex or None}].
     Returns the report dict (accepted candidates first, best mean gain first)."""
     if len(positions) < MIN_POSITIONS:
@@ -102,8 +118,10 @@ def align(freqs, positions, crossover_hz, fs, junction_band=None, tone_band=None
             held = True
         models.append({'position': lab, 'model_rms_db': None if rms is None else round(rms, 2)})
     base = [tunelib.junction_sum_loss(f, p['lower'], p['upper'], jb)['average_db'] for p in positions]
+    if direct is not None and len(direct)!=len(positions):
+        raise ValueError('direct and full windows must cover the same positions')
     rows = []
-    for name, kw in (candidates or default_candidates(fc, fs)):
+    for name, kw in (candidates or default_candidates(fc, fs, joint=joint)):
         H = tunelib.chain_response(f, fs=fs, **kw)
         gains = [tunelib.junction_sum_loss(f, p['lower'], p['upper'] * H, jb)['average_db'] - b
                  for p, b in zip(positions, base)]
@@ -125,6 +143,10 @@ def align(freqs, positions, crossover_hz, fs, junction_band=None, tone_band=None
             reasons.append('takes level out of the overlap: %+.1f dB at %g Hz on average' % (mean_tone[i], centres[i]))
         elif worst_pos > TONE_POS_TOL_DB:
             reasons.append('takes up to %.1f dB out of the overlap at one position' % worst_pos)
+        if not reasons and direct is not None:
+            check = align(f,direct,fc,fs,jb,tb,candidates=[(name,kw)])
+            if not check['offered']:
+                reasons.append('failed 8-cycle direct-window cross-check')
         rows.append({'candidate': name, 'change': kw,
                      'junction_gain_db': [round(g, 2) for g in gains],
                      'mean_gain_db': round(float(np.mean(gains)), 2),

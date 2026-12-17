@@ -233,8 +233,14 @@ def analyze_frames(freqs, db, bump_db=BUMP_DB, low_band=(20.0, 120.0)):
     first, second = first[keep[first]], second[keep[second]]
     if len(first) < 2 or len(second) < 2:
         raise ValueError('too few clean blocks in one half of the capture to compare halves')
+    clean = db[keep]
+    centred = clean - clean.mean(axis=0)
+    sd = np.std(clean, axis=0)
+    z = np.divide(centred, sd, out=np.zeros_like(centred), where=sd>1e-10)
     return {
         'mean_db': _mean_db(db), 'robust_db': _mean_db(db, keep),
+        'iqr_db': np.percentile(clean,75,axis=0)-np.percentile(clean,25,axis=0),
+        'skewness': np.mean(z**3,axis=0),
         'peak_db': np.max(db, axis=0),
         'spread_db': np.std(db[keep], axis=0, ddof=1),
         'half1_db': _mean_db(db, first), 'half2_db': _mean_db(db, second),
@@ -250,6 +256,25 @@ def _write(path, freqs, db, lines):
         fh.write('* Freq(Hz) SPL(dB)\n')
         for f, s in zip(freqs, db):
             fh.write('%.6f %.4f\n' % (f, s))
+
+
+def _digest(path):
+    with open(path,'rb') as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def load_spread(path, measurement, capture_id, freqs):
+    """Bind evidence to the exact exported mean, never to its filename alone."""
+    with open(path,encoding='utf-8') as fh:
+        data = json.load(fh)
+    if (not isinstance(data,dict) or data.get('version')!=1 or not capture_id
+            or capture_id!=data.get('capture_id') or _digest(measurement)!=data.get('robust_sha256')):
+        raise ValueError('spread must match the exact robust frames capture')
+    axis, spread = [np.asarray(data.get(k),float) for k in ('hz','spread_db')]
+    if (axis.ndim!=1 or axis.shape!=spread.shape or len(axis)<8 or not np.isfinite(axis).all()
+            or axis[0]<=0 or np.any(np.diff(axis)<=0) or not np.isfinite(spread).all() or min(spread)<0):
+        raise ValueError('invalid spatial spread axis or values')
+    return np.interp(np.log(freqs),np.log(axis),spread,left=np.inf,right=np.inf)
 
 
 def run(args):
@@ -283,6 +308,12 @@ def run(args):
         _write(path, freqs, stats[key], head + ['capture_id: %s' % capture_id,
               'evidence_role: %s' % role, 'Measurement: %s %s' % (stem, label)])
         files[label] = path
+    stability_path = os.path.join(out_dir, stem+'_stability.json')
+    sidecar = dict(version=1,capture_id=capture_id,robust_sha256=_digest(files['robust']),
+                   hz=np.round(freqs,6).tolist(),kept=stats['kept'],
+                   **{k:stats[k].tolist() for k in ('spread_db','iqr_db','skewness')})
+    with open(stability_path,'x',encoding='utf-8') as fh:
+        json.dump(sidecar,fh,allow_nan=False)
     live = (freqs >= 20.0) & (freqs <= min(20000.0, freqs[-1]))
     rep = tunelib.capture_repeatability(freqs, [stats['half1_db'], stats['half2_db']], support=live)
     public = tunelib.public_repeatability(rep)
@@ -308,7 +339,7 @@ def run(args):
                      'file' % robust_vs_mean)
     return {'meta': dict(meta, blocks=stats['blocks'], kept=stats['kept'], capture_id=capture_id),
             'files': files, 'within_capture_consistency': public,
-            'path_spread': bands,
+            'path_spread': bands, 'spatial_spread': stability_path,
             'use': ['--measurement %s --capture mmm  (one run, robust mean)' % files['robust'],
                     'half1/half2 are diagnostics from the SAME run; use separate full passes '
                     'for independent repeatability',
