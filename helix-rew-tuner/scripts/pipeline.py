@@ -1830,6 +1830,20 @@ def propose(args):
             rejected.append({'f_hz': F, 'q': Q, 'gain_db': G, 'kind': 'cut' if G < 0 else 'boost',
                              'boost_gate': None, 'reason': why})
         kept = [r for r in kept if (r['f_hz'], r['q'], r['gain_db']) in set(agreed)]
+    if evidence.get('midbass',{}).get('block_lift'):
+        # Recheck after all removals. A rejected cut can expose a boost.
+        blocked = evidence['midbass']['band']
+        ix = (freqs>=blocked[0]) & (freqs<=blocked[1])
+        for row in list(kept)+list(needs_trial):
+            if row['gain_db'] > 0 and max(tunelib.peaking_db(
+                    freqs[ix],row['f_hz'],row['q'],row['gain_db'],fs=fs)) > .1:
+                (kept if row in kept else needs_trial).remove(row)
+                rejected.append(dict(row,reason='midbass evidence blocks lift'))
+        while kept and max(tunelib.cascade_db(freqs[ix],[
+                (r['f_hz'],r['q'],r['gain_db']) for r in kept],fs=fs))>.1:
+            row = max(kept,key=lambda r:r['gain_db'])
+            kept.remove(row)
+            rejected.append(dict(row,reason='combined lift exceeds midbass guard'))
     final = [(r['f_hz'], r['q'], r['gain_db']) for r in kept]
 
     eq = tunelib.cascade_db(freqs, final, fs=fs)
@@ -2476,6 +2490,11 @@ def refine(args):
             return None
         return card['after']['total']
 
+    if evidence.get('midbass',{}).get('block_lift') and not getattr(args,'limits',None):
+        # A diagnostic zero cap is not evidence of available headroom elsewhere.
+        old = tunelib.cascade_db(freqs,old_bank,fs=fs)
+        evidence_kw['boost_ceiling_db'] = np.minimum(evidence_kw['boost_ceiling_db'],
+                                                     max(3.,float(max(old)))-old)
     engine = judging.select_refinement if mmm else tunelib.refine_bank
     if mmm:
         evidence_kw['judge_mask'] = judge_mask
@@ -3699,6 +3718,22 @@ def build_parser():
     pr.add_argument('--limits', help='quality-check report from this driver/preset/level; constrain additional gain')
     _capture_args(pr)
 
+    ce = sub.add_parser('common-eq', help='optimize identical PEQ additions on measured system sums')
+    ce.add_argument('--sums', nargs='+', required=True)
+    ce.add_argument('--verify-sums', nargs='+', default=[])
+    ce.add_argument('--dsp-rate', type=float, required=True)
+    ce.add_argument('--target', default='default')
+    ce.add_argument('--band', nargs=2, type=float, default=[80,320])
+    ce.add_argument('--windows', nargs=6, type=float, default=[135,165,175,205,215,250])
+    ce.add_argument('--max-bands', type=int, choices=[1,2,3], default=2)
+    ce.add_argument('--trial-lift', action='store_true', help='test a shared lift up to 1.5 dB, never release it')
+    ce.add_argument('--all-paths', action='store_true', help='confirm all contributors selected exactly once')
+    ce.add_argument('--signal-path', choices=['linear','unknown','dynamic'], default='unknown')
+    ce.add_argument('--afpx')
+    ce.add_argument('--channels', nargs='+', type=int)
+    ce.add_argument('--routing')
+    ce.add_argument('--limits')
+    ce.add_argument('--out')
     rf = sub.add_parser('refine',
                         help='keep / relax / re-fit / remove / add on the existing PEQ bank '
                              '(writes nothing)')
@@ -3986,6 +4021,7 @@ def build_parser():
     co.add_argument('--out')
 
     a4 = sub.add_parser('mmm-align', help='junction delay/polarity from four MMM captures (writes nothing)')
+    a4.add_argument('--midbass-spec', help='check matching capture consistency before timing')
     a4.add_argument('--a', help='part A alone (e.g. the sub)')
     a4.add_argument('--b', help='part B alone (e.g. the midbass): the side that gets delayed')
     a4.add_argument('--together', help='A and B together')
@@ -4051,6 +4087,8 @@ def build_parser():
     ax.set_defaults(peq=None)
     bo = sub.add_parser('bass-optimize', help='the sub and both midbasses solved together from timed '
                                               'sweeps at several fixed mic positions (writes nothing)')
+    for cmd in (bo, ce, pr, rf, sr):
+        cmd.add_argument('--midbass-spec', help='matching audible-study manifest, re-evaluated before optimization')
     bo.add_argument('--sub', nargs='+', required=True,
                     help='sub alone: one timed sweep export per mic position')
     bo.add_argument('--left', nargs='+', required=True, help='left midbass alone, same positions, same order')
@@ -4245,7 +4283,7 @@ def _dispatch(args):
     elif args.cmd == 'apply':
         print(json.dumps(apply_plan(args.plan), indent=2))
     elif args.cmd in ('analyze', 'propose', 'source-audit', 'imaging', 'junction', 'probe', 'align', 'peak-budget',
-                      'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
+                      'common-eq', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
                       'acoustic-xo', 'bass-optimize',
@@ -4260,7 +4298,8 @@ def _dispatch(args):
         import trust as trust_mod
         import stereo_refine
         import bassopt
-        report = {'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
+        import common_eq
+        report = {'common-eq': common_eq.command, 'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
                   'imaging': imaging, 'junction': junction, 'probe': probe, 'align': align_cmd, 'peak-budget': peak_budget_cmd,
                   'refine': refine, 'ab-make': ab_make,
                   'ab-result': ab_result, 'mmm-compare': mmm_compare,

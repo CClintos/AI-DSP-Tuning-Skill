@@ -4,6 +4,10 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- 1.42.0 integrates midbass evidence into propose, refine, stereo-refine
+  and bass-optimize. Adds bounded shared PEQ fitting with held-out sums,
+  per-output slot mapping and no automatic boost release.
+
 - 1.41.0 adds read-only midbass diagnostics to audible-study. Test LR24
   capture changes, persistent dips, excess delay, ideal phase ceilings,
   common versus grouped EQ and crossover changes. Mixed captures hold.

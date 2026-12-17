@@ -308,6 +308,8 @@ def default_target_path():
 def bass_optimize_cmd(args):
     """pipeline.py bass-optimize: timed sweeps of the sub, left and right
     midbass alone at each of several fixed mic positions (writes nothing)."""
+    import common_eq
+    review = common_eq.evidence(args)
     lists = {'sub': args.sub, 'left': args.left, 'right': args.right}
     if len({len(v) for v in lists.values()}) != 1:
         raise ValueError('give --sub, --left and --right the same number of files: one per mic '
@@ -348,6 +350,8 @@ def bass_optimize_cmd(args):
                       [x['complex'] for x in loaded['right']], band=band, fs=fs, target_db=target,
                       max_delay_ms=float(args.max_delay_ms), allpass=not args.no_allpass,
                       sub_lp=sub_lp, mid_hp=mid_hp)
+    if review:
+        report['midbass'] = review
     rec = report['recommended']
     if rec['rung'] == 'leave_as_is':
         notes.append('nothing here beats the current setting by %.1f dB of score: leave it' % MIN_GAIN_DB)

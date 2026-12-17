@@ -54,6 +54,12 @@ def fitting_evidence(args, freqs, sess):
         kw.update(partner_target_db=desired, partner_weight=1.0)
         report['partner'] = os.path.abspath(args.partner)
         report['partner_db'] = other
+    if getattr(args,'midbass_spec',None):
+        import common_eq
+        review = common_eq.evidence(args)
+        report['midbass'] = review
+        if review['block_lift']:
+            kw['boost_ceiling_db'] = common_eq.ceiling(freqs,kw.get('boost_ceiling_db'),review)
     return kw, report
 
 

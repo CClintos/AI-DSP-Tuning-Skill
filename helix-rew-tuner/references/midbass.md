@@ -66,3 +66,54 @@ driver. Example with illustrative capture numbers and bands in Hz:
   in either metric. With multiple sums read the worst RMS reduction and
   union of hold reasons in across_sums. Empty trial flags never override
   the excess delay guard, mixed capture status or missing release evidence.
+
+## Applying the findings in 1.42
+
+Pass the original version 1 manifest containing just the midbass section
+via `--midbass-spec review.json` to propose, refine, stereo-refine, mmm-align,
+bass-optimize or common-eq. Use evidence from the same system state, bands,
+level and route. The commands recalculate the checks. Inconsistent or
+unresolved pairs stop fitting and timing. Persistent dips, excess-delay
+warnings or a shallow measured shoulder comparison constrain added gain in
+the middle band in ordinary fitting, including gain from undoing cuts in
+refine and stereo-refine (0.1 dB numerical allowance). This is a veto only.
+A report never grants headroom. A phase ceiling belongs to its measured
+group and band. Do not apply it to another junction or treat it as delay.
+
+For a sum measured through the current tune, optimize an identical transfer
+across all contributing paths. Start with cuts only. For example:
+
+~~~text
+python scripts/pipeline.py common-eq --sums sum1.txt --verify-sums sum2.txt --dsp-rate 96000 --target default --band 80 320 --windows 135 165 175 205 215 250 --max-bands 2 --out shared.json
+~~~
+
+Use the confirmed DSP rate. The numbers above illustrate the defaults for a
+midbass depression. Set windows for the actual low shoulder, middle and high
+shoulder. Cover the fit range plus skirts (low/1.35 to high×1.35). Supply
+separate unsmoothed captures with fixed settings. Choose verification files
+before fitting. Use repeat MMM runs for moving-mic work. For spatial sweeps
+fit the central sum and reserve other positions. File identity checks alone
+cannot prove independence. Never combine unrelated sessions.
+
+- The optimiser adds up to three digital bells to the existing measured
+  response. It evaluates worst-pass target RMS using a fixed median anchor
+  per capture. It checks local quarter-octave losses, common shift, ERB and
+  resolution scores. A single RTA fit caps Q at 4. No edit is an option.
+- The optional `--trial-lift` allows one shared lift up to 1.5 dB in the
+  middle window, only for a target-relative depth of at least 2 dB on each
+  fit trace. Sweep phase blocks remove lifts before fitting. MMM has no
+  phase. A lift stays a trial with empty plan_edits. Use --midbass-spec
+  with matching evidence to suppress lifts before search. Supply --limits
+  for measured constraints. The fit target differs from the diagnostic
+  shoulder-only reference. Thresholds are engineering choices.
+- Use --afpx plus --channels for the complete set of parallel contributing
+  outputs. Each receives the identical transfer in free slots. Preserve
+  their different existing banks. No subset, cascaded double application,
+  adaptive paths or partial transfer. Only attest --signal-path linear and
+  --all-paths after checking them. Supply --routing as for refine. Positive
+  trials, missing verification, overload or incomplete evidence hold edits.
+  trial_slots only shows placement. Review plan_edits through the usual
+  confirmation workflow. Never write candidate slots directly.
+- Verify the frozen filters on independent sums. Check each error, the worst
+  local loss, and stability at listening level. Re-measure the combined
+  system and compare level-matched before retaining an edit.

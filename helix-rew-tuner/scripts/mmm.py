@@ -383,6 +383,8 @@ def timing_choices(rows, margin):
 
 
 def align4_cmd(args):
+    import common_eq
+    review = common_eq.evidence(args)
     band = tuple(args.band)
     tau1 = float(args.tau1_ms)
     if not np.isfinite(tau1) or tau1 <= 0:
@@ -494,7 +496,7 @@ def align4_cmd(args):
     trials = [show(max((r for r in rows if r['gain_db']==g), key=lambda r:r['timing_only_db']))
               for g in sorted(set(args.gains_db)) if g != 0]
     ranked = ranked[:5]
-    return {'meta': {'mode': 'flip' if flip else 'solo', 'files': paths, 'band_hz': list(band),
+    return {**({'midbass':review} if review else {}), 'meta': {'mode': 'flip' if flip else 'solo', 'files': paths, 'band_hz': list(band),
                      'tau1_ms': tau1, 'usable_bins': int(np.count_nonzero(sel)),
                      'smoothing_oct': (1.0 / args.smooth) if args.smooth else None,
                      'dsp_rate_hz': args.dsp_rate},

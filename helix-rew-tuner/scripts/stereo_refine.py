@@ -361,6 +361,10 @@ def command(args):
     banks = [[(hz, q, g) for slot, hz, q, g in bank] for bank in entries]
     target = measure.load_target(pipeline.ASSETS_DEFAULT_TARGET if args.target == 'default' else args.target, f)
     limits = [audible.load_limits(p, f)[0] if p else np.full(len(f), 3.) for p in (args.left_limits, args.right_limits)]
+    import common_eq
+    review = common_eq.evidence(args)
+    if review:
+        limits = [common_eq.ceiling(f,cap,review) for cap in limits]
     notes = []
     guards = pipeline.load_guards(args.afpx, notes)
     checks = [pipeline.guard_move_check(guards, [c], f, args.dsp_rate) for c in selected]
@@ -437,6 +441,8 @@ def command(args):
                          'Capture through these exact existing banks; left/right levels and mic coverage must match.',
                          'Unknown capture IDs require operator confirmation of separate full passes.',
                          'Load approved edits through plan/apply, then remeasure left, right and both; confirm mono vocals at matched level.'])
+    if review:
+        result['midbass'] = review
     result['signal_path'] = getattr(args,'signal_path','unknown')
     if result['signal_path']=='unknown':
         result['notes'].append('Verify fixed routing, VCP and inactive adaptive effects before trusting projections.')

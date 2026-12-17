@@ -1,0 +1,139 @@
+"""Common system EQ and integration controls. Synthetic inputs only."""
+from argparse import Namespace
+from pathlib import Path
+import json
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import numpy as np
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'helix-rew-tuner'/'scripts'))
+import afpx
+import audible
+import bassopt
+import common_eq as eq
+import measure
+import mmm
+import tunelib
+from tests.test_mmm_capability import _channel
+
+
+class CommonTests(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+        self.f=measure.common_grid(20,20000,96)
+        self.target=self.path('target.txt',self.f*0)
+        self.peak=tunelib.peaking_db(self.f,100,3,3,96000)
+        self.dip=tunelib.peaking_db(self.f,190,4,-6,96000)
+        self.a=Namespace(sums=[self.path('sum.txt',75+self.peak+self.dip)],
+                         verify_sums=[self.path('check.txt',76+self.peak+self.dip+.02*np.sin(self.f))],
+                         max_bands=2, band=[80,320], windows=[135,165,175,205,215,250],
+                         target=self.target,dsp_rate=96000,signal_path='linear',trial_lift=False,
+                         all_paths=True,afpx=None,channels=None,routing=None,limits=None,out=None)
+
+    def path(self,name,y):
+        p=self.root/name
+        np.savetxt(p,np.c_[self.f,y],header='Format: 65536-point 1/24 octave RTA using Hann window, no smoothing and 32 averages\n* Smoothing: None',comments='* ')
+        return str(p)
+
+    def hardware(self):
+        self.a.channels=[0,1]
+        self.a.afpx=str(self.root/'test.afpx')
+        afpx._encode_unchecked('<ATF>'+_channel([])+_channel([(800,2,-1)])+'</ATF>',self.a.afpx)
+        self.a.routing=str(self.root/'routing.json')
+        Path(self.a.routing).write_text('{"0":[0.25],"1":[0.25]}')
+
+    def test_held_out_does_not_train(self):
+        first=eq.command(self.a)
+        self.assertTrue(first['filters'])
+        self.assertTrue(all(b[2]<0 for b in first['filters']))
+        self.a.verify_sums=[self.path('bad.txt',75-self.peak)]
+        second=eq.command(self.a)
+        self.assertEqual(first['filters'],second['filters'])
+        self.assertIn('verification',second['hold_reasons'])
+
+    def test_trial_lift_cannot_release(self):
+        self.hardware()
+        self.a.trial_lift=True
+        old=Path(self.a.afpx).read_bytes()
+        row=eq.command(self.a)
+        self.assertIn('positive_gain_trial',row['hold_reasons'])
+        self.assertFalse(row['plan_edits'])
+        self.assertEqual(Path(self.a.afpx).read_bytes(),old)
+
+    def test_cut_slots_and_routing(self):
+        self.hardware()
+        self.assertEqual({0,1},{r['channel'] for r in eq.command(self.a)['plan_edits']})
+        Path(self.a.routing).write_text('{"0":[2],"1":[2]}')
+        row=eq.command(self.a)
+        self.assertIn('routing_overload',row['hold_reasons'])
+        self.assertFalse(row['plan_edits'])
+
+    def test_shallow_reference_cannot_lift(self):
+        self.a.sums=[self.path('shallow.txt',75+self.dip*.15)]
+        self.a.trial_lift=True
+        self.assertFalse(eq.command(self.a)['filters'])
+
+    def test_flat_stays_flat(self):
+        self.a.sums=[self.path('flat.txt',self.f*0+75)]
+        self.assertEqual(eq.command(self.a)['status'],'keep_current')
+
+    def test_sweep_phase_veto_before_selection(self):
+        self.a.trial_lift=True
+        with patch.object(measure,'read_export_header',return_value=dict(unsmoothed=True,rew=dict(format=dict(kind='sweep')))), \
+                patch.object(eq,'phase_fields',return_value=[dict(mad_floored=False)]), \
+                patch.object(tunelib,'boost_gate_verdict',return_value={'verdict':'BLOCK'}):
+            r=eq.command(self.a)
+        self.assertGreater(r['search']['phase_gate']['blocked'],0)
+        self.assertTrue(all(b[2]<0 for b in r['filters']))
+
+    def test_repeat_identity(self):
+        self.a.verify_sums=self.a.sums
+        with self.assertRaises(ValueError):
+            eq.command(self.a)
+
+    def test_invalid_route_and_missing_data(self):
+        self.a.signal_path='dynamic'
+        with self.assertRaises(ValueError):
+            eq.command(self.a)
+        self.a.signal_path='linear'
+        p=self.root/'short.txt'
+        np.savetxt(p,np.c_[self.f[:100],self.peak[:100]])
+        self.a.sums=[str(p)]
+        with self.assertRaises(ValueError):
+            eq.command(self.a)
+
+    def test_mixed_captures_stop_both_timing_solvers(self):
+        p=self.root/'spec.json'
+        p.write_text('{"version":1,"midbass":{}}')
+        self.a.midbass_spec=str(p)
+        with patch('audible_study.study', return_value={'evidence':{'midbass':dict(
+                status='hold_mixed_captures',pair={'status':'likely_lr24_change'})}}):
+            for fn in (eq.command,bassopt.bass_optimize_cmd,mmm.align4_cmd):
+                with self.assertRaisesRegex(ValueError,'likely_lr24_change'):
+                    fn(self.a)
+
+    def test_persistent_lift_guard_reaches_fitter(self):
+        p=self.root/'spec.json'
+        rows={key:self.path(key+'.txt',75+self.dip+i*.1) for i,key in enumerate(['raw','xo','eq'])}
+        p.write_text(json.dumps(dict(version=1,midbass=dict(
+            bands=[[135,165],[175,205],[215,250]],stages=rows))))
+        self.a.midbass_spec=str(p)
+        kw,report=audible.fitting_evidence(self.a,self.f,{})
+        self.assertIn('persistent_dip',report['midbass']['block_lift'])
+        self.assertEqual(0,kw['boost_ceiling_db'][np.argmin(abs(self.f-190))])
+        self.a.trial_lift=True
+        self.assertTrue(all(x[2]<0 for x in eq.command(self.a)['filters']))
+        self.a.out=rows['raw']
+        with self.assertRaises(ValueError):
+            eq.command(self.a)
+
+    def test_existing_measured_ceiling_survives(self):
+        cap=np.ones_like(self.f)*.2
+        result=eq.ceiling(self.f,cap,dict(block_lift=['excess_delay'],band=[180,200]))
+        self.assertTrue(np.all(result<=cap))
+        self.assertEqual(0.,min(result))
+        self.assertEqual(.2,min(cap))
