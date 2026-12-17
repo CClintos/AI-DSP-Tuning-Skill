@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-The current version is (currently `1.44.0`).
+The skill is currently on version 1.44.0 (currently `1.44.0`).
 
 ## How it helps
 
@@ -10,15 +10,15 @@ Your car, speakers, listening position and musical preferences all affect the re
 
 It can help you improve the overall balance, investigate bass that sounds weak or uneven, check the left and right sides, and work towards a more centred soundstage. It can also examine an existing tune, suggest practical changes and compare fresh measurements after you try them.
 
-## What makes it different
+## Why use this instead of auto EQ alone?
 
 Many automatic EQ tools focus on bringing a measured curve closer to a target. That can be useful, but a better-looking graph alone doesn't guarantee better sound.
 
-This skill combines measurement analysis and DSP calculations with the reasoning of the AI model you choose. The assistant can take account of your car, equipment, current tune, listening notes and goals. It can explain the trade-offs, compare options and ask for another measurement when the evidence is unclear.
+Auto EQ can be a useful starting point. This skill goes further by combining measurement analysis and DSP calculations with the reasoning of the AI model you choose. The assistant can consider your car, equipment, speaker locations, current tune, listening notes and goals together. It can explain what it recommends, compare options, and ask for another measurement when the evidence is unclear.
 
-For example, a dip in the bass could be a response that EQ can improve or a cancellation between speakers. The skill can compare left, right and combined measurements before suggesting a change. It also looks at nearby frequencies so that fixing one area doesn't unnecessarily worsen another.
+For example, a dip in the bass might be improved with EQ, or it might be caused by speakers cancelling each other. The skill can compare left, right and combined measurements to help investigate before suggesting a boost. It also checks nearby frequencies, so improving one area doesn't unnecessarily worsen another.
 
-A capable frontier model can help make sense of the wider picture and adapt the workflow to your system. Its conclusions depend on the measurements and model used. Suggested changes still need listening and remeasurement.
+A capable frontier model can use your context to adapt the workflow and explain its decisions in conversation. Results depend on the model, the information you provide and the measurements available. A good score or graph cannot guarantee better sound. Listen and remeasure after changes.
 
 ## Moving microphone measurements
 
@@ -45,6 +45,8 @@ You can also download [helix-rew-tuner.skill](helix-rew-tuner.skill) for Claude.
 - REW measurements as an `.mdat` session or text exports, along with how and where they were taken.
 - A target curve, if you have one. A default is included.
 - What you listen to, what you like about the sound and what you want to improve.
+
+For MMM, mention which files are left, right and both playing, whether they are separate repeat passes, and whether the tune or measurement settings changed between them. The assistant can then judge which captures can be compared.
 
 The more relevant detail you can share, the more context the AI has when interpreting measurements and comparing tuning options. You don't need to know everything to get started. The assistant can help identify useful missing information or plan a measurement session.
 
