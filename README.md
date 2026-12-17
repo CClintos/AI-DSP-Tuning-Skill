@@ -38,12 +38,15 @@ You can also download [helix-rew-tuner.skill](helix-rew-tuner.skill) for Claude.
 
 ## What to give it
 
-- Your current DSP tune and DSP model, if available.
-- REW measurements as an `.mdat` session or text exports.
+- Your car's make, model and year, plus the listening seat you want to tune for.
+- Your audio equipment, including the DSP, amplifiers, speakers, subwoofer and source unit.
+- Where the speakers and subwoofer are installed and which DSP channels drive them. Photos or a simple description can help.
+- Your current DSP tune file and any relevant details about the setup, such as active or passive crossovers, sound treatment and amplifier settings.
+- REW measurements as an `.mdat` session or text exports, along with how and where they were taken.
 - A target curve, if you have one. A default is included.
-- What you like about the sound and what you want to improve.
+- What you listen to, what you like about the sound and what you want to improve.
 
-You can start with measurements alone, or ask the assistant to help plan a measurement session.
+The more relevant detail you can share, the more context the AI has when interpreting measurements and comparing tuning options. You don't need to know everything to get started. The assistant can help identify useful missing information or plan a measurement session.
 
 ## Supported DSP files
 
