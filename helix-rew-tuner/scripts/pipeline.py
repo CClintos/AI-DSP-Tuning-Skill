@@ -3727,6 +3727,8 @@ def build_parser():
     ce.add_argument('--windows', nargs=6, type=float, default=[135,165,175,205,215,250])
     ce.add_argument('--max-bands', type=int, choices=[1,2,3], default=2)
     ce.add_argument('--trial-lift', action='store_true', help='test a shared lift up to 1.5 dB, never release it')
+    ce.add_argument('--trial-max-db', type=float, choices=[1.5,2.,2.5,3.], default=1.5,
+                    help='optional sweep-only ceiling for screened trials, never for plan edits')
     ce.add_argument('--all-paths', action='store_true', help='confirm all contributors selected exactly once')
     ce.add_argument('--signal-path', choices=['linear','unknown','dynamic'], default='unknown')
     ce.add_argument('--afpx')

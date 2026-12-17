@@ -76,6 +76,7 @@ def metrics(f, dev, live, masks, delta):
         return float(tunelib.audibility_score(f,row,band,lens=lens) -
                      tunelib.audibility_score(f,row+delta,band,lens=lens))
     return dict(before_db=before.tolist(), after_db=after.tolist(),
+                dense_loss_db=dense_losses(f,dev,delta[None,:])[:,0].tolist(),
                 erb_gain_db=[hearing(row,'erb') for row in dev],
                 resolution_gain_db=[hearing(row,'resolution') for row in dev],
                 improvement_db=(before-after).tolist(), worst_window_loss_db=loss.tolist(),
@@ -154,6 +155,117 @@ def phase_fields(paths, f):
     return fields
 
 
+def dense_losses(f, dev, changes):
+    """Worst quarter-octave RMS increase over every contiguous starting bin."""
+    width = max(1,round(.25/np.log2(f[1]/f[0])))
+    if width > len(f):
+        raise ValueError('insufficient coverage for a quarter-octave check')
+    def windows(x):
+        sums = np.pad(np.cumsum(x*x, axis=1),((0,0),(1,0)))
+        return np.sqrt(np.maximum(0.,sums[:,width:]-sums[:,:-width])/width)
+    return np.array([np.max(windows(changes+row)-windows(row[None,:]),axis=1) for row in dev])
+
+
+def _batch_gains(f, live, dev, deltas):
+    """Exact on the contiguous log grid used by common-eq. RMS per run and candidate."""
+    axis = f[live]
+    values = np.vstack([dev[:,live], deltas[:,live]])
+    weights = tunelib.audibility_weight(axis)
+    gains = []
+    for lens in (None, 'erb', 'resolution'):
+        if lens is None:
+            y = values
+        else:
+            # Same box boundaries and masked edges as tunelib.lens_smooth.
+            ratio = 1 + .5*tunelib.erb_hz(axis)/axis
+            if lens == 'resolution':
+                ratio = np.minimum(ratio, 2**(tunelib.RESOLUTION_OCT/2))
+            half = np.maximum(1, np.round(np.log(ratio)/np.log(axis[1]/axis[0])).astype(int))
+            idx = np.arange(len(axis))
+            lo = np.maximum(0,idx-half)
+            hi = np.minimum(len(axis),idx+half+1)
+            sums = np.pad(np.cumsum(values,axis=1),((0,0),(1,0)))
+            y = (sums[:,hi]-sums[:,lo])/(hi-lo)
+            y *= weights/np.sqrt(np.mean(weights**2))
+        transfers = y[len(dev):]
+        gains.append(np.array([np.mean(row**2)**.5-np.sqrt(np.mean((transfers+row)**2,axis=1))
+                               for row in y[:len(dev)]]))
+    return np.array(gains)
+
+
+def _objective(gains):
+    return np.min(.25*gains[0]+.5*gains[1]+.25*gains[2],axis=0)
+
+
+def polish(f, dev, live, masks, fs, selected, delta, result, check, cap, q_max, max_lift):
+    """Revisit each bell with the rest of the fitted bank in place. No verification input."""
+    bank = list(selected)
+    base = _batch_gains(f,live,dev,delta[None,:])
+    score = float(_objective(base)[0])
+    audit = dict(seed=list(bank), seed_score_db=score, evaluated=0, moves=[])
+    result['hearing_search'] = audit
+    for index, (centre, _, gain) in enumerate(selected):
+        rest = bank[:index]+bank[index+1:]
+        fixed = tunelib.cascade_db(f,rest,fs=fs)
+        limit = max_lift if gain>0 else 2.5
+        q_limit = 8 if gain>0 and max_lift>1.5 else q_max
+        candidates = []
+        for hz in sorted(set(np.round(centre*2**(np.arange(-6,7)/72.),1))):
+            if not f[live][0]<=hz<=f[live][-1] or any(abs(np.log2(hz/x[0]))<=.25 for x in rest):
+                continue
+            region = (f>=hz/2**.08)&(f<=hz*2**.08)
+            residual = np.mean(dev[:,region],axis=1)
+            if gain>0 and (max(residual)>=-1 or not f[masks[1]][0]<=hz<=f[masks[1]][-1]):
+                continue
+            if gain<0 and min(residual)<=.5:
+                continue
+            for q in np.arange(1.5,q_limit+.01,.5):
+                for g in np.arange(.5,limit+.01,.25):
+                    candidates.append((float(hz),float(q),float(np.sign(gain)*g)))
+        if not candidates:
+            continue
+        all_d = np.stack([fixed+tunelib.peaking_db(f,*b,fs=fs) for b in candidates])
+        audit['evaluated'] += len(candidates)
+        ok = (np.max(all_d-cap,axis=1)<=1e-6)&(np.abs(np.mean(all_d[:,live],axis=1))<=.5)
+        # Reserve part of the 0.35 dB verification allowance on every
+        # replacement. Never spend it all on the training position.
+        loss_limit = min(.275, max(result['fit']['worst_window_loss_db'])+.05)
+        for c in np.geomspace(f[0]*2**.125, f[-1]/2**.125, 24):
+            window = (f>=c/2**.125)&(f<=c*2**.125)
+            for row in dev[:,window]:
+                loss = np.sqrt(np.mean((all_d[:,window]+row)**2,axis=1))-np.mean(row**2)**.5
+                ok &= loss <= loss_limit
+        # A peak can fall between the 24 legacy windows. Leave 0.05 dB
+        # verification reserve for replacements on the denser scan.
+        idx = np.flatnonzero(ok)
+        if len(idx):
+            idx = idx[np.max(dense_losses(f,dev,all_d[idx]),axis=0) <= .30]
+        if not len(idx):
+            continue
+        gains = _batch_gains(f,live,dev,all_d[idx])
+        scores = _objective(gains)
+        # Retain both original lenses and the raw fit within a numerical tie on every run.
+        valid = np.all(gains >= np.maximum(base-.02,-.02),axis=(0,1))
+        for i in np.argsort(-scores,kind='stable'):
+            if scores[i] < score+.01:
+                break
+            if not valid[i]:
+                continue
+            b = candidates[idx[i]]
+            if check(b):
+                continue
+            change = all_d[idx[i]]
+            stats = metrics(f,dev,live,masks,change)
+            if min(stats['depth_after_db'])<-.5 and max(change[masks[1]])>.1:
+                continue
+            bank[index],delta,score = b,change,float(scores[i])
+            audit['moves'].append(dict(index=index,filter=b,score_db=score))
+            result['fit'] = stats
+            break
+    audit['score_db'] = score
+    return bank,delta,result
+
+
 def command(args):
     import pipeline
     if args.signal_path == 'dynamic':
@@ -186,7 +298,11 @@ def command(args):
     target = measure.load_target(pipeline.ASSETS_DEFAULT_TARGET if args.target=='default' else args.target,
                                  local,required_band=(local[0],local[-1]))
     dev = traces(args.sums,local,target,live)
-    cap = np.full(len(f),1.5)
+    requested = getattr(args,'trial_max_db',1.5)
+    if requested not in (1.5,2.,2.5,3.) or (requested>1.5 and not args.trial_lift):
+        raise ValueError('expanded trial requires --trial-lift and a supported ceiling')
+    max_lift = requested if kinds=={'sweep'} and all(h['unsmoothed'] is True for h in headers[:len(args.sums)]) else 1.5
+    cap = np.full(len(f),max_lift)
     if args.limits:
         cap = np.minimum(cap,audible.load_limits(args.limits,f)[0])
     cap = ceiling(f,cap,review)
@@ -237,10 +353,31 @@ def command(args):
                     return True
                 return vehicle_check(band)
     selected,delta,result = search(local,dev,live,masks,fs,count,allow,check,cap[region],q_max)
+    def screen(band):
+        if check(band):
+            return True
+        if band[2]>1.5 or (band[2]>0 and band[1]>q_max):
+            if phase['status']!='screened':
+                return True
+            for field in fields:
+                verdict = tunelib.boost_gate_verdict(field,band[0],band[1],fs=fs)
+                width = np.arcsinh(.5/band[1])
+                active = np.abs(np.log(field['g']/band[0])) <= width
+                if (not np.any(active) or not np.all(field['trust_mask'][active]) or
+                        verdict['verdict']!='ALLOW' or verdict.get('low_confidence') or field.get('mad_floored')):
+                    return True
+        return False
+    selected,delta,result = polish(local,dev,live,masks,fs,selected,delta,result,screen,
+                                   cap[region],q_max,max_lift)
+    result['trial_ceiling_db'] = max_lift if allow else 0.
+    expanded = any(g>1.5 or (g>0 and q>q_max) for _,q,g in selected)
+    result['extended_trial'] = expanded
     if phase['status']=='screened':
         phase['fit'] = [tunelib.gate_boost_bands(field,selected,fs=fs)[1]['worst'] for field in fields]
     result['phase_gate'] = phase
     held = []
+    if max(result['fit']['dense_loss_db']) > .35:
+        held.append('local_loss')
     if any(h['unsmoothed'] is not True for h in headers):
         held.append('unverified_smoothing')
     if count == 0:
@@ -251,12 +388,16 @@ def command(args):
         result['verification'] = assessment
         if min(assessment['erb_gain_db']+assessment['resolution_gain_db']) < -.02:
             held.append('audibility_proxy_regression')
+        if max(assessment['dense_loss_db'])>.35:
+            held.append('verification_local_loss')
         if min(assessment['improvement_db'])<.1 or max(assessment['worst_window_loss_db'])>.35:
             held.append('verification')
         if any(g>0 for _,_,g in selected) and min(assessment['depth_before_db']) < 2:
             held.append('shallow_verification')
     else:
         held.append('no_verification')
+    if expanded:
+        held.append('extended_sweep_trial')
     if any(g>0 for _,_,g in selected):
         held.append('positive_gain_trial')
         if args.verify_sums and 'sweep' in kinds:
@@ -264,6 +405,8 @@ def command(args):
                 tests = phase_fields(args.verify_sums,f)
                 phase['verification'] = [tunelib.gate_boost_bands(field,selected,fs=fs)[1]['worst']
                                          for field in tests]
+                if expanded and any(v!='ALLOW' for v in phase['verification']):
+                    held.append('extended_phase_warning')
                 if 'BLOCK' in phase['verification']:
                     held.append('verification_phase_block')
             except ValueError:

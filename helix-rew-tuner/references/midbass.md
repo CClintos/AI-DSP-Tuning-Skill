@@ -117,3 +117,33 @@ cannot prove independence. Never combine unrelated sessions.
 - Verify the frozen filters on independent sums. Check each error, the worst
   local loss, and stability at listening level. Re-measure the combined
   system and compare level-matched before retaining an edit.
+
+## Comparing hearing-weighted candidates in 1.43
+
+Use the same common-eq command. Cuts remain the default. The 1.42 search
+runs first. See search.hearing_search.seed and moves for changes made by
+1.43. The second pass revisits each selected bell once, in order, with
+the other bells in place. Frequency moves up to 1/12 octave either way.
+The objective is the worst fit capture's reduction in a blend of ERB
+(50%), finer resolution (25%) and unsmoothed (25%) target RMS. These
+engineering weights are provisional. Compare each metric individually.
+The three correlated scores do not constitute independent listening tests.
+
+Changes must improve the blend by 0.01 dB, with at most 0.02 dB loss
+relative to the seed on each metric per fit capture. Quarter-octave
+losses are checked at both the legacy 24 positions and every log-grid
+offset (dense_loss_db). Replacements reserve margin on the fit data
+(0.275 dB on the legacy grid, within 0.05 dB of the incumbent, 0.30 dB
+on the dense grid). A loss above 0.35 dB holds a result on either scan.
+The reported steps belong to the initial search. Use filters for the
+final candidates. Review verification separately, never fit on its scores.
+
+The default --trial-lift ceiling stays 1.5 dB. Only when explicitly
+testing unsmoothed system sweeps, add --trial-max-db 2, 2.5 or 3 to
+explore narrower positive bells up to Q8 within that ceiling. Changes
+above 1.5 dB or Q5 require a trusted phase band and an ALLOW verdict
+without low-confidence flags on each fitting sweep. A missing objection
+cannot rule out cancellation. The extended trial always has empty
+plan_edits. No extension applies to RTA or moving-mic measurements.
+The operator must check that paths are common and linear, verify clean
+headroom, and test independent repeats at matched listening level.

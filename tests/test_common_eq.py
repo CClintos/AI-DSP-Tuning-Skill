@@ -90,6 +90,70 @@ class CommonTests(unittest.TestCase):
         self.assertGreater(r['search']['phase_gate']['blocked'],0)
         self.assertTrue(all(b[2]<0 for b in r['filters']))
 
+    def test_dense_scan_covers_every_offset(self):
+        f=self.f[(self.f>=60)&(self.f<=430)]
+        rng=np.random.default_rng(143)
+        dev=rng.normal(size=(2,len(f)))
+        changes=rng.normal(size=(4,len(f)))
+        def rms(x): return np.sqrt(np.mean(x*x))
+        expected=[[max(rms((y+d)[i:i+24])-rms(y[i:i+24])
+                       for i in range(len(f)-23)) for d in changes] for y in dev]
+        np.testing.assert_allclose(eq.dense_losses(f,dev,changes),expected,atol=1e-10)
+
+    def test_hearing_batch_matches_independent_scorecard(self):
+        f=self.f[(self.f>=60)&(self.f<=430)]
+        live=(f>=80)&(f<=320)
+        masks=[(f>=a)&(f<=b) for a,b in [(135,165),(175,205),(215,250)]]
+        rng=np.random.default_rng(143)
+        dev=rng.normal(size=(3,len(f)))
+        changes=rng.normal(size=(6,len(f)))
+        scores=eq._batch_gains(f,live,dev,changes)
+        for i,d in enumerate(changes):
+            expected=eq.metrics(f,dev,live,masks,d)
+            for j,key in enumerate(['improvement_db','erb_gain_db','resolution_gain_db']):
+                np.testing.assert_allclose(scores[j,:,i],expected[key],atol=1e-10)
+
+    def test_extended_needs_lift_flag(self):
+        self.a.trial_max_db=3
+        with self.assertRaises(ValueError):
+            eq.command(self.a)
+
+    def test_mmm_stays_limited(self):
+        self.a.trial_lift=True
+        self.a.trial_max_db=3
+        report=eq.command(self.a)
+        self.assertEqual(1.5,report['search']['trial_ceiling_db'])
+        self.assertFalse(report['search']['extended_trial'])
+        self.assertTrue(all(g<=1.5 and q<=4 for _,q,g in report['filters']))
+
+    def test_extended_sweep_is_trial_and_holdout_does_not_change_selection(self):
+        self.hardware()
+        self.a.trial_lift=True
+        self.a.trial_max_db=3
+        field=dict(mad_floored=False,g=self.f,trust_mask=self.f>0)
+        with patch.object(measure,'read_export_header',return_value=dict(unsmoothed=True,rew=dict(format=dict(kind='sweep')))), \
+                patch.object(eq,'phase_fields',return_value=[field]), \
+                patch.object(tunelib,'boost_gate_verdict',return_value={'verdict':'ALLOW'}):
+            first=eq.command(self.a)
+            self.assertTrue(first['search']['extended_trial'])
+            self.assertIn('extended_sweep_trial',first['hold_reasons'])
+            self.assertFalse(first['plan_edits'])
+            self.a.verify_sums=[self.path('opposite.txt',75-self.dip-self.peak)]
+            second=eq.command(self.a)
+            self.assertEqual(first['filters'],second['filters'])
+            self.assertIn('verification',second['hold_reasons'])
+            field['trust_mask']=self.f<100
+            self.assertFalse(eq.command(self.a)['search']['extended_trial'])
+
+    def test_warning_never_qualifies_for_expanded_search(self):
+        self.a.trial_lift=True
+        self.a.trial_max_db=3
+        field=dict(mad_floored=False,g=self.f,trust_mask=self.f>0)
+        with patch.object(measure,'read_export_header',return_value=dict(unsmoothed=True,rew=dict(format=dict(kind='sweep')))), \
+                patch.object(eq,'phase_fields',return_value=[field]), \
+                patch.object(tunelib,'boost_gate_verdict',return_value={'verdict':'WARN'}):
+            self.assertFalse(eq.command(self.a)['search']['extended_trial'])
+
     def test_repeat_identity(self):
         self.a.verify_sums=self.a.sums
         with self.assertRaises(ValueError):
