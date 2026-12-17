@@ -41,6 +41,92 @@ def regions(freqs, support):
         yield name, lo, hi, sel, covered
 
 
+def shape_score(f, dev, live):
+    """Level-invariant tonal error on one supported log grid."""
+    return tunelib.perceptual_score(f, dev-np.mean(dev[live]), band=(20,16000), mask=live)['total']
+
+
+def repeat_review(f, deviations, delta, support):
+    """Keep each independent pass visible. Never call this a confidence interval."""
+    live = support & (f>=20) & (f<=16000)
+    changes = [round(shape_score(f,d+delta,live)-shape_score(f,d,live),5) for d in deviations]
+    return dict(shape_changes=changes, common_shift_db=round(float(np.mean(delta[live])),5),
+                worst_change=max(changes), status='single' if len(changes)==1 else
+                'conflict' if min(changes)<-.05 and max(changes)>.05 else 'consistent')
+
+
+def refinement_rank(f, deviations, support, anchored_score):
+    """Rank shape after all fixed-reference gates, with no unsupported trim reward."""
+    live = support & (f>=20) & (f<=16000)
+    base = [shape_score(f,d,live) for d in deviations]
+    def rank(delta):
+        if anchored_score(delta) is None:
+            return None
+        changes = [shape_score(f,d+delta,live)-b for d,b in zip(deviations,base)]
+        if max(changes) > .05:
+            return None
+        # Worst pass, then a penalty for shifting the original level outside
+        # the half-dB allowance. The actual level stays in all safety checks.
+        return max(changes)+max(0.,abs(float(np.mean(delta[live])))-.5)
+    rank.relative_to_original = True
+    return rank
+
+
+def select_refinement(f, devs, bank, band, *, judge_mask, finalist_score, **kwargs):
+    """Keep the anchored search as a challenger. Never train on verification data."""
+    options = []
+    live = judge_mask & (f>=20) & (f<=16000)
+    fs = kwargs['fs']
+    old = tunelib.cascade_db(f,bank,fs=fs)
+    def errors(delta):
+        return np.array([np.std(tunelib.masked_resolution_smooth(f,d+delta,live)[live])
+                         for d in devs])
+    baseline = errors(0.)
+    review = []
+    def fine_rank(delta):
+        if finalist_score(delta) is None:
+            return None
+        return float(max(errors(delta)-baseline))
+    fine_rank.relative_to_original = True
+    limit = max(3.,float(np.max(old)))
+    for name, fn in [('anchored', finalist_score),
+                     ('shape', refinement_rank(f,devs,live,finalist_score)),
+                     ('fine', fine_rank), ('limited', fine_rank)]:
+        settings = kwargs
+        if name=='limited':
+            # If all candidates exceed the modeled bank ceiling, search
+            # inside it before giving up. Never override a measured limit.
+            if options or kwargs.get('boost_ceiling_db') is not None or not any(
+                    row['peak_bank_db']>limit+1e-8 for row in review):
+                continue
+            settings = dict(kwargs,boost_ceiling_db=limit-old)
+        fit = tunelib.refine_bank(f,devs,bank,band,finalist_score=fn,**settings)
+        delta = tunelib.cascade_db(f,fit['bank'],fs=fs)-old
+        change = errors(delta)-baseline
+        reduction = len(fit['bank']) < len(bank)
+        # Never select a broadband cut purely for asymmetric-score credit.
+        ok = (float(max(change)) <= (.02 if reduction else 0.) and
+              (reduction or min(change)<-1e-6) and
+              (kwargs.get('boost_ceiling_db') is not None or
+               np.max(old+delta)<=limit+1e-8))
+        review.append(dict(search=name, change_db=change.tolist(), eligible=bool(ok),
+                           peak_transfer_db=float(max(delta)),peak_bank_db=float(max(old+delta))))
+        if ok:
+            options.append(((float(max(change)),len(fit['bank']),len(fit['edits'])),name,fit))
+    if options:
+        best = min(options,key=lambda item:item[0])
+        # Preserve a proven incumbent inside a small numerical tie. On one
+        # capture only, a different shape preference is exploratory.
+        if options[0][1]=='anchored' and options[0][0][0]-best[0][0] <= .05:
+            best = options[0]
+        _,name,fit = best
+    else:
+        name = 'keep_current'
+        fit = dict(fit,bank=[list(b) for b in bank],final=fit['baseline'],edits=[],unchanged=True)
+    fit['selection'] = dict(winner=name, comparisons=review)
+    return fit
+
+
 def scorecard(freqs, before_dev, after_dev, support, tolerance_db=0.5):
     """One anchor, separate tonal/peak scores and a per-band regression veto.
 
@@ -103,6 +189,11 @@ def scorecard(freqs, before_dev, after_dev, support, tolerance_db=0.5):
         out['lens_conflict'] = ('the timbre (ERB) view improved but the 1/6-octave view got worse '
                                 'in %s: look there for a new narrow peak or an over-filled dip '
                                 'before keeping this' % ', '.join(worse))
+    shape = repeat_review(f, [before], after-before, live)
+    out['shape_review'] = shape
+    if verdict == 'improved' and np.ptp((after-before)[live]) < 1e-7:
+        out['verdict'] = 'tie'
+        out['tie_action'] = 'Level only. Review gain separately from tonal shape.'
     return out
 
 

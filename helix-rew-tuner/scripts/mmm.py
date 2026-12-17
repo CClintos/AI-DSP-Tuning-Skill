@@ -308,7 +308,7 @@ def predict_power(freqs, pa, pb, c, delay_ms=0.0, invert=False, gain_db=0.0):
 
 
 def alignment_table(freqs, pa, pb, c, band, valid, current_db, delays_ms, gains_db=(0.0,),
-                    try_invert=True):
+                    try_invert=True, target_db=None, reliability=None):
     """Every candidate's predicted band-mean level change against the current
     capture (dB, positive = more summation), and its worst bin."""
     sel = (freqs >= band[0]) & (freqs <= band[1]) & valid
@@ -332,18 +332,40 @@ def alignment_table(freqs, pa, pb, c, band, valid, current_db, delays_ms, gains_
         levels = (cs[ends]-cs[starts])/(ends-starts)
         j = levels.argmin()
         return float(levels[j]), [float(axis[starts[j]]), float(axis[ends[j]-1])]
+    weights = np.ones_like(axis) if reliability is None else reliability[sel]
+    def rms(x):
+        return float(np.sqrt(np.average(x*x,weights=weights)))
+    model = _db(predict_power(freqs,pa,pb,c)[sel])
+    if target_db is not None:
+        base = current_db[sel]-target_db[sel]
+        independent = _db((pa+pb)[sel])
     for g in dict.fromkeys([0., *gains_db]):
         reference = _db(predict_power(freqs, pa, pb, c, 0., False, g)[sel])
         for inv in ((False, True) if try_invert else (False,)):
             for d in dict.fromkeys([0., *(round(float(x),3) for x in delays_ms)]):
                 p = predict_power(freqs, pa, pb, c, d, inv, g)
                 timing = _db(p[sel]) - reference
-                change = _db(p[sel]) - current_db[sel]
+                change = _db(p[sel]) - model
                 loss, span = trough(timing)
-                rows.append(dict(delay_ms=d, invert=inv, gain_db=float(g),
+                result = dict(conditioned_db=float(np.average(timing,weights=weights)))
+                if target_db is not None:
+                    # Positive is an improvement, irrespective of loss or gain.
+                    projected = current_db[sel]+change
+                    benefit = abs(base)-abs(projected-target_db[sel])
+                    cancellation = (np.maximum(independent-current_db[sel],0) -
+                                    np.maximum(independent-projected,0))
+                    cancel_loss,_ = trough(cancellation)
+                    # A timing edit must recover output somewhere. A uniform
+                    # excess calls for level correction, never deliberate cancellation.
+                    recovery,_ = trough(-timing)
+                    local, where = trough(benefit)
+                    result.update(target_improvement_db=rms(base)-rms(projected-target_db[sel]),
+                                  cancellation_loss_db=-cancel_loss, recovery_db=-recovery,
+                                  worst_target_window_db=local,target_window_hz=where)
+                rows.append(dict(**result,delay_ms=d, invert=inv, gain_db=float(g),
                                  mean_change_db=float(np.mean(change)),
                                  timing_only_db=float(np.mean(timing)),
-                                 gain_only_db=float(np.mean(reference-current_db[sel])),
+                                 gain_only_db=float(np.mean(reference-model)),
                                  worst_window_db=loss, worst_window_hz=span,
                                  worst_bin_change_db=float(np.min(change))))
     return rows, sel
@@ -351,14 +373,19 @@ def alignment_table(freqs, pa, pb, c, band, valid, current_db, delays_ms, gains_
 
 def timing_choices(rows, margin):
     # Only a fixed-level trial can recommend a timing change.
+    if 'target_improvement_db' in rows[0]:
+        choices = [r for r in rows if r['gain_db']==0 and r['worst_target_window_db']>=-margin
+                   and r['cancellation_loss_db']<=margin
+                   and (r['recovery_db']>=margin or (r['delay_ms']==0 and not r['invert']))]
+        return sorted(choices,key=lambda r:(-r['target_improvement_db'],abs(r['delay_ms']),r['invert']))
     choices = [r for r in rows if r['gain_db']==0 and r['worst_window_db'] >= -margin]
-    return sorted(choices, key=lambda r: (-r['timing_only_db'], abs(r['delay_ms']), r['invert']))
+    return sorted(choices, key=lambda r: (-r.get('conditioned_db',r['timing_only_db']), abs(r['delay_ms']), r['invert']))
 
 
 def align4_cmd(args):
     band = tuple(args.band)
     tau1 = float(args.tau1_ms)
-    if tau1 <= 0:
+    if not np.isfinite(tau1) or tau1 <= 0:
         raise ValueError('--tau1-ms must be the positive extra delay added to B for the delayed capture')
     centre = math.sqrt(band[0] * band[1])
     quarter = 1e3 / (4 * centre)
@@ -372,6 +399,10 @@ def align4_cmd(args):
     if any(p is None for p in paths):
         raise ValueError('give either --a --b --together --together-delayed, or --sum --diff '
                          '--sum-delayed --diff-delayed')
+    stereo_pan.distinct(paths)
+    unknown = measure.matched_power_headers([measure.read_export_header(p) for p in paths])
+    if unknown:
+        notes.append('Confirm missing metadata: '+', '.join(unknown))
     loaded = [_load(p) for p in paths]
     live = np.logical_and.reduce([s for _d, s in loaded])
     powers = [_smooth_power(GRID, _p(d), args.smooth) for d, _s in loaded]
@@ -387,20 +418,45 @@ def align4_cmd(args):
         c, valid = cross_spectrum(GRID, pa, pb, pab, pab1, tau1)
         current = _db(pab)
     valid &= live
+    target = getattr(args,'target',None)
+    offset = getattr(args,'target_offset_db',None)
+    if (target is None) != (offset is None) or (offset is not None and not np.isfinite(offset)):
+        raise ValueError('supply both --target and a finite independent --target-offset-db')
+    if target is not None:
+        import pipeline
+        target = measure.load_target(pipeline.ASSETS_DEFAULT_TARGET if target=='default' else target,GRID,required_band=band)+offset
+    reliability = np.sin(2*np.pi*GRID*tau1/1000)**2
+    inside = (GRID>=band[0]) & (GRID<=band[1])
+    missing = int(np.count_nonzero(inside & ~valid))
+    if missing:
+        notes.append('Incomplete timing support. Repeat with matched coverage and tau near %.3f ms.' % quarter)
+    if not np.isfinite([args.noise_db,args.step_ms,*args.gains_db]).all() or args.noise_db<0 or args.step_ms<=0:
+        raise ValueError('need finite gain, nonnegative noise and a positive step')
     span = args.max_delay_ms if args.max_delay_ms else min(10.0, 500.0 / band[0])
     delays = np.arange(-span, span + 1e-9, args.step_ms)
     rows, sel = alignment_table(GRID, pa, pb, c, band, valid, current, delays,
-                                args.gains_db, not args.no_invert)
+                                args.gains_db, not args.no_invert, target, reliability)
     need = max(0.5, 2.0 * args.noise_db)
+    checks = ([(0,False,powers[0]),(0,True,powers[1]),(tau1,False,powers[2]),(tau1,True,powers[3])]
+              if flip else [(0,False,pab),(tau1,False,pab1)])
+    errors = [float(np.sqrt(np.mean((_db(predict_power(GRID,pa,pb,c,d,inv)[sel])-
+                                     _db(observed[sel]))**2))) for d,inv,observed in checks]
     ranked = timing_choices(rows, need)
     best = ranked[0]
     raw = max((r for r in rows if r['gain_db']==0), key=lambda r:r['timing_only_db'])
-    if raw['worst_window_db'] < -need:
+    if target is None and raw['worst_window_db'] < -need:
         notes.append('Highest mean timing gain risks a local loss. Inspect excluded_mean_winner against the target.')
     keep = next(r for r in rows if r['delay_ms'] == 0.0 and not r['invert'] and r['gain_db'] == 0.0)
     coh = float(np.median((np.abs(c) / np.sqrt(np.maximum(pa * pb, 1e-30)))[sel]))
-    gain = best['timing_only_db']
-    if gain < need:
+    gain = best.get('target_improvement_db',best['conditioned_db'])
+    if max(errors)>need:
+        verdict,advice = 'hold_for_review','Power model cannot reproduce the captures. Check level, routing and mic path.'
+    elif missing:
+        verdict,advice = 'hold_for_review','Missing or ill-conditioned bins. Re-capture before a timing decision.'
+    elif target is not None:
+        verdict = 'candidate' if gain >= need else 'keep_current'
+        advice = ('Condition-weighted target RMS reduction %.2f dB. Verify with matched repeated sums.' % gain)
+    elif gain < need:
         verdict = 'keep_current'
         advice = ('the best candidate gains %.2f dB, below what one re-capture can confirm (%.2f dB): '
                   'keep the current setting' % (gain, need))
@@ -410,6 +466,9 @@ def align4_cmd(args):
                   'capture of the candidate against a repeat of the current setting (pipeline.py '
                   'mmm-compare --repeat ...) before planning it as a phase-only edit'
                   % (gain, band[0], band[1]))
+    if verdict=='hold_for_review':
+        best = keep
+        ranked = [keep]
     if coh < 0.5:
         notes.append('head-area coherence %.2f: the parts barely interact here, so alignment is an '
                      'imaging decision more than a tonal one' % coh)
@@ -426,6 +485,9 @@ def align4_cmd(args):
                'how': ('no delay change' if d == 0 else
                        'add %.3f ms to B (or remove it from A)' % d if d > 0 else
                        'add %.3f ms to A (or remove it from B)' % -d)}
+        out['conditioned_db'] = round(r['conditioned_db'],3)
+        if target is not None:
+            out.update({k:r[k] for k in ('target_improvement_db','worst_target_window_db','target_window_hz','cancellation_loss_db')})
         if args.dsp_rate:
             out['delay_change_samples'] = round(tunelib.ms_to_samples(abs(d), args.dsp_rate))
         return out
@@ -439,7 +501,9 @@ def align4_cmd(args):
             'head_area_coherence': round(coh, 2),
             'swing_db': round(raw['mean_change_db'] - min(r['mean_change_db'] for r in rows if not r['gain_db']), 2),
             'gain_trials_advisory': trials,
-            'excluded_mean_winner': show(raw) if raw['worst_window_db'] < -need else None,
+            'objective': 'anchored_target' if target is not None else 'conditioned_summation',
+            'reconstruction_rms_db': errors, 'excluded_bins': missing, 'quarter_delay_ms': quarter,
+            'excluded_mean_winner': show(raw) if raw.get('worst_target_window_db',raw['worst_window_db']) < -need else None,
             'verdict': verdict, 'advice': advice, 'best': show(best), 'top': [show(r) for r in ranked],
             'notes': notes + ['a PREDICTION from magnitude averages: nothing is written; a delay goes '
                               'through plan/apply only after you see it in ms and samples at your '
@@ -1210,6 +1274,16 @@ def prefs_cmd(args):
                             'extend_test' if low < min(tested) or high > max(tested)
                             or not min(tested) <= result['preferred_db'] <= max(tested) else
                             'within_tested_range')
+    # Sensitivity to a single listening block. This is not an independent CI.
+    if 3 <= len(trials) <= 64:
+        fits = [fit_preferences(trials[:i]+trials[i+1:], n_draws=200) or {}
+                for i in range(len(trials))]
+        for knob, result in fit.items():
+            values = [x[knob]['preferred_db'] for x in fits if knob in x]
+            if values:
+                result['leave_one_block_out_db'] = [min(values),max(values)]
+            if result['status']=='within_tested_range' and (len(values)<len(trials) or min(values)<0<max(values)):
+                result['status']='block_sensitive'
     decided = sum(t[2] + t[3] for t in trials)
     widest = max(fit, key=lambda k: fit[k]['interval_80_db'][1] - fit[k]['interval_80_db'][0])
     centre = fit[widest]['median_db']

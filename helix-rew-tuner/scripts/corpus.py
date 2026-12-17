@@ -62,7 +62,7 @@ def replay_search(report):
 def listening_result(case):
     """One track, one vote. Treat sham choices and unverified trials separately."""
     votes = {}
-    sham = failures = excluded = 0
+    sham = failures = excluded = confident = 0
     for t in case.get('blind_trials', []):
         if t.get('level_matched') is not True or t.get('blinded') is not True:
             excluded += 1
@@ -70,6 +70,7 @@ def listening_result(case):
         if t.get('sham'):
             sham += 1
             failures += t['preferred'] != 'tie'
+            confident += t['preferred'] != 'tie' and t.get('confident',True) is not False
             continue
         votes.setdefault(t['track'], []).append(t['preferred'])
     def majority(labels):
@@ -78,9 +79,15 @@ def listening_result(case):
                 return label
         return 'inconclusive'
     tracks = [majority(v) for v in votes.values()]
-    result = majority(tracks) if len(tracks)>=2 and not failures else 'inconclusive'
+    # A guess is not a confident detection. A single unexplained error
+    # warrants more controls, not throwing away the original track votes.
+    control = ('untested' if not sham else 'clear' if not failures else
+               'repeat_controls' if sham<4 else
+               'unreliable' if confident*2>=sham else 'caution')
+    result = majority(tracks) if len(tracks)>=2 and control not in ('unreliable','repeat_controls') else 'inconclusive'
     return dict(preferred=result, tracks=len(tracks), excluded=excluded,
-                sham_trials=sham, sham_choices=failures)
+                sham_trials=sham, sham_choices=failures, confident_sham_choices=confident,
+                control=control, track_votes={k:majority(v) for k,v in votes.items()})
 
 
 def replay(spec, base):

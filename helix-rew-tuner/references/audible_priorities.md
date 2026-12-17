@@ -90,7 +90,48 @@ the applied bank and state yourself.
 Replay recomputes selection from saved eligible metrics and guard outcomes.
 It cannot rerun the acoustic search, validate the operator's declaration,
 or estimate a rejected edit's sound. Controlled listening gives one vote
-per track, requires a strict majority on at least two tracks and treats a
-choice on an identical pair as inconclusive. Track counts are descriptive.
+per track, requires a strict majority on at least two tracks and preserves track votes.
+A failed sham with fewer than four controls requests a repeat. With four
+or more, at least half confident errors marks the session unreliable.
+Otherwise report caution. Set confident=false for guesses. Missing confidence
+on an incorrect control is treated conservatively as confident. Track counts are descriptive.
 Use controlled_listening and stereo_replay separately from raw trial totals.
 Keep development and held-out recordings separate. A missing vote is unknown.
+
+
+## 1.40 decisions
+
+- For existing-bank MMM refinement compare the anchored search, a centred
+  perceptual search and a centred fine-resolution search. Rank eligible
+  banks by the worst individual change in fine shape error, retaining the
+  anchored choice within 0.05. A simpler bank can cost up to 0.02. A change
+  of mean level over 0.5 dB holds edits for review. Keep the fixed anchor
+  for physical checks. For refine, --routing checks the selected outputs against their modelled
+  full-scale bound and --signal-path dynamic blocks the linear model.
+  Single-pass results are exploratory. Check
+  judging.selection, pass_review and unknown headroom separately.
+- Stereo reports keep L/R level differences. Opposing pass changes beyond
+  ±0.05 in one side's score veto a finalist. Use --signal-path linear only
+  after checking all shared routes, levels and adaptive effects. Unknown
+  holds for review. Dynamic rejects the projection. The extra covariance
+  bound encloses all real cross terms in 16 intervals with a within-band
+  remainder. It assumes matched powers and does not include capture error.
+- For mmm-align use --target default --target-offset-db N only if N is the
+  fixed dB offset for this combination of sources established independently.
+  A target file must span the test band. Never derive N from a candidate.
+  Without that reference use the fixed-gain summation rule. Both use
+  sin² conditioning. With a target, require recovery somewhere and limit
+  worsening of absolute target error and cancellation relative to independent
+  power in sliding windows. No complete support or a poor reconstruction
+  means hold. Redo the capture. Do not infer DSP rate from the REW sample rate.
+- In audible-study a version 1 section can be supplied as
+  {"version":1,"early":{"captures":["saved.mdat::#1"],"band_hz":[500,4000]}}.
+  Use timed impulses in the driver's passband. Compare relative third-octave
+  shapes at 3, 5 and 20 ms after the largest arrival. Large window spread
+  flags sensitivity to time structure. Early energy can contain reflections
+  and a filter's own ringing. Do not call it isolated direct sound or
+  convert it to an automatic cut. Delays are saved metadata, not new estimates.
+- Inspect prefs leave_one_block_out_db for 3 to 64 listening blocks.
+  A sign reversal or a missing estimate warrants more tests. Never pool
+  different listener, environment or level contexts. Thresholds throughout
+  this section are engineering choices, not validated audible differences.

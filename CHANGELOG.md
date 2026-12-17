@@ -4,6 +4,12 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- 1.40.0 compares three existing-bank MMM searches, reviews per-pass shape
+  and common level, and intersects stereo system bounds with covariance
+  limits. Adds target-aware timing, capture compatibility and reconstruction
+  checks, early impulse comparisons, replay control diagnostics and
+  preference sensitivity. No change to the write protocol.
+
 - 1.39.0 prioritises full-system decisions, checks uncorrelated stereo,
   tightens system bounds and replays saved stereo finalists. Single-bank
   refinement rechecks shortlists with its final tonal and partner judge.

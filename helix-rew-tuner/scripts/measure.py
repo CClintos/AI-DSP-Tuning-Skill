@@ -501,7 +501,7 @@ def common_grid(lo=20.0, hi=20000.0, ppo=96):
     return lo * 2 ** (np.arange(n) / ppo)
 
 
-def load_target(path, freqs):
+def load_target(path, freqs, required_band=None):
     """Load a target curve (freq, level) text file, interpolate onto `freqs`.
     Level anchoring (matching overall loudness) is done by the caller."""
     f, s = [], []
@@ -524,6 +524,8 @@ def load_target(path, freqs):
     _check_freq_axis(f, path)
     if not np.isfinite(s).all():
         raise ValueError('non-finite level value in target curve %s' % path)
+    if required_band is not None and (f[0]>required_band[0] or f[-1]<required_band[1]):
+        raise ValueError('target must cover the entire comparison band')
     return np.interp(np.log10(freqs), np.log10(f), s)
 
 
@@ -548,6 +550,32 @@ def _main():
     except (ValueError, OSError) as exc:
         print('error: %s' % exc, file=sys.stderr)
         sys.exit(2)
+
+
+def matched_power_headers(headers):
+    """Reject known incompatibilities. Missing metadata cannot certify a match."""
+    fields = {}
+    unknown = set()
+    for header in headers:
+        fmt = header['rew'].get('format') or {}
+        if header['unsmoothed'] is False or fmt.get('rta_smoothing') not in (None,'none'):
+            raise ValueError('power projection needs unsmoothed captures')
+        if fmt.get('kind') in ('sweep','spectrum'):
+            raise ValueError('power projection needs octave RTA captures')
+        if header['unsmoothed'] is None:
+            unknown.add('export_smoothing')
+        for field in ('fft_length','window','rta_fraction'):
+            value = fmt.get(field)
+            if value is None:
+                unknown.add(field)
+            elif fields.setdefault(field,value)!=value:
+                raise ValueError('incompatible power capture '+field)
+        for line in header['lines']:
+            if re.search(r'(?i)^averag(?:ing|e)(?: mode)?\s*:\s*(?:dB|log)',line):
+                raise ValueError('dB averaging is incompatible with power projection')
+            if re.search(r'(?i)^align spl\s*:\s*(?:on|yes|true)',line):
+                raise ValueError('SPL-aligned captures cannot establish power summation')
+    return sorted(unknown)
 
 
 if __name__ == '__main__':

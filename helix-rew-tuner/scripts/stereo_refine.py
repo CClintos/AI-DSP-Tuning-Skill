@@ -127,6 +127,19 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
         return np.array([np.sqrt(np.mean(tunelib.masked_erb_smooth(f,diff,m)[m]**2)) for m in regions])
     baseline_regions = regional_lr([0.,0.])
 
+    def repeat_check(pair):
+        transfers = [side_eval(s,tuple(pair[s]))[0] for s in range(2)]
+        common = float(np.mean((transfers[0]+transfers[1])[sel])/2)
+        changes = []
+        for side in range(2):
+            # Only the common level may move. Retain the L/R difference.
+            delta = transfers[side]-common
+            changes.append([round(tunelib.perceptual_score(f,r-target-anchor+delta,mask=sel)['total']-
+                                  tunelib.perceptual_score(f,r-target-anchor,mask=sel)['total'],5)
+                            for r in runs[side]])
+        conflict = any(min(x)<-.05 and max(x)>.05 for x in changes)
+        return dict(common_shift_db=common,pass_changes=changes,conflict=conflict)
+
     def assess(pair):
         transfer, cards, lr = evaluate(pair)
         regional = regional_lr(transfer)-baseline_regions
@@ -264,7 +277,11 @@ def refine_pair(f, runs, target, banks, support, band, fs, max_edits=4, ceilings
     current, edits, chosen = old, [], None
     for (key,pair,history),metrics,reason in sorted(finalists,key=lambda v:v[0][0]):
         passed = None if chosen is not None else (not finalist_check or bool(finalist_check(pair)))
-        records.append(dict(metrics=metrics, reason=reason, passed=passed,
+        review = repeat_check(pair) if passed else None
+        if review and review['conflict']:
+            reject('repeat_direction')
+            passed = False
+        records.append(dict(metrics=metrics, reason=reason, passed=passed,repeat_review=review,
                             changes=[[c[2],c[3],c[-1]] for c in history]))
         if passed is None:
             continue
@@ -301,6 +318,8 @@ def command(args):
     from types import SimpleNamespace
     if args.left_channel == args.right_channel:
         raise ValueError('left and right channels must differ')
+    if getattr(args,'signal_path','unknown')=='dynamic':
+        raise ValueError('linear stereo projection invalid with active dynamic or adaptive processing')
     xml = afpx.decode(args.afpx)
     channels = afpx.channels(xml)
     selected = [args.left_channel, args.right_channel]
@@ -354,6 +373,7 @@ def command(args):
         pipeline._independent_capture_paths(paths)
         headers = [measure.read_export_header(p) for p in paths]
         stereo_pan.distinct(paths)
+        measure.matched_power_headers(headers)
         if not all(h['unsmoothed'] for h in headers):
             raise ValueError('pan bounds need separate unsmoothed MMM captures for L, R and Both')
         axis, db, phase, _ = measure.load_text_export(args.together)
@@ -417,4 +437,9 @@ def command(args):
                          'Capture through these exact existing banks; left/right levels and mic coverage must match.',
                          'Unknown capture IDs require operator confirmation of separate full passes.',
                          'Load approved edits through plan/apply, then remeasure left, right and both; confirm mono vocals at matched level.'])
+    result['signal_path'] = getattr(args,'signal_path','unknown')
+    if result['signal_path']=='unknown':
+        result['notes'].append('Verify fixed routing, VCP and inactive adaptive effects before trusting projections.')
+        if result['edits']:
+            result['apply_recommendation']='hold_for_review'
     return result

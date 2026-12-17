@@ -663,7 +663,7 @@ measurement that explains it, or says that none does.
 
 ## Candidate judging beyond the target curve
 
-For ranking, stereo evidence, delay trade-offs and blind replay read
+For 1.40 refinement, saved early impulses, stereo evidence, target-aware timing and blind replay read
 `references/audible_priorities.md`. Report the primary comparison and any
 local veto. Treat listening evidence as specific to level and environment.
 

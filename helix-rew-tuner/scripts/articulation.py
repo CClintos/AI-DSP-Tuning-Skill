@@ -147,3 +147,58 @@ def articulation(spec, base):
                 note='Predictions from fixed IRs. Energy is relative to export scale. Compare against the zero trial at each position. '
                 'A higher residual can mask a quieter note but does not prove masking. Centroid shifts are not delay settings. '
                 'Confirm with timed junction checks, repeated MMM and listening.')
+
+def early_spectrum(samples, fs, band):
+    """Window sensitivity around the largest arrival. No direct-path assumption."""
+    x = np.asarray(samples,float)
+    lo,hi = map(float,band)
+    if (x.ndim!=1 or not x.size or not np.all(np.isfinite(x)) or not np.any(x)
+            or not np.isfinite(fs) or not 500<=lo<hi<=min(20000,fs/2)):
+        raise ValueError('finite impulse and a supported 500 Hz to Nyquist analysis band required')
+    peak = int(np.argmax(abs(x)))
+    left = int(round(.001*fs))
+    if peak<left or len(x)-peak < round(.020*fs):
+        raise ValueError('need 1 ms before and 20 ms after the largest arrival')
+    nfft = int(2**np.ceil(np.log2(fs*.1)))
+    axis = np.fft.rfftfreq(nfft,1/fs)
+    centres = 1000*2**(np.arange(-4,14)/3)
+    centres = centres[(centres/2**(1/6)>=lo)&(centres*2**(1/6)<=hi)]
+    if len(centres)<2:
+        raise ValueError('need two complete third octaves')
+    levels = []
+    for end in (3,5,20):
+        right = round(fs*end/1000)
+        excerpt = x[peak-left:peak+right].copy()
+        fade = max(2,round(.0005*fs))
+        ramp = np.sin(np.linspace(0,np.pi/2,fade))**2
+        excerpt[:fade] *= ramp
+        excerpt[-fade:] *= ramp[::-1]
+        power = abs(np.fft.rfft(excerpt,nfft))**2
+        levels.append([_db(np.mean(power[(axis>=c/2**(1/6))&(axis<c*2**(1/6))])) for c in centres])
+    levels = np.array(levels)
+    shape = levels-levels.mean(axis=1,keepdims=True)
+    return dict(centres_hz=centres.round(1).tolist(),windows_ms=[3,5,20],
+                relative_spectra_db=shape.round(3).tolist(),
+                window_spread_db=np.ptp(shape,axis=0).round(3).tolist(),
+                later_to_early_energy_db=round(_db(_energy(x[peak+round(.005*fs):peak+round(.020*fs)])/
+                                                    _energy(x[peak-left:peak+round(.005*fs)])),3))
+
+
+def early_review(spec, base):
+    if not spec.get('captures') or not isinstance(spec['captures'],list):
+        raise ValueError('early requires timed MDAT captures')
+    rows = []
+    for path in spec['captures']:
+        m = mdat.select(str(Path(base)/path))
+        sw = m.get('sweep') or {}
+        ir = sw.get('ir')
+        if not ir or not sw.get('timing_reference_used'):
+            raise ValueError('early requires a time-referenced sweep impulse')
+        band = spec.get('band_hz',[500,10000])
+        lo,hi = m['valid_range_hz']
+        if (lo and band[0]<lo) or (hi and band[1]>hi):
+            raise ValueError('early analysis band outside measured range')
+        rows.append(dict(name=m['name'],delay_ms=sw.get('delay_ms'),
+                         **early_spectrum(ir['samples'],ir['sample_rate_hz'],band)))
+    return dict(captures=rows,scope='Peak-relative, single position. Early reflections may remain. '
+                'Use only in the driver passband. Window sensitivity alone cannot justify EQ.')

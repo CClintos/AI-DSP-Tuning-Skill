@@ -2315,6 +2315,8 @@ def refine(args):
     notes = []
     if not args.dsp_rate or args.dsp_rate <= 0:
         raise ValueError('--dsp-rate is required: the CONFIRMED internal rate, never assumed')
+    if getattr(args,'signal_path','unknown')=='dynamic':
+        raise ValueError('active dynamic processing invalidates linear PEQ projections')
     fs = float(args.dsp_rate)
     sess = _load_session(args, freqs)
     notes.extend(sess['notes'])
@@ -2413,6 +2415,10 @@ def refine(args):
                      'give --cancel-check evidence, or trial one boost alone and verify it')
     local_check = None
     if mmm:
+        captures = list(args.positions or []) + ([args.measurement] if args.measurement else [])
+        missing = measure.matched_power_headers([measure.read_export_header(path) for path in captures])
+        if missing:
+            notes.append('Confirm missing capture metadata: '+', '.join(missing))
         prof = sess['repeatability']
 
         def local_check(action, old, new):
@@ -2470,7 +2476,10 @@ def refine(args):
             return None
         return card['after']['total']
 
-    result = tunelib.refine_bank(
+    engine = judging.select_refinement if mmm else tunelib.refine_bank
+    if mmm:
+        evidence_kw['judge_mask'] = judge_mask
+    result = engine(
         freqs, devs, old_bank, band, finalist_score=finalist_score, mask=sess['mask'], conf=sess['conf'], fs=fs,
         max_edits=args.max_edits, free_slots=min(len(v) for v in free.values()),
         boost_check=boost_check, local_check=local_check, fixed_anchor=True, **evidence_kw,
@@ -2552,6 +2561,9 @@ def refine(args):
         notes.append('the current bank already earns its place -- no edit beats it at the '
                      'measured positions. Leaving it alone is the result')
     judgement = judge_transfer(transfer)
+    if 'selection' in result:
+        judgement['selection'] = result['selection']
+    judgement['pass_review'] = judging.repeat_review(freqs, devs, transfer, judge_mask)
     judgement['junction_guard'] = audible.junction_guard(args, [tuple(b) for b in result['bank']], probe, old_bands=old_bank)
     if judgement['junction_guard']['status'] == 'hold_for_review':
         judgement['verdict'] = 'regressed'
@@ -2561,6 +2573,25 @@ def refine(args):
     judgement['apply_recommendation'] = ('hold_for_review' if judgement['verdict'] == 'regressed' else 'review_edits')
     if judgement['verdict'] == 'regressed':
         notes.append('judging regression veto: hold this refinement for review')
+        plan_edits = []
+    judgement['signal_path'] = getattr(args,'signal_path','unknown')
+    if getattr(args,'routing',None):
+        import budget
+        routing = budget.routing_model(args.routing,xml,fs)
+        original = routing()
+        if not set(args.channels).issubset(original):
+            raise ValueError('routing needs every refined output')
+        predicted = routing({c:result['bank'] for c in args.channels})
+        judgement['routing'] = dict(before=original,after=predicted)
+        if any(predicted[c]['possible_overload'] for c in args.channels):
+            judgement['apply_recommendation'] = 'hold_for_review'
+            plan_edits = []
+            notes.append('Predicted output above full scale. Check routing and trim.')
+    if judgement['signal_path']=='unknown':
+        notes.append('Verify routing and adaptive processing before using linear predictions.')
+    if mmm and abs(judgement['pass_review']['common_shift_db']) > .5:
+        notes.append('Mean level shift exceeds 0.5 dB. Check the gain reference before applying edits.')
+        judgement['apply_recommendation'] = 'hold_for_review'
         plan_edits = []
     return {
         'judging': judgement,
@@ -3577,6 +3608,8 @@ def build_parser():
     sr.add_argument('--together', help='matched identical-input MMM of these two channels alone for pan bounds')
     sr.add_argument('--system', help='matching complete system MMM, requires --rest and --together')
     sr.add_argument('--rest', help='all unchanged paths together with the selected pair muted')
+    sr.add_argument('--signal-path',choices=['unknown','linear','dynamic'],default='unknown',
+                    help='confirm fixed linear routing, or flag active dynamic processing')
     sr.add_argument('--routing', help='confirmed output-to-linear-input-gains JSON')
     sr.add_argument('--left-limits')
     sr.add_argument('--right-limits')
@@ -3675,6 +3708,8 @@ def build_parser():
                          'carry the same PEQ bank')
     rf.add_argument('--dsp-rate', type=float, required=True,
                     help='the CONFIRMED DSP sample rate in Hz (P SIX DSP MK2: 96000)')
+    rf.add_argument('--signal-path', choices=('unknown','linear','dynamic'),default='unknown')
+    rf.add_argument('--routing',help='output to linear input coefficients, verified in PC-Tool')
     rf.add_argument('--measurement')
     rf.add_argument('--positions', nargs='+')
     rf.add_argument('--target', required=True, help='target curve file, or "default"')
@@ -3962,6 +3997,8 @@ def build_parser():
     a4.add_argument('--tau1-ms', type=float, required=True,
                     help='the extra delay added to B for the delayed capture(s)')
     a4.add_argument('--band', nargs=2, type=float, required=True, metavar=('LO_HZ', 'HI_HZ'))
+    a4.add_argument('--target', help='matched sum target file or default, requires --target-offset-db')
+    a4.add_argument('--target-offset-db', type=float, help='fixed SPL offset from an independent unchanged reference')
     a4.add_argument('--max-delay-ms', type=float)
     a4.add_argument('--step-ms', type=float, default=0.05)
     a4.add_argument('--gains-db', nargs='+', type=float, default=[0.0])

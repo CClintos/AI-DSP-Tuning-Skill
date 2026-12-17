@@ -143,6 +143,29 @@ def project(f, db, selected, old, new, fs, target=None):
                 note='Conditional on unchanged paths and matched power averages. Bounds exclude capture error. '
                      'Pan deltas are changes. Target errors use fixed baseline offsets at each pan.')
 
+def covariance_interval(P, D, U, pd, pu, h, d):
+    """Outer interval for ||U+hP+dD|| using the real Gram matrix.
+
+    t=Re<D,U> lies in a Schur-complement interval. For Z=X+iY, the
+    unknown imaginary cross term has magnitude <= 2 sqrt(xx*yy-xy**2).
+    Enclose *each whole subinterval*, never sample extrema on a grid.
+    """
+    eps = 1e-9*max(P,D,U)
+    if P<=0 or pd*pd>P*(D+eps) or pu*pu>P*(U+eps):
+        raise ValueError('inconsistent power covariance')
+    mid = pd*pu/P
+    rad = np.sqrt(max(0.,D-pd**2/P)*max(0.,U-pu**2/P))
+    edges = np.linspace(mid-rad,mid+rad,17)
+    a,b,c,e = h.real,d.real,h.imag,d.imag
+    xx = U+a*a*P+b*b*D+2*(a*b*pd+a*pu+b*edges)
+    yy = max(0.,c*c*P+e*e*D+2*c*e*pd)
+    xy = a*c*P+b*e*D+(a*e+b*c)*pd+c*pu+e*edges
+    lo, hi = np.minimum(xx[:-1],xx[1:]), np.maximum(xx[:-1],xx[1:])
+    min_abs = np.maximum(0.,abs((xy[1:]+xy[:-1])/2)-abs(np.diff(xy))/2)
+    spread = 2*np.sqrt(np.maximum(0.,hi*yy-min_abs**2))
+    return np.sqrt(max(0.,min(lo+yy-spread)-eps)), np.sqrt(max(0.,max(hi+yy+spread)+eps))
+
+
 def system_projection(f, db, selected, old, new, fs, target):
     """Protect the complete measured system when the unchanged rest is known.
 
@@ -179,6 +202,18 @@ def system_projection(f, db, selected, old, new, fs, target):
         uncertainty = (np.sqrt(np.mean(abs(1-h[mask])**2*u[mask])) +
                        max(abs(d[mask]))*np.sqrt(max(0,D)))
         low, high = max(low,field-uncertainty), min(high,field+uncertainty)
+        row['prior_width_db'] = float(20*np.log10(high/low)) if low>0 and high>=low else None
+        pd = float(np.mean(l[mask]-r[mask]))
+        d0 = d[mask].mean()
+        try:
+            bottom, top = covariance_interval(P,max(0.,D),U,pd,cross,h0,d0)
+        except ValueError:
+            row['hold'] = 'inconsistent pair covariance'
+            continue
+        # h,d vary within a bin group. Bound both remainder fields.
+        residual = (np.sqrt(np.mean(abs(h[mask]-h0)**2*p[mask])) +
+                    max(abs(d[mask]-d0))*np.sqrt(max(0.,D)))
+        low, high = max(low,bottom-residual), min(high,top+residual)
         if low > high+1e-8*np.sqrt(T):
             row['hold'] = 'inconsistent full-system bounds'
             continue
@@ -191,7 +226,7 @@ def system_projection(f, db, selected, old, new, fs, target):
         widths.append((10*np.log10(T/np.mean(10**(target[mask]/10))),lower,upper))
         if upper-lower>1:
             row['hold'] = 'full-system change uncertain by more than 1 dB'
-    out = dict(bands=rows)
+    out = dict(bands=rows, bounds="triangle and covariance intersection, conditional on matched captures")
     if len(widths)==len(rows) and len(rows)>=3:
         before,lo,hi = np.array(widths).T
         before -= np.median(before)

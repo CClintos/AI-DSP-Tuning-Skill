@@ -4814,6 +4814,8 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
         best = None
         shortlist = []
         net_now = cascade_db(f, [b for b in bank if b is not None], fs=fs)
+        relative = getattr(finalist_score, 'relative_to_original', False)
+        incumbent = finalist_score(net_now-old_db) if relative else None
         for action, i, new, trial in moves:
             net = cascade_db(f, [b for b in trial if b is not None], fs=fs)
             transfer = net - old_db
@@ -4881,6 +4883,8 @@ def refine_bank(freqs, deviations, old_bank, band, mask=None, conf=None, fs=FS,
                         continue
                     if row[1]=='remove':
                         cost -= removal_credit_db
+                    if incumbent is not None and cost >= incumbent-1e-6:
+                        continue
                     viable.append((cost, row))
                 best = min(viable, key=lambda item: item[0])[1] if viable else None
         if best is None:
