@@ -4,6 +4,8 @@ Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL
 
 ## Unreleased
 
+- Use `diagnose-heard`, `listening-level`, `road-noise`, `hardware-inspect` and `rear-fill` for advisory checks. Screen transient and excursion risk with `peak-budget` (explicit DSP rate required with AFPX). Compare a joint shelf and PEQ preview via `refine --allow-shelves`.
+
 - Compare ear positions with `binaural`, assess image drift and inspect `lr-phase` trials before considering a change.
 
 - Use `driver-stress`, `frames` or `audition` to investigate saved evidence and preview EQ.

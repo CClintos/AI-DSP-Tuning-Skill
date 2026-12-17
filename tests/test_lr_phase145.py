@@ -40,3 +40,10 @@ class PhaseTrialTests(unittest.TestCase):
         h = dict(rew=dict(format=dict(kind='sweep')),timing_reference=None,unsmoothed=True)
         with self.assertRaises(ValueError):
             lr._timing(dict(header=h))
+        h.update(timing_reference=True, lines=[])
+        fmt = h['rew']['format']
+        fmt['timing_reference'] = 'loopback'
+        with self.assertRaisesRegex(ValueError, 'missing sweep level'):
+            lr._timing(dict(header=h))
+        fmt['level_dbfs'] = -12.
+        self.assertEqual(lr._timing(dict(header=h)), ('loopback',None,-12.))

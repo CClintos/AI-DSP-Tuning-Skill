@@ -193,6 +193,7 @@ def channel_summary(block):
         num = lambda k: float(a[k]) if k in a and a[k] not in ('', None) else None
         slots.append({
             'slot_index': si,
+            'apf_i_raw': a.get('I') if t in ('19', '20') else None,
             'fn': a.get('FN'),
             'type_code': t,
             'type': TYPE.get(t, 'unknown:%s' % t),
@@ -204,7 +205,7 @@ def channel_summary(block):
             'active': t != '1' and not (t == '17' and (num('G') or 0.0) == 0.0),
         })
     return {
-        'slots': slots,
+        'slots': slots, 'mt_raw': oc.get('MT'),
         'hp_hz': hp_f, 'lp_hz': lp_f, 'inferred_role': role,
         # Slope in dB/oct: a crossover filter's G holds it (VERIFIED 2026-07-07,
         # see above). None when the section is not engaged.

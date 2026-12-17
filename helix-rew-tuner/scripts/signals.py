@@ -46,7 +46,7 @@ def _plan(kind, rate, fft, lo, hi, empty_every):
     k = np.arange(1, fft // 2)
     f = k * rate / fft
     band = (f >= lo) & (f <= hi)
-    if kind in ('pink-periodic', 'quadrature'):
+    if kind in ('pink-periodic', 'quadrature', 'anti-phase'):
         left = right = band
     elif kind == 'multitone-empty':
         left = right = band & (k % empty_every != 0)
@@ -69,6 +69,8 @@ def source_spectra(spec):
         X = np.zeros(fft // 2 + 1, complex)
         X[k[mask]] = amp[mask] * np.exp(1j * phase[mask])
         out.append(X)
+    if kind == 'anti-phase':
+        return out[0], -out[0]
     if kind == 'quadrature':
         return out[0], -1j*out[0]
     if kind == 'lr-interleaved':
@@ -83,7 +85,7 @@ def make(kind, rate=48000, fft=65536, seconds=45.0, level_dbfs=-15.0, seed=1, lo
             'sample_rate_hz': int(rate), 'fft_length': int(fft), 'seed': int(seed),
             'lo_hz': float(lo), 'hi_hz': float(hi), 'empty_every': int(empty_every),
             'lead_in_s': float(lead_in_s), 'level_dbfs': float(level_dbfs)}
-    if kind in ('quadrature','vocal-load'):
+    if kind in ('quadrature','vocal-load','anti-phase'):
         if not (8000 <= rate <= 192000 and 1024 <= fft <= 262144 and fft%2==0
                 and 0 <= lead_in_s <= 30 and 0 < seconds <= 180 and -80 <= level_dbfs <= -10):
             raise ValueError('invalid experimental signal settings')
@@ -95,8 +97,8 @@ def make(kind, rate=48000, fft=65536, seconds=45.0, level_dbfs=-15.0, seed=1, lo
             raise ValueError('load signal peaks too high, lower --level-dbfs')
         spec.update(pattern_seconds=10, probe_hz=listening.PROBES, bass_hz=80)
         return np.repeat(np.pad(body,(round(lead_in_s*rate),rate//2))[:,None],2,axis=1),spec
-    if kind == 'quadrature' and not (0<lo<hi<rate/2 and (hi-lo)*fft/rate>=4):
-        raise ValueError('quadrature needs at least four positive frequency bins below Nyquist')
+    if kind in ('anti-phase','quadrature') and not (0<lo<hi<rate/2 and (hi-lo)*fft/rate>=4):
+        raise ValueError('signal needs at least four positive frequency bins below Nyquist')
     XL, XR = source_spectra(spec)
     periods = []
     for X in (XL, XR):
@@ -130,6 +132,10 @@ def make_cmd(args):
     frames.write_wav(args.wav_out, x, args.rate, 24)
     with open(args.wav_out + '.json', 'x', encoding='utf-8') as fh:
         json.dump(spec, fh, indent=2)
+    if args.kind == 'anti-phase':
+        return dict(wav=args.wav_out, spec=args.wav_out+'.json', signal=spec,
+                    play=['Start quietly with protected drivers. Confirm stereo playback. '
+                          'Use rear-fill with the isolated differential rear capture.'])
     if args.kind in ('vocal-load','quadrature'):
         return dict(wav=args.wav_out, spec=args.wav_out+'.json', signal=spec,
                     play=['Start quietly with protected drivers. Keep fixed gain.',
@@ -345,6 +351,8 @@ def analyze_cmd(args):
         spec = json.load(fh)
     if not str(spec.get('format', '')).startswith('helix-rew-tuner-signal-v'):
         raise ValueError('%s is not a signal description written by signals.py' % args.spec)
+    if spec['kind']=='anti-phase':
+        raise ValueError('use rear-fill for differential measurements')
     if spec['kind'] in ('quadrature','vocal-load'):
         raise ValueError('use audible-study for quadrature or vocal_load')
     x, rate = frames.read_wav(args.wav)

@@ -37,6 +37,7 @@ import os
 import numpy as np
 
 import capture_audit
+import loudness
 import measure
 import tunelib
 
@@ -507,6 +508,7 @@ def finish_cmd(args):
             system_mid = float(np.median(db[mid]))
         ripple = nbd(GRID[live], _smooth(GRID, dev, 24.0)[live])
         report['tone'] = {'nbd_db': None if ripple is None else round(ripple, 2),
+                          'brightness': loudness.brightness(GRID, db, target, live),
                           'residual_peaks': peaks, 'leave_alone_dips': dips,
                           'emma_bands': tunelib.emma_band_balance(GRID, dev, live),
                           'notes': ['peaks about a two-octave trend after the target is matched; a '

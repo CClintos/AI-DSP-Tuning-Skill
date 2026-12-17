@@ -135,6 +135,22 @@ def write_preserving_crossovers(source_path, xml, output_path):
         raise ValueError('PCT6 output did not decode back to the candidate; removed it')
 
 
+def volume_evidence(xml):
+    """Expose linear Vol values without inferring an output from list order."""
+    import math
+    import re
+    blocks = list(re.finditer(r'<OC\b.*?</OC>',xml,re.S))
+    rows = []
+    for tag in re.finditer(r'<Vol\b[^>]*>',xml):
+        ch = next((i for i,b in enumerate(blocks) if b.start()<=tag.start()<b.end()),None)
+        level = afpx.attrs(tag.group()).get('L')
+        value = float(level) if level is not None else None
+        if value is not None and (not math.isfinite(value) or value<0):
+            raise ValueError('invalid volume multiplier')
+        rows.append(dict(oc_index=ch,linear=value,db=20*math.log10(value) if value else None))
+    return rows
+
+
 def _selftest():
     """Synthetic round-trip check -- no real .pct6 sample files are bundled
     with this repo (real tune files carry personal path/username metadata and

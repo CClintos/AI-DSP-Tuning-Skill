@@ -92,6 +92,8 @@ def _timing(item):
     if (h.get('timing_reference') is not True or h.get('unsmoothed') is not True
             or fmt.get('kind')!='sweep' or ref not in ('acoustic','loopback')):
         raise ValueError('need unsmoothed sweeps with known timing references')
+    if fmt.get('level_dbfs') is None or not np.isfinite(fmt['level_dbfs']):
+        raise ValueError('missing sweep level in dBFS')
     source = re.search(r'reference played from (.+?) with',' '.join(h['lines']),re.I)
     if ref=='acoustic' and not source:
         raise ValueError('missing acoustic reference speaker')

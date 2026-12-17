@@ -1304,6 +1304,7 @@ def analyze(args):
     measurement_phase, target_db = sess['measurement_phase'], sess['target_db']
     anchor, dev_db = sess['anchor'], sess['dev_db']
     support = sess['support']
+    report['brightness'] = loudness.brightness(freqs, sess['basis_db'], target_db, support)
     report['judging'] = judging.scorecard(freqs, dev_db, dev_db, support)
     report['judging']['unassessed'] = ['distortion', 'compression', 'imaging', 'decay', 'headroom', 'listening']
     if sess['voice_knobs']:
@@ -2032,7 +2033,7 @@ def propose(args):
             notes.append(note)
     if final:
         prediction['loudness_change_db'] = round(loudness.equal_loudness_change_db(
-            freqs[support], sess['basis_db'][support], (sess['basis_db'] + eq)[support]), 2)
+            freqs[support], sess['basis_db'][support], (sess['basis_db'] + eq)[support], programme=getattr(args, 'programme', 'pink')), 2)
         # the pre-1.30 figure (a weighted power sum): kept so an old A/B can be read
         prediction['level_change_energy_db'] = round(tunelib.loudness_change_db(
             freqs[support], sess['basis_db'][support], (sess['basis_db'] + eq)[support]), 2)
@@ -2745,7 +2746,7 @@ def refine(args):
     comparison = None
     if edits:
         loud = loudness.equal_loudness_change_db(freqs[support], sess['basis_db'][support],
-                                                 (sess['basis_db'] + transfer)[support])
+                                                 (sess['basis_db'] + transfer)[support], programme=getattr(args, 'programme', 'pink'))
         comparison = {'loudness_change_db': round(loud, 2),
                       'louder_version': 'refined' if loud > 0 else 'current',
                       'match_trim_db': round(-abs(loud), 2),
@@ -2787,6 +2788,15 @@ def refine(args):
         notes.append('Mean level shift exceeds 0.5 dB. Check the gain reference before applying edits.')
         judgement['apply_recommendation'] = 'hold_for_review'
         plan_edits = []
+    if getattr(args,'allow_shelves',False):
+        import shelf_preview
+        if (judgement['apply_recommendation']=='hold_for_review' or
+                judgement['signal_path']!='linear' or getattr(args,'junction_spec',None)):
+            judgement['shelf_preview'] = dict(status='hold', reason='Requires a linear path and no pending veto or timed junction analysis.')
+        else:
+            judgement['shelf_preview'] = shelf_preview.preview(
+                freqs, {c:chans[c] for c in args.channels}, devs, sess, judge_mask, fs,
+                edits, old_db, transfer, args.max_edits, finalist_score)
     return {
         'judging': judgement,
         'meta': {'afpx': args.afpx, 'channels': args.channels, 'dsp_sample_rate_hz': fs,
@@ -3531,7 +3541,9 @@ def peak_budget_cmd(args):
     import budget
     with open(args.drivers, encoding='utf-8') as fh:
         spec = json.load(fh)
-    margins = budget.channel_margins(args.afpx, fs=args.dsp_rate or 96000.0) if args.afpx else None
+    if args.afpx and (args.dsp_rate is None or not 40000 < args.dsp_rate <= 384000):
+        raise ValueError('peak-budget --afpx requires a confirmed --dsp-rate in Hz')
+    margins = budget.channel_margins(args.afpx, fs=args.dsp_rate) if args.afpx else None
     rep = budget.peak_budget(spec, margins=margins, listening_db=args.listening_db,
                              crest_db=args.crest_db, step_db=args.emma_step_db)
     if getattr(args,'routing',None):
@@ -3884,6 +3896,7 @@ def build_parser():
 
     pr = sub.add_parser('propose',
                         help='deterministic PEQ proposal from the same inputs (writes nothing)')
+    pr.add_argument('--programme', choices=('pink', 'music'), default='pink')
     pr.add_argument('--measurement')
     pr.add_argument('--positions', nargs='+')
     pr.add_argument('--sittings', nargs='+', metavar='LABEL',
@@ -3920,6 +3933,23 @@ def build_parser():
     pr.add_argument('--limits', help='quality-check report from this driver/preset/level; constrain additional gain')
     _capture_args(pr)
 
+    dh = sub.add_parser('diagnose-heard', help='screen listening symptoms against matched evidence')
+    dh.add_argument('--symptoms', nargs='+', required=True)
+    dh.add_argument('--captures', nargs='+', required=True,
+                    help='role=path (system, left/right, low/high, sub, ir or solo)')
+    dh.add_argument('--target', default='default')
+    dh.add_argument('--afpx')
+    dh.add_argument('--out')
+    hi = sub.add_parser('hardware-inspect', help='inventory tune features without writing')
+    hi.add_argument('--tune', required=True)
+    hi.add_argument('--out')
+    rear = sub.add_parser('rear-fill', help='screen differential rear fill')
+    rear.add_argument('--front', required=True)
+    rear.add_argument('--rear', required=True)
+    rear.add_argument('--matched-level', action='store_true',
+                      help='same mic gain and per-channel drive, isolated fronts vs anti-phase rears')
+    rear.add_argument('--shared-clock', action='store_true', help='same fixed loopback and mic position')
+    rear.add_argument('--out')
     bi = sub.add_parser('binaural', help='compare a mono centre at two ear positions')
     bi.add_argument('--captures', nargs=4, required=True, metavar=('LL','LR','RL','RR'))
     bi.add_argument('--shared-clock', action='store_true', help='confirm fixed timing across ear positions')
@@ -3968,6 +3998,9 @@ def build_parser():
     rf = sub.add_parser('refine',
                         help='keep / relax / re-fit / remove / add on the existing PEQ bank '
                              '(writes nothing)')
+    rf.add_argument('--allow-shelves',action='store_true',
+                    help='preview one end shelf with PEQ cuts on repeated linear MMM, separate from plan edits')
+    rf.add_argument('--programme', choices=('pink', 'music'), default='pink')
     rf.add_argument('--afpx', required=True, help='the tune the measurement was taken through')
     rf.add_argument('--channels', nargs='+', type=int, required=True,
                     help='channel index(es) the measurement covers; several only if they '
@@ -4168,7 +4201,7 @@ def build_parser():
                     'sensitivity_db_1w, rated_w, amp_w, distances_m, cabin_gain_db, xmax_spl_1m_db, '
                     'box_loss_db, digital_margin_db}]}')
     pk.add_argument('--afpx', help='tune: digital margin per channel from its trims and EQ peaks')
-    pk.add_argument('--dsp-rate', type=float, help='DSP internal rate for the EQ model (default 96 kHz)')
+    pk.add_argument('--dsp-rate', type=float, help='confirmed DSP internal rate in Hz, required with --afpx')
     pk.add_argument('--listening-db', type=float, default=85.0, help='average level at the seat')
     pk.add_argument('--crest-db', type=float, default=15.0, help='music crest factor')
     pk.add_argument('--emma-step-db', type=float, default=6.0, help='the EMMA volume step')
@@ -4344,6 +4377,7 @@ def build_parser():
     bo.add_argument('--mid-hp', metavar='HZ,SLOPE', help="the midbasses' current high-pass")
     bo.add_argument('--out')
     ll = sub.add_parser('listening-level', help='ISO 226 voicing option for your listening level')
+    ll.add_argument('--programme', choices=('pink', 'music'), default='pink')
     ll.add_argument('--capture', help='calibrated full-system RTA capture (its header levels)')
     ll.add_argument('--volume-offset-db', type=float, default=0.0,
                     help='your listening volume minus the capture volume, dB')
@@ -4354,6 +4388,7 @@ def build_parser():
     ll.add_argument('--out')
 
     rn = sub.add_parser('road-noise', help='a driving voicing option from a road-noise capture')
+    rn.add_argument('--programme', choices=('pink', 'music'), default='pink')
     rn.add_argument('--noise', required=True, help='RTA while cruising, system off (passenger holds the mic)')
     rn.add_argument('--music', required=True, help='full-system pink-noise capture')
     rn.add_argument('--listening-offset-db', type=float, default=0.0,
@@ -4383,7 +4418,7 @@ def build_parser():
     fr.add_argument('--out')
 
     ts = sub.add_parser('test-signal', help='EXPERIMENTAL: write a periodic test-signal WAV')
-    ts.add_argument('--kind', choices=('pink-periodic', 'multitone-empty', 'lr-interleaved', 'quadrature', 'vocal-load'),
+    ts.add_argument('--kind', choices=('pink-periodic', 'multitone-empty', 'lr-interleaved', 'quadrature', 'vocal-load', 'anti-phase'),
                     required=True)
     ts.add_argument('--wav-out', required=True, help='new .wav path (a .json description goes beside it)')
     ts.add_argument('--rate', type=int, default=48000)
@@ -4524,7 +4559,7 @@ def _dispatch(args):
     elif args.cmd == 'apply':
         print(json.dumps(apply_plan(args.plan), indent=2))
     elif args.cmd in ('analyze', 'propose', 'source-audit', 'imaging', 'junction', 'probe', 'align', 'peak-budget',
-                      'common-eq', 'binaural', 'lr-phase', 'driver-stress', 'audition', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
+                      'common-eq', 'hardware-inspect', 'rear-fill', 'diagnose-heard', 'binaural', 'lr-phase', 'driver-stress', 'audition', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
                       'acoustic-xo', 'bass-optimize',
@@ -4544,7 +4579,11 @@ def _dispatch(args):
         import audition
         import binaural
         import lr_phase
-        report = {'binaural': binaural.command, 'lr-phase': lr_phase.command,
+        import diagnose_heard
+        import rear_fill
+        import hardware_inspect
+        report = {'diagnose-heard': diagnose_heard.command, 'hardware-inspect': hardware_inspect.command,
+                  'rear-fill': rear_fill.command, 'binaural': binaural.command, 'lr-phase': lr_phase.command,
                   'driver-stress': driver_stress.command, 'audition': audition.command,
                   'common-eq': common_eq.command, 'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,
                   'imaging': imaging, 'junction': junction, 'probe': probe, 'align': align_cmd, 'peak-budget': peak_budget_cmd,

@@ -948,15 +948,14 @@ def xo_check_cmd(args):
 
 
 # ------------------------------------------------------------------ C1
-def listening_phon(capture_path, offset_db=0.0):
-    """(phon estimate, how): the capture's C-weighted level from its header,
-    plus the listening-volume offset. A broadband level stands in for loudness
-    level -- an approximation, said so in the report."""
-    lv = measure.read_export_header(capture_path)['rew']['levels']
-    for key, what in (('dbc', 'dB C'), ('unw_22_22k_db', 'dB 22-22k unweighted'), ('dba', 'dB A')):
-        if lv.get(key) is not None:
-            return lv[key] + offset_db, 'capture %.1f %s %+.1f dB volume offset' % (lv[key], what, offset_db)
-    raise ValueError('%s carries no calibrated level note (REW RTA captures do): give '
+def listening_phon(capture_path, offset_db=0.0, programme="pink"):
+    """C-weighted calibration and spectrum-based relative loudness."""
+    dbc = measure.read_export_header(capture_path)['rew']['levels'].get('dbc')
+    if dbc is not None:
+        f, db, _, _ = measure.load_text_export(capture_path)
+        return (loudness.equivalent_pink_level(f, db, dbc + offset_db, programme),
+                'ERB equivalent flat pink level from %.1f dBC %+.1f dB offset' % (dbc, offset_db))
+    raise ValueError('%s carries no calibrated dBC level note (REW RTA captures do): give '
                      '--listening-db instead' % capture_path)
 
 
@@ -976,14 +975,19 @@ def shelf_for(freqs, comp_db, fit_band=(30.0, 300.0), hz_choices=(80.0, 100.0, 1
 
 
 def listening_level_cmd(args):
+    programme = getattr(args, 'programme', 'pink')
+    if args.listening_db is not None and programme != 'pink':
+        raise ValueError('music weighting needs a calibrated pink capture without --listening-db')
     if args.listening_db is not None:
         phon, how = float(args.listening_db), 'stated listening level %.1f dB' % args.listening_db
     elif args.capture:
-        phon, how = listening_phon(args.capture, args.volume_offset_db)
+        phon, how = listening_phon(args.capture, args.volume_offset_db, programme)
     else:
         raise ValueError('give --capture (with --volume-offset-db if you listen at another volume) '
                          'or --listening-db')
     ref = float(args.reference_phon)
+    if not all(np.isfinite([phon, ref, args.max_db])) or args.max_db < 0 or min(phon, ref) < 1:
+        raise ValueError('need finite positive levels and a non-negative shelf cap')
     freqs = measure.common_grid(20.0, 12500.0, 24)
     comp = loudness.compensation_db(freqs, phon, ref)
     notes = []
@@ -995,10 +999,13 @@ def listening_level_cmd(args):
     rows = [{'hz': round(float(c), 1), 'compensation_db': round(float(x), 1)}
             for c, x in zip(capture_audit.THIRD_OCT, loudness.compensation_db(capture_audit.THIRD_OCT, phon, ref))
             if c <= 12500]
-    out = {'meta': {'listening_phon': round(phon, 1), 'how': how, 'reference_phon': ref,
+    air = min(1., args.max_db, max(0., round(float(np.mean(comp[freqs >= 9000]))*4)/4))
+    out = {'meta': {'programme': programme, 'listening_phon': round(phon, 1), 'how': how, 'reference_phon': ref,
                     'model': 'ISO 226:2003 equal-loudness contours, relative to 1 kHz'},
            'compensation': rows,
            'voicing_option': {'low_shelf': shelf,
+                              'optional_air_shelf': ({'hz': 10000, 'gain_db': air}
+                                                     if phon < ref and air > 0 else None),
                               'half_strength_db': round(shelf['gain_db'] / 2 * 4) / 4,
                               'propose_voice': 'bass=%g' % shelf['gain_db'],
                               'voice_variants': '--bass-db %g %g --bass-hz %g' % (
@@ -1012,8 +1019,8 @@ def listening_level_cmd(args):
                'level-matched A/B variants (voice-variants, ab-make) -- your ears decide',
                'reference %.0f phon is the level the target is assumed voiced at; change it with '
                '--reference-phon' % ref,
-               'a broadband dB C level stands in for loudness level (phon): treat the result as '
-               'about +-2 dB']}
+               'Spectrum estimate is a flat pink equivalent proxy, not absolute phons. '
+               'Direct --listening-db supplies the proxy manually. Music assumes -3 dB/oct above 1 kHz.']}
     if args.capture:
         f, s, _p, _c = measure.load_text_export(args.capture)
         lows = capture_audit.band_levels(f, s + args.volume_offset_db, capture_audit.THIRD_OCT[:8])
@@ -1041,28 +1048,59 @@ def road_noise_cmd(args):
     centres = capture_audit.THIRD_OCT[capture_audit.THIRD_OCT <= 10000]
     noise = capture_audit.band_levels(fn, sn, centres)
     music = capture_audit.band_levels(fm, sm + args.listening_offset_db, centres)
+    programme = getattr(args, 'programme', 'pink')
+    music += loudness.programme_tilt(centres, programme)
+    if not np.isfinite(args.max_db) or args.max_db < 0:
+        raise ValueError('need a finite non-negative shelf cap')
     margin = music - noise
+    bass = (centres >= 24.) & (centres <= 400.)
+    if not np.all(np.isfinite(margin[bass])):
+        raise ValueError('road-noise needs matching music and noise bands across 25-400 Hz')
+    spread = loudness.excitation_pattern(centres, noise)
+    spread_margin = music - spread
+    # Compressed power difference between mixture and masker, relative
+    # to music alone. This is a ranking proxy, not a calibrated dB loss.
+    ratio = 10**(np.clip(-spread_margin, -120., 80.)/10.)
+    partial = (1 + ratio)**.3 - ratio**.3
     loss = np.where(np.isfinite(margin), masking_loss_db(margin), 0.0)
     loss = np.minimum(loss, 6.0)
     freqs = measure.common_grid(20.0, 10000.0, 24)
-    loss_f = np.interp(np.log10(freqs), np.log10(centres), loss)
+    spread_loss = np.minimum(6., masking_loss_db(spread_margin))
+    loss_f = np.interp(np.log10(freqs), np.log10(centres), np.nan_to_num(spread_loss))
     lo_shelf = shelf_for(freqs, loss_f, fit_band=(25.0, 400.0), hz_choices=(100.0, 150.0, 200.0, 300.0),
                          cap_db=args.max_db)
     rows = [{'hz': round(float(c), 1), 'music_db': None if not np.isfinite(m) else round(float(m), 1),
              'road_noise_db': None if not np.isfinite(n) else round(float(n), 1),
              'margin_db': None if not np.isfinite(g) else round(float(g), 1),
-             'masking_loss_db': round(float(x), 1)}
+             'masking_loss_db': round(float(x), 1) if np.isfinite(g) else None}
             for c, m, n, g, x in zip(centres, music, noise, margin, loss)]
+    for row, excitation, retained, estimate in zip(rows, spread, partial, spread_loss):
+        row.update(excitation_proxy_db=round(float(excitation), 2) if np.isfinite(excitation) else None,
+                   partial_loudness_fraction=round(float(retained), 3) if np.isfinite(retained) else None,
+                   spread_loss_proxy_db=round(float(estimate), 3) if np.isfinite(estimate) else None)
+    lower = (centres >= 150) & (centres <= 320)
+    remaining = spread_loss[lower] - tunelib.low_shelf_db(
+        centres[lower], lo_shelf['hz'], lo_shelf['q'], lo_shelf['gain_db'])
+    extra = min(1.5, args.max_db-lo_shelf['gain_db'], round(float(np.mean(remaining))*4)/4)
     masked = [r['hz'] for r in rows if r['margin_db'] is not None and r['margin_db'] < 6.0]
     hdr = measure.read_export_header(args.noise)['rew']
+    spread_masked = [round(float(c), 1) for c, g in zip(centres, spread_margin)
+                     if np.isfinite(g) and g < 6.]
     return {'meta': {'noise': args.noise, 'music': args.music,
                      'listening_offset_db': args.listening_offset_db,
                      'noise_dba': hdr['levels'].get('dba'),
-                     'model': 'band power share (approximate partial loudness)'},
-            'bands': rows, 'masked_bands_hz': masked,
-            'driving_variant': {'low_shelf': lo_shelf,
+                     'programme': programme,
+                     'model': 'Asymmetric Bark masker envelope and compressed power proxy. '
+                              'Music assumes -3 dB/oct above 1 kHz on a pink capture.'},
+            'bands': rows, 'masked_bands_hz': masked, 'spread_masked_bands_hz': spread_masked,
+            'parked_variant': {'label': 'Parked SQ', 'changes': []},
+            'driving_variant': {'low_shelf': lo_shelf, 'label': 'Highway Driving',
+                                'optional_bell': ({'hz': 220, 'q': .8, 'gain_db': extra}
+                                                  if extra >= .5 else None),
                                 'voice_variants': '--bass-db %g --bass-hz %g' % (lo_shelf['gain_db'], lo_shelf['hz'])},
             'notes': [
+                'Compare at matched loudness. Optional bell is a listening suggestion only and '
+                'is excluded from the shelf command. Verify gain headroom first.',
                 'voicing, not correction: write it as a separate variant file for a second preset '
                 '(voice-variants --confirm), never into the tune you voiced parked',
                 'choose between the parked and driving presets by blind A/B ON THE ROAD, switched '
@@ -1070,7 +1108,7 @@ def road_noise_cmd(args):
                 'the road-noise capture must be made by a passenger holding the mic, system off, '
                 'at your usual cruising speed and road surface',
                 'levels above the hearing-safety limits are not a goal: this rebalances the bass '
-                'the noise masks, it does not make the system louder overall']}
+                'the noise masks, it may increase overall level']}
 
 
 # ------------------------------------------------------------------ C3

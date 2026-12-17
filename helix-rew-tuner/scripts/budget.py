@@ -29,7 +29,7 @@ DEFAULT_CREST_DB = 15.0
 EMMA_STEP_DB = 6.0
 GROUP_KEYS = {'name', 'channels', 'sensitivity_db_1w', 'rated_w', 'amp_w', 'distances_m',
               'cabin_gain_db', 'xmax_spl_1m_db', 'box_loss_db', 'digital_margin_db',
-              'band_peak_offset_db', 'notes'}
+              'band_peak_offset_db', 'notes', 'excursion'}
 
 
 def _range(v):
@@ -123,6 +123,11 @@ def peak_budget(spec, margins=None, listening_db=85.0, crest_db=DEFAULT_CREST_DB
                      'verdict': ('ok' if lo >= g_need + step_db else
                                  'ok at the listening level, short after the EMMA step'
                                  if lo >= g_need else 'short at the listening level')})
+        if 'excursion' in g:
+            rows[-1]['excursion'] = excursion_advice(g['excursion'])
+            d = 1/np.asarray(g['distances_m'],float)
+            rows[-1]['coherent_bass_upper_bonus_db'] = round(
+                float(20*np.log10(d.sum()/np.linalg.norm(d))),3)
         if short > 0 and lim != 'rated power':
             rows[-1]['advice'] = ('do not boost this group; if it must be louder relative to the rest, '
                                   'cut the other groups instead')
@@ -161,6 +166,105 @@ def _selftest():
     print('budget selftest: ok')
 
 
+def excursion_advice(spec):
+    """Half-space piston estimate at 1 m. No inferred box, impedance or cabin."""
+    import tunelib
+    required = {'sd_cm2','xmax_mm','fs_hz','hpf_hz','slope_db_oct','family','dsp_rate_hz'}
+    if not isinstance(spec,dict) or set(spec)!=required:
+        raise ValueError('excursion requires '+', '.join(sorted(required)))
+    for k in required-{'family'}:
+        if type(spec[k]) not in (float,int) or not np.isfinite(spec[k]) or spec[k]<=0:
+            raise ValueError('expected positive excursion field '+k)
+    fs,hp,slope = spec['dsp_rate_hz'],spec['hpf_hz'],spec['slope_db_oct']
+    if not 40000<fs<=384000 or not 15<=hp<=200 or slope not in (6,12,18,24,30,36,42,48):
+        raise ValueError('invalid bass HPF, slope or DSP rate')
+    f = np.array([20.,25.,31.5,40.,50.,63.,80.,100.,125.,160.,200.])
+    # p_rms = rho * omega^2 * displacement volume / (2 pi r sqrt(2)).
+    volume = spec['sd_cm2']*1e-4*spec['xmax_mm']*.001
+    limit = 20*np.log10(1.2*2*np.pi*f**2*volume/(np.sqrt(2)*20e-6))
+    def demand(hz,db):
+        return np.abs(tunelib.crossover_H(f,'hp',spec['family'],db,hz,fs))/f**2
+    base = demand(hp,slope)
+    variants = [(hp+10,slope),(hp+15,slope)]
+    if slope<24:
+        variants.append((hp,24))
+    return dict(hz=f.tolist(),xmax_spl_1m_db=limit.round(2).tolist(),
+                hpf_check=tunelib.hpf_excursion_risk(hp,slope,spec['fs_hz']),
+                alternatives=[dict(hpf_hz=hz,slope_db_oct=db,
+                    peak_demand_change_db=round(float(20*np.log10(demand(hz,db).max()/base.max())),2))
+                    for hz,db in variants],
+                note='Advisory half-space piston estimate per driver at one metre. '
+                     'Relative demand assumes flat unfiltered pressure. No extra gain authorised. '
+                     'Coherent bonus assumes equal phase below 200 Hz and is excluded from margins.')
+
+
+def transient_screen(ch,bells,gain_db,fs):
+    """Periodic stress stimuli through the complex transfer, including phase."""
+    import tunelib as t
+    import afpx
+    def unknown(reason):
+        return dict(transient_status='unknown',transient_peak_dbfs=None,reason=reason)
+    if not 40000<fs<=384000 or not np.isfinite(gain_db):
+        raise ValueError('invalid DSP rate or gain')
+    sections = set()
+    for slot in ch['slots']:
+        code = slot['type_code']
+        if code in afpx.CROSSOVER_TYPES:
+            kind = afpx.TYPE[code]
+            if kind in sections or slot['G'] is None or (code=='9' and slot['G'] and not slot['bypassed']):
+                return unknown('ambiguous crossover sections or unsupported filter family')
+            sections.add(kind)
+            continue
+        if code not in ('1','3','4','17','19','20'):
+            return unknown('unmodelled filter type')
+        if slot['bypassed'] and code!='1':
+            return unknown('confirm bypassed bank and candidate mapping')
+    n = 1<<int(np.ceil(np.log2(.25*fs)))
+    f = np.fft.rfftfreq(n,1/fs)
+    h = np.ones(len(f),complex)
+    for k,idx in [('hp','31'),('lp','30')]:
+        hz = ch[k+'_hz']
+        if hz is not None:
+            if ch[k+'_char_idx']!=idx or ch[k+'_slope_db_oct']!=24:
+                return unknown('unsupported crossover characteristic')
+            h *= t.crossover_H(f,k,'LR',24,hz,fs)
+    if ch.get('phase_deg')!=0:
+        return unknown('verify channel Phase transfer first')
+    for kind,hz,q,g in ch['shelves']:
+        h *= t.shelf_H(f,kind.split('_')[0],hz,q,g,fs)
+    for hz,q,g in bells:
+        h *= t.peaking_H(f,hz,q,g,fs)
+    for slot in ch['slots']:
+        code = slot['type_code']
+        if code in ('19','20'):
+            if not slot['F'] or not 0<slot['F']<fs/2 or (code=='20' and not (slot['Q'] or 0)>0):
+                return unknown('invalid all-pass parameters')
+            h *= t.allpass_H(f,slot['F'],slot['Q'],1 if code=='19' else 2,fs)
+    if not np.isfinite(h).all():
+        raise ValueError('invalid transient transfer')
+    time = np.arange(n)/fs
+    rng = np.random.default_rng(802)
+    # Band limit and normalise each source to 0 dBFS sample peak.
+    x = np.stack([np.sign(np.sin(2*np.pi*8*np.arange(n)/n)),
+                  np.eye(1,n)[0],np.sin(2*np.pi*(58*time-1.8*np.exp(-50*time)))*np.exp(-26*time),
+                  rng.normal(size=n)*np.exp(-80*time),
+                  sum(np.sin(2*np.pi*hz*time) for hz in (173,346,690,1381,2753))])
+    spectra = np.fft.rfft(x)
+    spectra[:,f>18000] = 0
+    spectra /= np.max(np.abs(np.fft.irfft(spectra)),axis=1)[:,None]
+    z = spectra*h
+    peaks = np.max(abs(np.fft.irfft(z)),axis=1)
+    true = np.max(abs(np.fft.irfft(z,n=4*n)*4),axis=1)
+    db = gain_db+20*np.log10(max(true))
+    return dict(transient_status='simulated',transient_peak_dbfs=float(db),
+                sample_peak_dbfs=float(gain_db+20*np.log10(max(peaks))),
+                full_chain_sine_peak_dbfs=float(gain_db+20*np.log10(max(abs(h)))),
+                stimulus=['square','impulse','kick','snare','multitone'][int(np.argmax(true))],
+                attenuation_for_test_db=max(0.,float(db)),
+                scope='Periodic sample-normalised tests, 4x peak estimate, coherent route bound. '
+                      'No guarantee for programme peaks, internal stages or dynamic processing.')
+
+
 def routing_model(path, xml, fs):
     """Coherent worst-case input bound, output trim and enabled EQ.
     Route coefficients must be supplied explicitly by the operator.
@@ -190,6 +294,11 @@ def routing_model(path, xml, fs):
             base += func(f,hz,q,gain,fs)
         fixed[i] = route,base
 
+    from functools import lru_cache
+    @lru_cache(maxsize=128)
+    def screen(i,bank):
+        return transient_screen(channels[i],bank,fixed[i][0]+levels[i]['db'],fs)
+
     def report(banks=None):
         result = {}
         for i,(route,base) in fixed.items():
@@ -197,8 +306,10 @@ def routing_model(path, xml, fs):
             peak = float(np.max(base+tunelib.cascade_db(f,bells,fs)))
             if not math.isfinite(peak):
                 raise ValueError('invalid routing or EQ transfer')
-            result[i] = dict(coherent_input_dbfs=route, output_peak_dbfs=peak,
-                             output_reserve_db=-peak,possible_overload=peak>1e-6)
+            transient = screen(i,tuple(map(tuple,bells)))
+            stress = transient['transient_peak_dbfs']
+            result[i] = dict(**transient,coherent_input_dbfs=route, output_peak_dbfs=peak,
+                             output_reserve_db=-peak,possible_overload=peak>1e-6 or (stress is not None and stress>1e-6))
         return result
     return report
 

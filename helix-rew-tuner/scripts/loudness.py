@@ -114,7 +114,7 @@ def programme_sones(freqs, level_db, band=(40.0, 16000.0), step=0.25):
     return float(np.sum(sones_from_phon(phon_from_spl(fc, band_spl))) * step)
 
 
-def equal_loudness_change_db(freqs, before_db, after_db, level_db=80.0, band=(40.0, 16000.0)):
+def equal_loudness_change_db(freqs, before_db, after_db, level_db=80.0, band=(40.0, 16000.0), programme="pink"):
     """dB by which `after` is LOUDER than `before` (positive = after louder):
     minus the broadband gain that makes `after` exactly as loud as `before`,
     with `before` playing at level_db overall. Use it to level-match two
@@ -122,6 +122,8 @@ def equal_loudness_change_db(freqs, before_db, after_db, level_db=80.0, band=(40
     (absolute level is not needed; level_db sets it)."""
     f = np.asarray(freqs, dtype=float)
     b, a = np.asarray(before_db, dtype=float), np.asarray(after_db, dtype=float)
+    tilt = programme_tilt(f, programme)
+    b, a = b + tilt, a + tilt
     ok = np.isfinite(a) & np.isfinite(b)
     f, b, a = f[ok], b[ok], a[ok]
     sel = (f >= band[0]) & (f <= band[1])
@@ -137,3 +139,89 @@ def equal_loudness_change_db(freqs, before_db, after_db, level_db=80.0, band=(40
         else:
             lo = mid
     return float(-0.5 * (lo + hi))
+
+
+def programme_tilt(freqs, programme):
+    """Assumed programme per octave relative to pink. No IEC calibration."""
+    f = np.asarray(freqs, dtype=float)
+    if programme == 'pink':
+        return np.zeros_like(f)
+    if programme == 'music':
+        return -3.0 * np.log2(np.maximum(1.0, f / 1000.0))
+    raise ValueError('expected pink or music')
+
+
+def equivalent_pink_level(freqs, response, dbc, programme='pink'):
+    """ERB model equivalent flat pink level, a relative phon proxy only.
+
+    Normalize the measured pink response and a flat reference to the same
+    C-weighted power before comparing their integrated loudness. The music
+    option models a programme change at fixed gain after that calibration.
+    """
+    f = np.geomspace(40., 12500., 400)
+    x = np.asarray(freqs, float)
+    y = np.asarray(response, float)
+    good = np.isfinite(x) & np.isfinite(y) & (x > 0)
+    x, y = x[good], y[good]
+    gaps = np.diff(np.log2(np.clip(x, 40., 12500.)))
+    if (len(x) < 8 or x[0] > 40 or x[-1] < 12500 or np.any(np.diff(x) <= 0)
+            or np.any(gaps > .5) or not np.isfinite(dbc)):
+        raise ValueError('need a continuous 40 Hz to 12.5 kHz pink response')
+    trace = np.interp(np.log(f), np.log(x), y)
+    c = 20 * np.log10((12200 * f)**2 / ((f*f + 20.6**2) * (f*f + 12200**2))) + .06
+
+    def calibrated(db):
+        return db + dbc - 10 * np.log10(np.sum(10**((db+c)/10)))
+
+    flat = calibrated(np.zeros_like(f))
+    observed = calibrated(trace) + programme_tilt(f, programme)
+    delta = equal_loudness_change_db(f, flat, observed, level_db=flat[0]+10*np.log10(len(f)),
+                                    band=(40., 12500.))
+    if abs(delta) >= 11.999:
+        raise ValueError('spectrum outside the loudness model matching range')
+    return float(dbc + delta)
+
+
+def bark(freqs):
+    f = np.asarray(freqs, float)
+    return 13 * np.arctan(.00076*f) + 3.5*np.arctan((f/7500.)**2)
+
+
+def excitation_pattern(freqs, noise_db):
+    """Asymmetric masker envelope proxy. Use max to avoid counting
+    correlated neighbouring RTA bands several times. Never fill data gaps."""
+    z = bark(freqs)
+    levels = np.asarray(noise_db, float)
+    live = np.isfinite(levels)
+    out = np.full_like(levels, np.nan)
+    if live.any():
+        dz = z[live, None] - z[live]
+        slope = np.clip(24 - .35 * (levels[live] - 35), 5., 24.)
+        out[live] = np.max(levels[live] - np.abs(dz)*np.where(dz > 0, slope, 27.), axis=1)
+    return out
+
+
+def brightness(freqs, measured, target, support):
+    """Target-relative upper-band checks. Dimensionless sharpness proxy,
+    not DIN acum. Assumes a common log grid and a pink test signal."""
+    f = np.asarray(freqs, float)
+    db, ref = np.asarray(measured, float), np.asarray(target, float)
+    live = np.asarray(support, bool) & np.isfinite(db) & np.isfinite(ref)
+    body = (f >= 1000) & (f <= 4000)
+    hiss = (f >= 5500) & (f <= 9000)
+    band = (f >= 1000) & (f <= 9000)
+    if (body.sum() < 8 or hiss.sum() < 4 or not live[band].all()
+            or f[band].min() > 1100 or f[band].max() < 8500
+            or np.max(np.diff(np.log2(f[band]))) > .35):
+        return {'status': 'missing_evidence'}
+    z = bark(f[band])
+    w = z * np.exp(.17 * np.maximum(z - 15.8, 0.))
+    def index(curve):
+        return float(np.average(w, weights=10**((curve[band]-np.mean(curve[body]))*.03)))
+    residual = db - ref
+    excess = float(np.mean(residual[hiss]) - np.mean(residual[body]))
+    return {'status': 'advisory', 'sharpness_proxy': round(index(db), 3),
+            'target_sharpness_proxy': round(index(ref), 3),
+            'sibilance_excess_db': round(excess, 2), 'check_sibilance': excess >= 2.,
+            'model': '1-9 kHz compressed Bark-weighted index (not acum). Listen for excess S sounds '
+                     'when 5.5-9 kHz exceeds 1-4 kHz by 2 dB relative to target.'}
