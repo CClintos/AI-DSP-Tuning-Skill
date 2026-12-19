@@ -6076,6 +6076,132 @@ def source_bandwidth_limits(freqs, trace_db, ref_band=(300.0, 3000.0), drop_db=6
             'threshold_db': round(thresh, 2)}
 
 
+# --------------------------------------------------------------------------
+# PSYCHOACOUSTIC HELPERS (v1.46.0)
+def better_ear_boost_screen(freqs, position_traces, bands,
+                            span_block_db=4.0, span_warn_db=3.0,
+                            excess_threshold_db=1.5, min_freq_hz=250.0,
+                            min_boost_db=0.25, smooth_oct=1.0 / 6.0,
+                            align_levels=True, alignment_band=(100.0, 10000.0)):
+    """Screen candidate boosts against ear-to-ear / multi-position comb divergence.
+
+    Based on the better-ear effect (Brueggen; Toole & Olive; Shinn-Cunningham):
+    when positions disagree sharply at a frequency (e.g. 5-6 dB across head
+    width near 750 Hz), boosting the spatial-average dip drives the un-notched
+    ear into a coloration peak while failing to fix the reflection null.
+    Returns (rows, summary) mirroring gate_boost_bands."""
+    if len(position_traces) < 2:
+        raise ValueError('need >= 2 position traces (got %d)' % len(position_traces))
+    freqs = np.asarray(freqs, dtype=float)
+    db_traces = []
+    for t in position_traces:
+        arr = np.asarray(t)
+        db = 20.0 * np.log10(np.maximum(np.abs(arr), 1e-30)) if np.iscomplexobj(arr) else arr.astype(float)
+        db_traces.append(db)
+    stack = np.stack(db_traces, axis=0)
+    if align_levels:
+        reference = np.median(stack, axis=0)
+        align_sel = ((freqs >= alignment_band[0]) & (freqs <= alignment_band[1])
+                     & np.all(np.isfinite(stack), axis=0))
+        if not np.any(align_sel):
+            raise ValueError('alignment_band has no finite samples on the frequency grid')
+        weights = audibility_weight(freqs[align_sel])
+        for i, trace in enumerate(stack):
+            stack[i] = trace - weighted_median((trace - reference)[align_sel], weights)
+    if smooth_oct and smooth_oct > 0:
+        stack = np.stack([octave_smooth_log(freqs, tr, smooth_oct) for tr in stack], axis=0)
+    mean_db = np.mean(stack, axis=0)
+    min_db = np.min(stack, axis=0)
+    max_db = np.max(stack, axis=0)
+    span_db = max_db - min_db
+    max_excess_db = max_db - mean_db
+
+    rows, counts = [], {'ALLOW': 0, 'WARN': 0, 'BLOCK': 0, 'N/A': 0}
+    for F, Q, G in bands:
+        f_hz, q_val, g_db = float(F), float(Q), float(G)
+        if g_db <= min_boost_db:
+            row = {'f_hz': f_hz, 'q': q_val, 'gain_db': g_db, 'verdict': 'N/A',
+                   'span_db': None, 'max_position_excess_db': None,
+                   'post_boost_excess_db': None,
+                   'note': 'cut -- better-ear comb screen does not apply'}
+        elif f_hz < min_freq_hz:
+            row = {'f_hz': f_hz, 'q': q_val, 'gain_db': g_db, 'verdict': 'N/A',
+                   'span_db': None, 'max_position_excess_db': None,
+                   'post_boost_excess_db': None,
+                   'note': 'below ear-comb band -- check modal/sub coupling instead'}
+        else:
+            idx = int(np.argmin(np.abs(freqs - f_hz)))
+            span = float(span_db[idx])
+            max_exc = float(max_excess_db[idx])
+            post = max_exc + g_db
+            if span >= span_block_db and post >= excess_threshold_db:
+                verdict = 'BLOCK'
+                note = ('ear/position spread %.1f dB; boost pushes best ear to %+.1f dB '
+                        'above mean -- leave unboosted or verify by ear' % (span, post))
+            elif span >= span_warn_db or post >= excess_threshold_db:
+                verdict = 'WARN'
+                note = ('moderate spread %.1f dB / post-boost excess %+.1f dB -- '
+                        'audition carefully before keeping' % (span, post))
+            else:
+                verdict = 'ALLOW'
+                note = 'consistent across positions (spread %.1f dB)' % span
+            row = {'f_hz': f_hz, 'q': q_val, 'gain_db': g_db, 'verdict': verdict,
+                   'span_db': round(span, 2),
+                   'max_position_excess_db': round(max_exc, 2),
+                   'post_boost_excess_db': round(post, 2),
+                   'note': note}
+        counts[row['verdict']] += 1
+        rows.append(row)
+    worst = ('BLOCK' if counts['BLOCK'] else
+             'WARN' if counts['WARN'] else
+             'ALLOW' if counts['ALLOW'] else 'N/A')
+    return rows, {'counts': counts, 'worst': worst}
+
+
+def peq_approx_low_shelf(f_shelf, q_shelf, gain_db, band=(25.0, 400.0), fs=FS):
+    """Approximate a low shelf with one Helix-legal broad PEQ (Q>=0.5, 0.25 dB step).
+
+    Useful when Slot 0 (dF=25) is already occupied by a PEQ on one or more
+    channels so a linked sub + midbass road-noise shelf can still share the
+    exact same magnitude shape across all target channels."""
+    f_shelf = float(f_shelf)
+    q_shelf = float(q_shelf)
+    gain_db = float(gain_db)
+    lo, hi = float(band[0]), float(band[1])
+    fs = float(fs)
+    if (not np.isfinite([f_shelf, q_shelf, gain_db, lo, hi, fs]).all()
+            or f_shelf <= 0 or q_shelf <= 0 or gain_db == 0.0
+            or lo <= 0 or lo >= hi or fs <= 0):
+        raise ValueError('invalid parameters for peq_approx_low_shelf')
+    grid = np.geomspace(lo, hi, 240)
+    target = low_shelf_db(grid, f_shelf, q_shelf, gain_db, fs=fs)
+    f_lo = max(20.0, 0.25 * f_shelf)
+    f_hi = min(160.0, 0.9 * f_shelf)
+    if f_hi < f_lo:
+        f_hi = f_lo
+    f_cands = np.arange(f_lo, f_hi + 1e-9, 2.5)
+    q_cands = np.arange(0.50, 1.00 + 1e-9, 0.05)
+    g_step_base = round(gain_db * 4.0) / 4.0
+    g_cands = [round(g_step_base + d, 2) for d in (-0.5, -0.25, 0.0, 0.25, 0.5)]
+    g_cands = [g for g in g_cands if g != 0.0 and (g > 0) == (gain_db > 0)]
+    if not g_cands:
+        g_cands = [g_step_base if g_step_base != 0.0 else (0.25 if gain_db > 0 else -0.25)]
+    best_rmse = float('inf')
+    best = (float(f_cands[0]), float(q_cands[0]), float(g_cands[0]))
+    for f0 in f_cands:
+        for q0 in q_cands:
+            for g0 in g_cands:
+                curve = peaking_db(grid, float(f0), float(q0), float(g0), fs=fs)
+                rmse = float(np.sqrt(np.mean((curve - target) ** 2)))
+                if rmse < best_rmse:
+                    best_rmse = rmse
+                    best = (float(f0), float(q0), float(g0))
+    return {'F': round(best[0], 2), 'Q': round(best[1], 2), 'G': round(best[2], 2),
+            'rmse_db': round(best_rmse, 4),
+            'target_shelf': {'F': f_shelf, 'Q': q_shelf, 'G': gain_db},
+            'band_hz': [lo, hi]}
+
+
 if __name__ == '__main__':
     import struct
 

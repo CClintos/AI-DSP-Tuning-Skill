@@ -2,6 +2,16 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.46.0
+
+- Added `tunelib.better_ear_boost_screen` to screen candidate boosts against ear-to-ear / multi-position comb divergence (flagging dips where boosting drives the un-notched ear into a coloration peak).
+- Added `tunelib.peq_approx_low_shelf` and `pipeline.py voice-variants --allow-peq-shelf-fallback` so linked sub + front midbass road-noise lifts can share one broad PEQ approximation in free middle slots when Helix Slot 0 (`dF=25`) is occupied.
+- Extended `rear-fill` with 500–3500 Hz 1/6-oct peak glare screening (`peak_rear_minus_front_db`, `peak_glare_hz`, `peak_glare_warning`) and `delay_zone` classification (Barron `<15 ms` short-coloration risk, `15–25 ms` sweet spot, `25–30 ms` near-echo, `>30 ms` echo risk).
+- Extended `binaural` with `comb_boost_risk_bands` (`|ILD| >= 4 dB` across 250–4000 Hz).
+- Extended `hardware-inspect` with `boost_q_violations` (active PEQ boosts with `Q > 3.0`).
+- Updated `road-noise` advisory notes to recommend linked sub + midbass low shelves (rather than sub-only gain) and leaving treble flat before trialling a gentle `3–4 kHz` high shelf on the road.
+- Added `references/by_ear_voicing.md` and updated `core_workflow.md`, `methodology.md`, and `SKILL.md` routing with psychoacoustic guardrails, rear-fill stereo-MMM audit guidance, cross-date validation discipline, and non-ACO Helix notes.
+
 ## 1.45.0
 
 - Use `diagnose-heard`, `listening-level`, `road-noise`, `hardware-inspect` and `rear-fill` for advisory checks. Screen transient and excursion risk with `peak-budget` (explicit DSP rate required with AFPX). Compare a joint shelf and PEQ preview via `refine --allow-shelves`.

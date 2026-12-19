@@ -3187,9 +3187,39 @@ def voice_variants(args):
         hz = getattr(args, kind + '_hz')
         q = getattr(args, kind + '_q', None) or args.q
         edits, curve_spec = [], None
+        use_peq_fallback = False
+        fallback_approx = None
+        if kind == 'bass' and getattr(args, 'allow_peq_shelf_fallback', False):
+            for c in channels:
+                if not 0 <= c < len(chans):
+                    raise ValueError('channel %d does not exist' % c)
+                ls_slot = next((sl for sl in chans[c]['slots'] if sl['dF'] == end), None)
+                if ls_slot is None or (not ls_slot['free'] and ls_slot['type_code'] != code):
+                    use_peq_fallback = True
+                    break
+        if use_peq_fallback:
+            rate_for_fit = getattr(args, 'dsp_rate', None) or tunelib.FS
+            if not np.isfinite(rate_for_fit) or rate_for_fit <= 40000:
+                raise ValueError('invalid variant sample rate')
+            fallback_approx = tunelib.peq_approx_low_shelf(
+                float(hz), float(q), step, fs=rate_for_fit)
         for c in channels:
             if not 0 <= c < len(chans):
                 raise ValueError('channel %d does not exist' % c)
+            if use_peq_fallback:
+                slot = next((sl for sl in chans[c]['slots']
+                             if sl['free'] and sl['dF'] not in ('25', '20000')), None)
+                if slot is None:
+                    raise ValueError('channel %d has no free PEQ slot for low-shelf fallback' % c)
+                edit = {'id': 'voice-%s%+.2f-ch%d' % (kind, step, c), 'kind': 'filter_slot',
+                        'channel': c, 'slot': slot['slot_index'], 'type_code': '17',
+                        'F': float(fallback_approx['F']), 'Q': float(fallback_approx['Q']),
+                        'G': float(fallback_approx['G'])}
+                spec = (float(fallback_approx['F']), float(fallback_approx['Q']),
+                        float(fallback_approx['G']))
+                curve_spec = curve_spec or spec
+                edits.append(edit)
+                continue
             slot = next((sl for sl in chans[c]['slots']
                          if (sl['free'] and sl['dF'] not in ('25', '20000') if end is None
                              else sl['dF'] == end)), None)
@@ -3215,8 +3245,9 @@ def voice_variants(args):
         rate = getattr(args, 'dsp_rate', None)
         if rate is not None and (not np.isfinite(rate) or rate <= 40000):
             raise ValueError('invalid variant sample rate')
-        response = {'bass': tunelib.low_shelf_db, 'treble': tunelib.high_shelf_db}.get(
-            kind, tunelib.peaking_db)
+        response = (tunelib.peaking_db if use_peq_fallback else
+                    {'bass': tunelib.low_shelf_db, 'treble': tunelib.high_shelf_db}.get(
+                        kind, tunelib.peaking_db))
         shelf = response(freqs, F, Q, G, fs=rate or tunelib.FS)
         loud = loudness.equal_loudness_change_db(freqs, program, program + shelf)
         name = '%s%+.2fdB' % (kind, step)
@@ -3227,6 +3258,8 @@ def voice_variants(args):
                'predicted_loudness_change_db': round(loud, 2),
                'ab_make': ('pipeline.py ab-make --a %s --b %s --loudness-db %.2f --out-dir '
                            '<dir> --confirm-trim' % (args.afpx, path, loud))}
+        if use_peq_fallback:
+            row['peq_shelf_fallback'] = fallback_approx
         if args.confirm:
             if os.path.exists(path):
                 raise ValueError('%s already exists -- use a fresh --out-dir' % path)
@@ -4092,6 +4125,9 @@ def build_parser():
     vv.add_argument('--distance-channels', nargs='+', type=int, help='the channels that play 4 kHz')
     vv.add_argument('--distance-hz', type=float, default=4000.0)
     vv.add_argument('--distance-q', type=float, default=1.0)
+    vv.add_argument('--allow-peq-shelf-fallback', action='store_true',
+                    help='for bass variants, use one shared broad PEQ in a free middle slot '
+                         'on all target channels when Slot 0 (dF=25) is unavailable')
     vv.add_argument('--confirm', action='store_true', help='write the variant files')
     vv.add_argument('--out')
 

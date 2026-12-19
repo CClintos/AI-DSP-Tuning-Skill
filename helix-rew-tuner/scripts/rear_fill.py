@@ -40,19 +40,53 @@ def screen(f, front, rear, matched, lag):
     leakage = {label:round(level(rear,lo,hi)-ref,2) for label,lo,hi in (
         ('80_160',80,160),('4500_9000',4500,9000))}
     delta = round(ref-level(front,500,2000),2) if matched else None
+    peak_db = peak_hz = peak_warn = None
+    if matched:
+        diff = rear - front
+        sel_idx = np.flatnonzero((f >= 500) & (f <= 3500))
+        if len(sel_idx) >= 3:
+            logf = np.log2(f)
+            half_oct = 1.0 / 12.0
+            smoothed = np.array([
+                float(np.mean(diff[(logf >= logf[i] - half_oct) & (logf <= logf[i] + half_oct)]))
+                for i in sel_idx
+            ])
+            best = int(np.argmax(smoothed))
+            peak_db = round(float(smoothed[best]), 2)
+            peak_hz = round(float(f[sel_idx[best]]), 1)
+            peak_warn = bool(peak_db > -6.0)
+    if lag is None:
+        delay_zone = None
+    elif lag <= 0:
+        delay_zone = 'leading_or_zero'
+    elif lag < 15:
+        delay_zone = 'short_coloration_risk'
+    elif lag <= 25:
+        delay_zone = 'sweet_spot'
+    elif lag <= 30:
+        delay_zone = 'near_echo_threshold'
+    else:
+        delay_zone = 'echo_risk'
     trials = [] if not matched else [
         dict(target_db=t, trim_delta_db=round(t-delta,2)) for t in (-12,-15) if t<=delta]
     return dict(status='advisory',rear_minus_front_db=delta,
                 level_in_range=None if delta is None else -16<=delta<=-10,
+                peak_rear_minus_front_db=peak_db, peak_glare_hz=peak_hz,
+                peak_glare_warning=peak_warn,
                 stopbands_vs_mid_db=leakage,possible_leakage=max(leakage.values())>-10,
                 rear_later_ms=lag, delay_in_range=None if lag is None else 15<=lag<=25,
+                delay_zone=delay_zone,
                 trial_delay_delta_ms=None if lag is None or not 0<lag<15 else round(20-lag,3),
                 attenuation_trials=trials,
                 note='500-2000 Hz log-frequency mean power. Check rear bandwidth near 250-3500 Hz. '
                      'Stopband energy can include noise. Ranges are trial preferences, not limits. '
                      'Delay uses saved loopback peaks only. Check for reflections and echo. '
                      'Test delay separately, confirm routing and headroom, then blind compare '
-                     'trim cuts with overall playback loudness rematched. No edits approved.')
+                     'trim cuts with overall playback loudness rematched. '
+                     'peak_glare_warning screens 500-3500 Hz 1/6-oct spikes hidden by the broadband '
+                     'mean, and delay_zone flags <15 ms short-delay coloration risk and >30 ms echo '
+                     'risk (preserve L/R rear delay offset when shifting both channels equally). '
+                     'No edits approved.')
 
 
 def command(args):

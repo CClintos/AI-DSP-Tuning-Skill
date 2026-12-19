@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-[Download the skill](helix-rew-tuner.skill) (currently `1.45.0`).
+[Download the skill](helix-rew-tuner.skill) (currently `1.46.0`).
 
 ## How it helps
 
@@ -10,23 +10,47 @@ Your car, speakers, listening position and musical preferences all affect the re
 
 It can help you improve the overall balance, investigate bass that sounds weak or uneven, check the left and right sides, and work towards a more centred soundstage. It can also examine an existing tune, suggest practical changes and compare fresh measurements after you try them.
 
-## Why use this instead of auto EQ alone?
+## Why this beats simple auto-EQ / graph-matching apps
 
-Many automatic EQ tools focus on bringing a measured curve closer to a target. That can be useful, but a better-looking graph alone doesn't guarantee better sound.
+Many automatic EQ apps take one microphone curve and apply greedy filters until the line looks flat. That can be a handy rough start, but a prettier single-mic graph does not guarantee a better-sounding car — and in several common car-audio traps it actively makes the sound worse.
 
-Auto EQ can be a useful starting point. This skill goes further by combining measurement analysis and DSP calculations with the reasoning of the AI model you choose. The assistant can consider your car, equipment, speaker locations, current tune, listening notes and goals together. It can explain what it recommends, compare options, and ask for another measurement when the evidence is unclear.
+| Real-world car-audio trap | Simple auto-EQ / graph matcher | AI DSP Tuning Skill |
+|---|---|---|
+| **Ear-divergent cabin combs** (e.g. side-glass reflection near 750 Hz) | Boosts the spatial-average dip, driving the unaffected ear into a nasal coloration peak. | Screens multi-position and ear-to-ear spread (`better_ear_boost_screen`, `binaural`) and leaves comb dips unboosted. |
+| **Phase cancellations vs real tonal faults** | Burns amplifier headroom trying to fill destructive crossover or L/R nulls. | Checks interference, excess phase, and crossover summation before allowing any boost. |
+| **Differential (`L−R`) rear fill** | Invisible on mono sweeps, so rear glare and vocal pull go unnoticed. | Checks isolated rear-vs-front level, 500–3500 Hz peak glare, bandwidth, and Barron delay zones (`15–25 ms`). |
+| **Parked SQ vs highway driving** | Turning up the sub knob drags bass into the boot as the acoustic crossover shifts upward. | Models road-noise masking and applies linked sub + midbass low shelves (with a PEQ fallback when Helix Slot 0 is full) so bass stays on the dash. |
+| **Overfitting & fighting filter stacks** | Stacks narrow opposing filters onto one short mic pass or tweaks one band at a time. | Uses repeatability floors, cross-date validation, joint cluster refinement, and treats "stop" as a valid win. |
+| **Hardware safety & file integrity** | Overwrites presets or quietly alters crossovers, sample rates, or L/R pairs. | Never modifies the source tune, never writes crossovers, flags inherited `Q > 3` boosts and headroom limits, and round-trip lints every `.afpx` write. |
 
-For example, a dip in the bass might be improved with EQ, or it might be caused by speakers cancelling each other. The skill can compare left, right and combined measurements to help investigate before suggesting a boost. It also checks nearby frequencies, so improving one area doesn't unnecessarily worsen another.
+## Why a frontier AI model + deterministic scripts matters
 
-The assistant can work with a set of measurements to build a fuller picture of the system. It can compare individual speakers with the combined response, look at left and right separately, and check repeated measurements or different listening positions. That can help identify problems that appear consistently, find where speakers may be interacting, and spot changes that only help in one position. The conclusions depend on which measurements are available and how consistently they were taken.
+A car DSP tune is a judgment problem built on top of strict maths. Neither a standalone chatbot nor a blind auto-EQ script solves both halves well on its own:
 
-A capable frontier model can use your context to adapt the workflow and explain its decisions in conversation. Results depend on the model, the information you provide and the measurements available. A good score or graph cannot guarantee better sound. Listen and remeasure after changes.
+- **Deterministic Python scripts handle the maths and file safety.** Exact biquads at your confirmed DSP sample rate, phase/coherence/repeatability checks, multi-position leave-one-out validation, loudness matching, and binary `.afpx` round-trip verification all run in tested code. The AI never guesses filter bytes or calculates frequency responses in its head.
+- **The frontier model handles engineering judgment.** It reads your car's real context (LHD/RHD seating, 2-way directivity jump, rear-fill routing, ACO vs non-ACO Helix limits), weighs conflicting captures across dates, translates what you hear into targeted checks, pushes back when the data is weak, and guides you through blind level-matched A/B and by-ear voicing when recapturing isn't practical.
+
+## What the skill can do
+
+- **Measurement & capture intelligence:** Plan REW sweeps or MMM passes (`capture-plan`), audit existing `.mdat` sessions or text exports (`capture-audit`, `next`), check repeatability across passes, and detect dynamic/loudness-contour head units (`source-audit`).
+- **Tone, EQ & bass/crossover analysis:** Jointly propose and refine PEQ banks (`propose`, `refine`, `stereo-refine`), solve sub and front midbasses together (`bass-optimize`, `mmm-align`), check acoustic crossover roll-offs (`acoustic-xo`), flag ringing and driver stress (`finish`, `driver-stress`), and screen clean-output headroom (`peak-budget`).
+- **Imaging, binaural & rear-fill diagnostics:** Track frequency-dependent phantom centre pull (`imaging`), compare left/right ear sweeps (`binaural`) and L/R phase options (`lr-phase`), and audit differential rear-fill level, peak glare, and delay zones (`rear-fill`).
+- **Real-world voicing (parked SQ vs daily driving):** Separate voicing taste from measurement correction (`voice-variants`, `--allow-peq-shelf-fallback`), estimate ISO 226 level shifts (`listening-level`) and road-noise masking (`road-noise`), build blind level-matched A/B tests (`ab-make`, `ab-result`), preview EQ on WAV clips (`audition`), and follow a science-backed by-ear protocol (`references/by_ear_voicing.md`).
+- **Safe DSP file verification:** Read-only hardware inspection including inherited `Q > 3` boost audits (`hardware-inspect`), strict `plan` → per-edit confirmation → `apply` writes that never alter the source tune or crossovers, and before/after verification on fresh captures (`verify`).
 
 ## Moving microphone measurements
 
 If you tune with the moving mic method (MMM), you can use your REW RTA measurements to analyse and optimise EQ. Repeated captures help the skill find changes that hold up across measurements. Left, right and combined captures can help it investigate midbass summation.
 
 MMM shows the averaged frequency response. Timed sweeps are still needed for phase and delay analysis.
+
+## New in v1.46
+
+- **Better-ear comb boost screening.** `tunelib.better_ear_boost_screen` and `binaural` (`comb_boost_risk_bands`) flag ear-divergent bands where boosting a spatial-average dip risks pushing the un-notched ear into a coloration peak.
+- **Rear-fill glare & delay-zone checks.** `rear-fill` now screens 500–3500 Hz 1/6-oct peak spikes hidden by the broadband mean and classifies net rear delay into short-coloration risk (`<15 ms`), sweet spot (`15–25 ms`), near-echo (`25–30 ms`), and echo risk (`>30 ms`).
+- **Baseline boost-Q audit.** `hardware-inspect` reports active PEQ boosts with `Q > 3.0` (`boost_q_violations`) inherited from stock or legacy tunes.
+- **Linked daily driving shelf fallback.** `voice-variants --allow-peq-shelf-fallback` fits one shared broad PEQ into a free middle slot across sub and front midbass channels when Slot 0 (`dF=25`) is already occupied, keeping the crossover locked on the dash.
+- **By-ear final voicing guide.** New `references/by_ear_voicing.md` distils a safe, science-backed parked-vs-daily voicing protocol without needing new microphone captures, separating real psychoacoustics from audiophile folklore.
 
 ## New in v1.45
 

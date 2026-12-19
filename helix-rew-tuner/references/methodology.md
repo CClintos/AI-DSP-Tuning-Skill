@@ -81,6 +81,7 @@ before correcting, and prefer doing less.**
 - [Crossover what-ifs](#crossover-what-ifs-modelled-never-written)
 - [Bass is a level decision first](#bass-is-a-level-decision-before-it-is-an-eq-decision)
 - [Stopping is a valid outcome](#stopping-is-a-valid-and-often-correct-outcome)
+- [Psychoacoustic guardrails and by-ear voicing](#psychoacoustic-guardrails-and-by-ear-voicing)
 
 ## Audit the source before correcting the system
 
@@ -3027,3 +3028,48 @@ limits, bass trial selection and actual-system voicing matches, read
 `audible_tuning.md`. Pipeline refinement now uses `fixed_anchor=True`: the baseline
 passband reference is held through every candidate and final judgement. The low-level
 legacy shape-only option is not the pipeline default.
+
+## Psychoacoustic guardrails and by-ear voicing
+
+Single-microphone RTA/MMM averages solve tonal balance but discard binaural
+directionality, ear-to-ear reflection asymmetry, short-delay coloration, and
+highway masking. Five guardrails close that gap:
+
+- **Better-ear comb rule (`tunelib.better_ear_boost_screen`, `binaural`):**
+  When nearby positions or left/right ear sweeps diverge by `4–6+ dB` above
+  `250 Hz` (for example ~750 Hz next to side glass), boosting a spatial-average
+  dip leaves the reflection null intact while driving the un-notched ear into a
+  coloration peak (Shinn-Cunningham 2005; Brueggen; Buecklein 1981). Leave
+  ear-divergent dips unboosted unless dry vocals confirm hollowness at both ears.
+- **Rear-fill peak glare and Barron delay zones (`rear-fill`):**
+  Even when `500–2000 Hz` broadband power sits near `-12 dB`, a narrow
+  `500–3500 Hz` spike (`peak_rear_minus_front_db > -6 dB`) pulls vocals and
+  ambience rearward on stereo music. Keep net extra delay inside `15–25 ms`
+  (`sweet_spot`): `10–15 ms` risks short-delay comb coloration (Barron
+  1971/1981), while `>30 ms` risks echo/slapback. Preserve L/R rear delay offset
+  when shifting both channels equally.
+- **Linked sub + midbass road-noise voicing (`voice-variants --allow-peq-shelf-fallback`):**
+  Raising the subwoofer knob alone against highway road noise pushes the
+  acoustic crossover upward and drags bass rearward. Apply driving low shelves
+  (`~+1.5 to +2.0 dB @ 90–110 Hz, Q ~0.65`) identically across **both** sub and
+  front midbass channels (using the single-PEQ fallback when Slot 0 is occupied).
+  Leave treble flat first; only add a gentle `-1.0 dB @ 3–4 kHz` shelf if a real
+  drive exposes `2–5 kHz` fatigue.
+- **Cross-date validation discipline:**
+  When measurements from more than one sitting/date exist, score candidates
+  per date (leave-one-date-out). Edits that only improve one sitting — or flip
+  sign between dates — should be held for recapture rather than pushed harder.
+- **Jointly optimise interacting filter clusters:**
+  When adjacent cuts and boosts overlap within an octave (for example a sub
+  `56 Hz` cut + `72 Hz` boost + `78 Hz` cut, or an overlapping `595–622 Hz`
+  midbass cluster), solve the cluster together rather than tuning one filter at
+  a time. Greedy single-band steps often leave redundant opposing gain and
+  unnecessary boost-headroom cost.
+- **Protect matched L/R pairs against soft hygiene tweaks:**
+  Never break a symmetric L/R midbass cut pair (introducing a `0.5 dB` L/R
+  imbalance) just to shave a soft cut-depth warning on one channel.
+- **By-ear final voicing:**
+  See `references/by_ear_voicing.md` for the full parked-SQ vs daily-driving
+  listening checklist, ACO vs non-ACO Helix setup notes, and audiophile
+  folklore to skip (IIR ringing vs FIR pre-ringing, ultrasonic `>16 kHz` boosts,
+  global absolute polarity, and the nonexistent "750 Hz Blauert band").

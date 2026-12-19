@@ -122,9 +122,20 @@ def command(args):
             reflection=dict(left_near_minus_far_db=float(db[0]-db[1]),
                             right_near_minus_far_db=float(db[3]-db[2]),
                             window_ms=[.2,2],note='Early energy includes driver ringing and reflections.')
+    comb_boost_risk_bands = [
+        dict(f_lo=r['f_lo'], f_hi=r['f_hi'], ild_db=round(float(r['ild_db']), 2))
+        for r in bands
+        if r.get('ild_db') is not None
+        and r['f_hi'] >= 250.0
+        and r['f_lo'] <= 4000.0
+        and abs(r['ild_db']) >= 4.0
+    ]
     return dict(status='advisory',early_energy=reflection,cross_ear_time=bool(timed),bands=bands,
+                comb_boost_risk_bands=comb_boost_risk_bands,
                 median_ild_db=float(np.median(ild)),iacc=correlations(*ir) if ir else None,
                 note='Positive means left louder or earlier. Confirm unchanged seat, level and '
                      'same reference speaker within each pair. Timing requires fixed loopback '
                      'and --shared-clock. IACC requires saved impulses at matched gain. '
+                     'comb_boost_risk_bands flags ear-divergent bands (|ILD| >= 4 dB, 250-4000 Hz) '
+                     'where boosting a spatial-average dip risks a better-ear coloration peak. '
                      'Sequential captures are proxies. No delay or gain is approved.')

@@ -1108,7 +1108,14 @@ def road_noise_cmd(args):
                 'the road-noise capture must be made by a passenger holding the mic, system off, '
                 'at your usual cruising speed and road surface',
                 'levels above the hearing-safety limits are not a goal: this rebalances the bass '
-                'the noise masks, it may increase overall level']}
+                'the noise masks, it may increase overall level',
+                'apply road-noise bass lifts identically across both subwoofer and front midbass '
+                'channels (linked low shelf, or --allow-peq-shelf-fallback when Helix Slot 0 is '
+                'occupied) rather than boosting the subwoofer alone, which shifts the acoustic '
+                'crossover upward and pulls bass rearward',
+                'leave treble flat on the first driving pass; if highway volume exposes 2-5 kHz '
+                'fatigue, trial a gentle -1.0 dB high shelf around 3-4 kHz as a separate '
+                'daily-driving comparison']}
 
 
 # ------------------------------------------------------------------ C3

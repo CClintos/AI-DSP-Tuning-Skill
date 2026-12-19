@@ -213,6 +213,8 @@ read before first use.
 - **`references/methodology.md`**: how to decide what to fix. It is long
   (~170 KB): open the section a step or table here names, not the
   whole file. Its anchor-linked Contents list helps you jump.
+- **`references/by_ear_voicing.md`**: science-backed by-ear final voicing
+  protocol (parked SQ vs daily driving, ACO vs non-ACO Helix, folklore to skip).
 - **`references/helix_hardware.md`**: filter modes, hardware limits, model
   notes.
 
@@ -340,8 +342,12 @@ Nothing here is hardcoded. Before analyzing, confirm with the user:
   feed or a **stereo-difference matrix** (e.g. Rear L = 0.5×FL − 0.5×FR). This isn't
   detectable from crossovers, so it's a separate question from the channel map
   above — and it matters: a matrixed rear reads as silent on mono test content (the
-  difference is zero by design) and should be **excluded from front-stage tonal-
-  balance decisions**, since it never carries a driver's own direct response.
+  difference is zero by design), so exclude it from front-stage mono tonal-balance
+  decisions. **However, it IS active on stereo music and stereo MMM** — never skip
+  auditing isolated rear-vs-front level (`-10 to -16 dB`), `500–3500 Hz` peak glare
+  (`rear-fill`), L/R balance, low-pass roll-off (`<= 3.5–5 kHz`), and extra delay
+  (`15–25 ms`). Run `hardware-inspect` on the baseline tune too so inherited
+  `boost_q_violations` (`PEQ G > 0, Q > 3.0`) are caught at intake.
 
 ### 2. Validate the data before trusting it
 
@@ -430,7 +436,11 @@ report (or run `gate_boost_bands` on the candidate cascade). A `BLOCK` means the
 dip is phase-anomalous and the gain will be eaten — say so and don't propose it.
 A `WARN` means re-measure with the mic moved ~10 cm before deciding. An `ALLOW`
 means only that this particular check found no objection; it is not permission,
-and §Two checks, plus the interference audit, still have to pass.
+and §Two checks, plus the interference audit, still have to pass. When ear-position
+or multi-position sweeps exist, also screen boosts with
+`tunelib.better_ear_boost_screen` (and review `binaural`'s `comb_boost_risk_bands`):
+a spatial-average dip sitting on a `4–6+ dB` ear-to-ear reflection comb must not
+be boosted into the unaffected ear.
 
 ### 3b. Voice the target — the most audible single decision
 
@@ -604,6 +614,13 @@ favours whichever is louder, and most corrections are cuts (§Judge by ear only
 at matched loudness,). Keep a change the measurement supports and the blind
 listening does not reject; report a blind preference against the measurement
 as a voicing question.
+
+- **Parked SQ vs daily-driving presets:** When multiple sittings/dates exist,
+  score every candidate edit per date (leave-one-date-out) and hold edits that
+  only help one date for recapture. Build a separate driving preset using
+  linked sub + midbass low shelves (`voice-variants --allow-peq-shelf-fallback`
+  when Slot 0 is occupied) rather than boosting the subwoofer alone; follow
+  `references/by_ear_voicing.md` for the by-ear finishing checklist.
 
 ### 7. When a re-measure comes back — close the loop, don't just eyeball it
 

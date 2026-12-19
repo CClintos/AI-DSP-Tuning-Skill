@@ -11,8 +11,14 @@ def inventory(xml):
     if not re.search(r'<ATF\b',xml) or not afpx.channel_blocks(xml):
         raise ValueError('expected ATF output channel data')
     channels = []
+    boost_q_violations = []
     for i,block in enumerate(afpx.channel_blocks(xml)):
         row = afpx.channel_summary(block)
+        for s in row['slots']:
+            if s['type_code'] == '17' and s['G'] > 0 and s['Q'] > 3.0:
+                boost_q_violations.append(dict(
+                    channel=i, slot=s['slot_index'], f_hz=s['F'],
+                    q=s['Q'], gain_db=s['G']))
         channels.append(dict(index=i, mt_raw=row['mt_raw'],
                              apf=[dict(slot=s['slot_index'],type=s['type_code'],i_raw=s['apf_i_raw'])
                                   for s in row['slots'] if s['type_code'] in ('19','20')]))
@@ -32,6 +38,7 @@ def inventory(xml):
         r'\b(?:VCP|Virtual|ACO|RealCenter|StageXpander|DBE|SubXpander|ClarityXpander|ToneControl|STX|TC)\b(?=[\s=>/])',
         xml,re.I)))
     return dict(status='hold_for_review', channels=channels,routes=routes,
+                boost_q_violations=boost_q_violations,
                 volume_evidence=pct6.volume_evidence(xml),effect_markers=markers,
                 linear_path='unknown',writes_enabled=False,
                 note='Stored markers cannot establish effect state. Verify mute, APF inversion, '
