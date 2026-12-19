@@ -2,6 +2,13 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.47.0
+
+- Added guarded `crossover_freq` edit support for Helix `.afpx` files (`afpx.write_crossover_freq`, `afpx.verify_crossover_freq_write`, `afpx.roundtrip_lint_crossover_freq`, `afpx.write_with_verified_crossovers`, and `pipeline.py apply`).
+- Allows updating ONLY `F` on already-engaged, non-bypassed crossovers (`T` in `9/15/16`, `G != 0`, `FilBy != "1"`) with explicit per-edit confirmation, preserving slope/type/Q/bypass/`HPi`/`LPi` byte-identically and enforcing high-pass driver-`Fs` protection (plus >1 octave and tweeter `<1200 Hz` guards when `driver_fs_hz` is omitted).
+- Kept `afpx.write_filter_slot`, `afpx.roundtrip_lint`, and `afpx.write_preserving_crossovers` unchanged and fail-closed.
+- Updated Hard Rule #3, `core_workflow.md`, `tune_plan_schema.md`, `afpx_format.md`, `helix_hardware.md`, `README.md`, and added `tests/test_crossover_freq147.py`.
+
 ## 1.46.0
 
 - Added `tunelib.better_ear_boost_screen` to screen candidate boosts against ear-to-ear / multi-position comb divergence (flagging dips where boosting drives the un-notched ear into a coloration peak).

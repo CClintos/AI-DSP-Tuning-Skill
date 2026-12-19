@@ -873,6 +873,184 @@ def roundtrip_lint(old_xml, new_xml, expect_changed=None, allow_delay=False,
     return {'pass': not errors, 'errors': errors, 'slots_changed': changed}
 
 
+def _semantic_xover_key_masked(xml, allowed_freq_slots):
+    """Crossover signature across all channels, omitting ONLY 'F' on the
+    explicitly authorized (channel, slot) pairs. T, Q, G (slope), dF, FilBy
+    and every other crossover slot remain strictly enforced."""
+    allowed = {(int(c), int(s)) for c, s in allowed_freq_slots}
+    key = []
+    for ci, b in enumerate(channel_blocks(xml)):
+        row = []
+        for si, f in enumerate(filters(b)):
+            a = attrs(f)
+            if a.get('T') in CROSSOVER_TYPES:
+                fields = CROSSOVER_FIELDS
+                if (ci, si) in allowed:
+                    fields = tuple(k for k in fields if k != 'F')
+                row.append((si,) + tuple((k, a.get(k)) for k in fields))
+        key.append(tuple(row))
+    return tuple(key)
+
+
+def write_crossover_freq(xml, channel_index, slot_index, F, driver_fs_hz=None):
+    """Update ONLY the corner frequency (F) of an ALREADY-ENGAGED, non-bypassed
+    crossover slot (T in CROSSOVER_TYPES, G != 0, FilBy != '1').
+
+    Never creates, enables, disables, or changes slope/type/characteristic.
+    Enforces high-pass driver protection (with driver_fs_hz if supplied, or
+    conservative bounds when lowering without Fs)."""
+    check_layout(xml)
+    spans = list(re.finditer(r'<OC\b.*?</OC>', xml, re.S))
+    if channel_index < 0 or channel_index >= len(spans):
+        raise ValueError('channel_index %d out of range (%d channels)'
+                         % (channel_index, len(spans)))
+    block_m = spans[channel_index]
+    block = block_m.group(0)
+    fil_ms = list(re.finditer(r'<Fil\b[^>]*/?>', block))
+    if slot_index < 0 or slot_index >= len(fil_ms):
+        raise ValueError('slot_index %d out of range (ch%d has %d filter slots)'
+                         % (slot_index, channel_index, len(fil_ms)))
+    m = fil_ms[slot_index]
+    old_tag = m.group(0)
+    a = attrs(old_tag)
+    if a.get('T') not in CROSSOVER_TYPES:
+        raise ValueError('ch%d slot %d is not a crossover (T=%s) -- use filter_slot instead'
+                         % (channel_index, slot_index, a.get('T')))
+    try:
+        slope_raw = float(a.get('G', '0'))
+        old_F = float(a['F'])
+    except (KeyError, ValueError):
+        raise ValueError('ch%d slot %d has unreadable crossover F/G attributes'
+                         % (channel_index, slot_index))
+    if slope_raw == 0.0:
+        raise ValueError('ch%d slot %d crossover is not engaged (G=0) -- refusing to enable'
+                         % (channel_index, slot_index))
+    if a.get('FilBy') == '1':
+        raise ValueError('ch%d slot %d crossover is bypassed (FilBy=1) -- refusing to edit'
+                         % (channel_index, slot_index))
+    F = float(F)
+    if not math.isfinite(F) or not (15.0 <= F <= 20480.0):
+        raise ValueError('ch%d slot %d crossover F=%r out of valid range 15..20480 Hz'
+                         % (channel_index, slot_index, F))
+    if a.get('T') == '16':
+        slope = abs(slope_raw)
+        if driver_fs_hz is not None:
+            fs_hz = float(driver_fs_hz)
+            if not math.isfinite(fs_hz) or fs_hz <= 0.0:
+                raise ValueError('driver_fs_hz must be a finite positive number')
+            floor_hz = 1.1 * fs_hz if slope >= 24.0 else fs_hz
+            if F < floor_hz:
+                raise ValueError(
+                    'ch%d slot %d HPF %.1f Hz is below driver protection floor %.1f Hz '
+                    '(Fs=%.1f Hz, slope=-%g dB/oct)'
+                    % (channel_index, slot_index, F, floor_hz, fs_hz, slope))
+        elif F < old_F:
+            if old_F >= 1500.0 and F < 1200.0:
+                raise ValueError(
+                    'ch%d slot %d lowering tweeter HPF below 1200 Hz (%.1f -> %.1f Hz) '
+                    'requires driver_fs_hz' % (channel_index, slot_index, old_F, F))
+            if F < old_F * 0.5:
+                raise ValueError(
+                    'ch%d slot %d lowering HPF from %.1f to %.1f Hz (>1 octave) requires '
+                    'driver_fs_hz' % (channel_index, slot_index, old_F, F))
+    if not re.search(r'(?<![A-Za-z])F="[^"]*"', old_tag):
+        raise ValueError('ch%d slot %d has no F= attribute' % (channel_index, slot_index))
+    new_tag = re.sub(r'(?<![A-Za-z])F="[^"]*"', 'F="%.2f"' % F, old_tag, count=1)
+    new_block = block[:m.start()] + new_tag + block[m.end():]
+    return xml[:block_m.start()] + new_block + xml[block_m.end():]
+
+
+def verify_crossover_freq_write(old_xml, new_xml, channel_index, slot_index, expected_F):
+    """Verify ONLY F changed on (channel_index, slot_index) while T, G, Q, I,
+    FN, dF, FilBy, <OC> header tags, delays, and all other slots stayed intact."""
+    errors = []
+    ob, nb = channel_blocks(old_xml), channel_blocks(new_xml)
+    if len(ob) != len(nb):
+        return {'pass': False, 'errors': ['channel count changed (%d -> %d)'
+                                          % (len(ob), len(nb))]}
+    if semantic_delay_key(old_xml) != semantic_delay_key(new_xml):
+        errors.append('delays changed -- a crossover_freq write must not touch timing')
+    for ci, (bo, bn) in enumerate(zip(ob, nb)):
+        ho = re.match(r'<OC\b[^>]*>', bo)
+        hn = re.match(r'<OC\b[^>]*>', bn)
+        if (ho.group(0) if ho else None) != (hn.group(0) if hn else None):
+            errors.append('ch%d: <OC> header changed' % ci)
+        fo, fn = filters(bo), filters(bn)
+        if len(fo) != len(fn):
+            errors.append('ch%d: filter slot count changed (%d -> %d)'
+                          % (ci, len(fo), len(fn)))
+            continue
+        for si, (to, tn) in enumerate(zip(fo, fn)):
+            if ci == channel_index and si == slot_index:
+                ao, an = attrs(to), attrs(tn)
+                want_f = '%.2f' % float(expected_F)
+                if an.get('F') != want_f:
+                    errors.append('ch%d slot %d: F is %r, expected %r'
+                                  % (ci, si, an.get('F'), want_f))
+                oa = {k: v for k, v in ao.items() if k != 'F'}
+                na = {k: v for k, v in an.items() if k != 'F'}
+                if oa != na:
+                    errors.append('ch%d slot %d: attributes other than F changed (%r -> %r)'
+                                  % (ci, si, oa, na))
+            elif to != tn:
+                errors.append('ch%d slot %d: unrelated slot changed' % (ci, si))
+    return {'pass': not errors, 'errors': errors}
+
+
+def roundtrip_lint_crossover_freq(old_xml, new_xml, allowed_freq_slots,
+                                  expect_changed=None, allow_delay=False,
+                                  allow_phase=False):
+    """Like roundtrip_lint, but permits F-only changes on the explicitly listed
+    allowed_freq_slots (ch, slot) pairs. All other crossover fields/slots remain
+    strictly locked."""
+    allowed = {(int(c), int(s)) for c, s in allowed_freq_slots}
+    if not allowed:
+        raise ValueError('allowed_freq_slots must be non-empty')
+    errors = []
+    if not allow_delay:
+        def key(x):
+            return [tuple(sorted((k, v) for k, v in attrs(t).items()
+                                 if not (allow_phase and k == 'P')))
+                    for t in delay_tags(x)]
+        if key(old_xml) != key(new_xml):
+            errors.append('delay tags changed')
+    if _semantic_xover_key_masked(old_xml, allowed) != _semantic_xover_key_masked(new_xml, allowed):
+        errors.append('protected crossover field or unauthorized crossover slot changed')
+    def sig(xml):
+        out = []
+        for b in channel_blocks(xml):
+            out.append([tuple((k, attrs(f).get(k)) for k in SLOT_FIELDS)
+                        for f in filters(b)])
+        return out
+    so, sn = sig(old_xml), sig(new_xml)
+    changed = 0
+    if len(so) != len(sn):
+        errors.append('channel count changed (%d -> %d)' % (len(so), len(sn)))
+        changed += abs(len(so) - len(sn))
+    for ci, (co, cn) in enumerate(zip(so, sn)):
+        if len(co) != len(cn):
+            errors.append('ch%d: filter slot count changed (%d -> %d)'
+                          % (ci, len(co), len(cn)))
+            changed += abs(len(co) - len(cn))
+        changed += sum(1 for a, b in zip(co, cn) if a != b)
+    if expect_changed is not None and changed != expect_changed:
+        errors.append('changed %d slots, expected %d' % (changed, expect_changed))
+    return {'pass': not errors, 'errors': errors, 'slots_changed': changed}
+
+
+def write_with_verified_crossovers(source_path, xml, output_path, allowed_freq_slots):
+    """Write one new AFPX when only F changed on the explicitly authorized
+    crossover slots and every other crossover field/slot stays identical."""
+    allowed = {(int(c), int(s)) for c, s in allowed_freq_slots}
+    if not allowed:
+        raise ValueError('allowed_freq_slots must be non-empty')
+    source_xml = decode(source_path)
+    if _semantic_xover_key_masked(source_xml, allowed) != _semantic_xover_key_masked(xml, allowed):
+        raise ValueError(
+            'protected crossover state or unauthorized slot changed; refusing AFPX output')
+    _encode_exclusive_unchecked(xml, output_path)
+
+
 # ---------------------------------------------------------------- CLI
 def _fmt_ch(c):
     xo = '%s-%s Hz' % (('%.0f' % c['hp_hz']) if c['hp_hz'] else 'DC',

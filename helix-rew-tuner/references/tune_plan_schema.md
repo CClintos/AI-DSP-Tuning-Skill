@@ -27,7 +27,22 @@ trim requests are refused during validation before a file is staged. Delay
 equality is numeric (`"00"` and `0` are the same sample count), and a relative
 `0.0` dB trim is always a no-op regardless of how the stored linear level is
 spelled in XML.
-Crossover and polarity edits are not part of version 1 and are always refused.
+Crossover slope/type/bypass edits and polarity edits are not part of version 1 and are always refused. Corner-frequency updates on already-engaged Helix `.afpx` crossovers use the dedicated `crossover_freq` edit kind below.
+
+### Crossover corner frequency
+
+```json
+{
+  "id": "xover-tweeter-l-2200",
+  "kind": "crossover_freq",
+  "channel": 0,
+  "slot": 31,
+  "F": 2200.0,
+  "driver_fs_hz": 1200.0
+}
+```
+
+Targets an **already-engaged, non-bypassed** crossover slot (`T` in `9`, `15`, `16`; `G != 0`; `FilBy != "1"`) and updates **only** `F`. Slope (`G`), type (`T`), `Q`, `FilBy`, and `<OC>` header attributes (`HPi`/`LPi`/`hpBy`/`lpBy`) stay byte-identical. High-pass corners enforce driver protection: with `driver_fs_hz`, `F >= 1.1 * Fs` for slopes `-24 dB/oct` or steeper (else `F >= Fs`); without `driver_fs_hz`, lowering by more than one octave or lowering a tweeter HPF (`>= 1500 Hz`) below `1200 Hz` is refused. Requires `confirmations[edit.id] = true`. Treated as EQ-domain (may share a plan with `filter_slot` PEQ edits, never with `delay_samples` or `phase_rotation`).
 
 ## Edit objects
 

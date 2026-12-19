@@ -66,7 +66,7 @@ failure mode is documented for `T=19` all-pass Q below.
 |---|---------|------------------|
 | `1` | free / off slot (`G="0"`) | any |
 | `17` | **Parametric EQ** — the normal band; obeys PC-Tool AutoSort | any (use middle slots) |
-| `15` / `16` | LP / HP crossover — **never write or change** | fixed |
+| `15` / `16` | LP / HP crossover — never touch via `filter_slot`; corner frequency (`F`) only via guarded `crossover_freq` plan edits (`write_crossover_freq`) | fixed |
 | `3` | **Low shelf** (active when `G≠0`) | band 1 / `dF="25"` only |
 | `4` | **High shelf** (active when `G≠0`) | band 30 / `dF="20000"` only |
 | `19` | **1st-order all-pass** (`G=0`, no real Q — PC-Tool shows "N/A for 1st order") | any slot incl. middle |

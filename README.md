@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-[Download the skill](helix-rew-tuner.skill) (currently `1.46.0`).
+[Download the skill](helix-rew-tuner.skill) (currently `1.47.0`).
 
 ## How it helps
 
@@ -21,7 +21,7 @@ Many automatic EQ apps take one microphone curve and apply greedy filters until 
 | **Differential (`L−R`) rear fill** | Invisible on mono sweeps, so rear glare and vocal pull go unnoticed. | Checks isolated rear-vs-front level, 500–3500 Hz peak glare, bandwidth, and Barron delay zones (`15–25 ms`). |
 | **Parked SQ vs highway driving** | Turning up the sub knob drags bass into the boot as the acoustic crossover shifts upward. | Models road-noise masking and applies linked sub + midbass low shelves (with a PEQ fallback when Helix Slot 0 is full) so bass stays on the dash. |
 | **Overfitting & fighting filter stacks** | Stacks narrow opposing filters onto one short mic pass or tweaks one band at a time. | Uses repeatability floors, cross-date validation, joint cluster refinement, and treats "stop" as a valid win. |
-| **Hardware safety & file integrity** | Overwrites presets or quietly alters crossovers, sample rates, or L/R pairs. | Never modifies the source tune, never writes crossovers, flags inherited `Q > 3` boosts and headroom limits, and round-trip lints every `.afpx` write. |
+| **Hardware safety & file integrity** | Overwrites presets or quietly alters crossovers, sample rates, or L/R pairs. | Never modifies the source tune, guards crossover edits to confirmed corner-frequency moves (`crossover_freq`) that preserve slope/type and enforce tweeter Fs limits, flags inherited `Q > 3` boosts and headroom limits, and round-trip lints every `.afpx` write. |
 
 ## Why a frontier AI model + deterministic scripts matters
 
@@ -43,6 +43,10 @@ A car DSP tune is a judgment problem built on top of strict maths. Neither a sta
 If you tune with the moving mic method (MMM), you can use your REW RTA measurements to analyse and optimise EQ. Repeated captures help the skill find changes that hold up across measurements. Left, right and combined captures can help it investigate midbass summation.
 
 MMM shows the averaged frequency response. Timed sweeps are still needed for phase and delay analysis.
+
+## New in v1.47
+
+- **Guarded crossover corner-frequency writes (`crossover_freq`).** Already-engaged, non-bypassed Helix `.afpx` crossovers can now update their corner frequency (`F`) through `pipeline.py apply` with explicit per-edit confirmation while keeping slope (`G`), type (`T`), `Q`, `FilBy`, and `<OC>` header indices (`HPi`/`LPi`) byte-identical and enforcing high-pass driver-`Fs` protection. Ordinary `filter_slot` writes, `roundtrip_lint`, and `write_preserving_crossovers` remain unchanged and fail closed.
 
 ## New in v1.46
 

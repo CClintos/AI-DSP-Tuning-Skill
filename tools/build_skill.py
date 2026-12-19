@@ -17,7 +17,7 @@ ARCHIVE_NAME = f"{SKILL_DIR_NAME}.skill"
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 TEXT_SUFFIXES = {".html", ".json", ".md", ".py", ".toml", ".txt", ".yaml", ".yml"}
 
-SKILL_VERSION = "1.46.0"
+SKILL_VERSION = "1.47.0"
 
 SKILL_WRAPPER = f"""\
 ---
@@ -86,8 +86,11 @@ not confirmed edit by edit.
 2. The user confirms every edit individually before it is written, PEQ
    included. A general "go ahead" does not confirm a specific edit. The
    write flags `--confirm` and `--confirm-trim` stand for that confirmation.
-3. Never write or change a crossover, even when asked. Model it with
-   `pipeline.py probe` and give the PC-Tool steps instead.
+3. Never disable a crossover, change its slope/type, or touch a crossover via
+   an ordinary PEQ edit. Corner frequencies (F) on already-engaged Helix .afpx
+   crossovers may be written ONLY via an explicitly confirmed crossover_freq
+   plan edit (preserving slope/type/bypass and enforcing driver-Fs high-pass
+   limits).
 4. Never put a phase-domain edit (delay, all-pass, Phase control) and an
    EQ-domain edit (PEQ, shelf) in one plan or file. Do phase first,
    re-measure, then EQ.

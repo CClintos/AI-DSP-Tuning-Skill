@@ -188,12 +188,14 @@ def validate_plan(plan, source_path, source_bytes=None):
             raise ValueError('duplicate edit id: %s' % edit_id)
         edit_ids.add(edit_id)
         kind = raw_edit.get('kind')
-        if kind not in {'filter_slot', 'delay_samples', 'output_trim', 'phase_rotation'}:
-            raise ValueError('%s: unsupported edit kind %r; crossover and polarity '
-                             'writes are not supported' % (edit_id, kind))
+        if kind not in {'filter_slot', 'crossover_freq', 'delay_samples',
+                        'output_trim', 'phase_rotation'}:
+            raise ValueError('%s: unsupported edit kind %r; polarity and crossover '
+                             'slope/type/bypass writes are not supported' % (edit_id, kind))
 
         allowed = {
             'filter_slot': {'id', 'kind', 'channel', 'slot', 'F', 'Q', 'G', 'type_code'},
+            'crossover_freq': {'id', 'kind', 'channel', 'slot', 'F', 'driver_fs_hz'},
             'delay_samples': {'id', 'kind', 'channel', 'samples'},
             'output_trim': {'id', 'kind', 'channel', 'trim_db'},
             'phase_rotation': {'id', 'kind', 'channel', 'degrees'},
@@ -208,7 +210,7 @@ def validate_plan(plan, source_path, source_bytes=None):
             slot = integer_field(raw_edit, 'slot')
             if not any(key in raw_edit for key in ('F', 'Q', 'G', 'type_code')):
                 raise ValueError('%s: filter_slot edit has nothing to change' % edit_id)
-            key = (kind, channel, slot)
+            key = ('slot_target', channel, slot)
             if key in target_keys:
                 raise ValueError('%s: duplicate filter target ch%d slot%d' %
                                  (edit_id, channel, slot))
@@ -253,6 +255,41 @@ def validate_plan(plan, source_path, source_bytes=None):
                 phase_edit_ids.add(edit_id)
             if domain_types & {'3', '4', '17'}:
                 eq_edit_ids.add(edit_id)
+        elif kind == 'crossover_freq':
+            slot = integer_field(raw_edit, 'slot')
+            if 'F' not in raw_edit:
+                raise ValueError('%s: crossover_freq edit requires F' % edit_id)
+            freq_hz = numeric_field(raw_edit, 'F')
+            driver_fs = (numeric_field(raw_edit, 'driver_fs_hz')
+                         if 'driver_fs_hz' in raw_edit else None)
+            key = ('slot_target', channel, slot)
+            if key in target_keys:
+                raise ValueError('%s: duplicate filter target ch%d slot%d' %
+                                 (edit_id, channel, slot))
+            target_keys.add(key)
+            try:
+                old_tag = afpx.filters(afpx.channel_blocks(working_xml)[channel])[slot]
+            except (IndexError, TypeError):
+                raise ValueError('%s: channel or slot is out of range' % edit_id)
+            old_attrs = afpx.attrs(old_tag)
+            try:
+                old_f = float(old_attrs.get('F'))
+            except (TypeError, ValueError):
+                old_f = None
+            candidate_xml = afpx.write_crossover_freq(
+                working_xml, channel, slot, freq_hz, driver_fs_hz=driver_fs)
+            if old_f is not None and abs(freq_hz - old_f) < 1e-6:
+                raise ValueError('%s is a no-op; requested crossover F already matches'
+                                 % edit_id)
+            if candidate_xml == working_xml:
+                raise ValueError('%s is a no-op; requested crossover F already matches'
+                                 % edit_id)
+            working_xml = candidate_xml
+            normalized_edit['slot'] = slot
+            normalized_edit['F'] = freq_hz
+            if driver_fs is not None:
+                normalized_edit['driver_fs_hz'] = driver_fs
+            eq_edit_ids.add(edit_id)
         elif kind == 'delay_samples':
             samples = integer_field(raw_edit, 'samples')
             key = (kind, channel)
@@ -369,6 +406,12 @@ def _apply_edits(source_xml, edits):
                 before, edit['channel'], edit['slot'], **kwargs)
             result = afpx.verify_slot_write(
                 before, working_xml, edit['channel'], edit['slot'], _slot_expect(edit))
+        elif edit['kind'] == 'crossover_freq':
+            working_xml = afpx.write_crossover_freq(
+                before, edit['channel'], edit['slot'], edit['F'],
+                driver_fs_hz=edit.get('driver_fs_hz'))
+            result = afpx.verify_crossover_freq_write(
+                before, working_xml, edit['channel'], edit['slot'], edit['F'])
         elif edit['kind'] == 'delay_samples':
             working_xml = afpx.write_delay_samples(
                 before, edit['channel'], edit['samples'])
@@ -422,20 +465,33 @@ def apply_plan(plan_path):
         replayed_xml, edit_results = _apply_edits(source_xml, normalized['edits'])
         if replayed_xml != emitted_xml:
             raise ValueError('encoded output did not decode to the verified edit result')
+        xover_slots = {(edit['channel'], edit['slot']) for edit in normalized['edits']
+                       if edit['kind'] == 'crossover_freq'}
         filter_count = sum(1 for edit in normalized['edits']
-                           if edit['kind'] == 'filter_slot')
-        lint = afpx.roundtrip_lint(
-            source_xml, emitted_xml, expect_changed=filter_count,
-            allow_delay=any(edit['kind'] == 'delay_samples'
-                            for edit in normalized['edits']),
-            allow_phase=any(edit['kind'] == 'phase_rotation'
-                            for edit in normalized['edits']))
+                           if edit['kind'] in ('filter_slot', 'crossover_freq'))
+        allow_delay = any(edit['kind'] == 'delay_samples'
+                          for edit in normalized['edits'])
+        allow_phase = any(edit['kind'] == 'phase_rotation'
+                          for edit in normalized['edits'])
+        if xover_slots:
+            lint = afpx.roundtrip_lint_crossover_freq(
+                source_xml, emitted_xml, xover_slots, expect_changed=filter_count,
+                allow_delay=allow_delay, allow_phase=allow_phase)
+        else:
+            lint = afpx.roundtrip_lint(
+                source_xml, emitted_xml, expect_changed=filter_count,
+                allow_delay=allow_delay, allow_phase=allow_phase)
         if not lint['pass']:
             raise ValueError('roundtrip_lint failed: %s' % '; '.join(lint['errors']))
         if _sha256_file(normalized['source_path']) != normalized['source_sha256']:
             raise ValueError('source file changed after plan validation; refusing output')
-        afpx.write_preserving_crossovers(
-            normalized['source_path'], emitted_xml, normalized['output_path'])
+        if xover_slots:
+            afpx.write_with_verified_crossovers(
+                normalized['source_path'], emitted_xml, normalized['output_path'],
+                xover_slots)
+        else:
+            afpx.write_preserving_crossovers(
+                normalized['source_path'], emitted_xml, normalized['output_path'])
     finally:
         if temp_path is not None and os.path.exists(temp_path):
             os.unlink(temp_path)

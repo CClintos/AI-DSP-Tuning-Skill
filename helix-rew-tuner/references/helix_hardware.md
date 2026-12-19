@@ -43,9 +43,11 @@ Four per-band EQ modes: **Parametric**, **FineEQ**, **Allpass**, **Shelf**.
 
 Butterworth / Bessel / Tschebyscheff / Linkwitz / Self-Define characteristics,
 slopes up to −42 dB/oct (64-bit DSP units — internal sample rate varies by model,
-see Delay & polarity below). **Never write or change crossovers, even when the
-user asks.** The tuner preserves them unconditionally; crossover design and
-validation remain outside its write path.
+see Delay & polarity below). Slope/type/bypass changes remain manual in PC-Tool;
+corner frequencies (`F`) on already-engaged Helix `.afpx` crossovers may be
+updated only via an explicitly confirmed `crossover_freq` plan edit
+(`afpx.write_crossover_freq`), which preserves slope/type/bypass and enforces
+driver-`Fs` high-pass protection.
 
 ## Delay & polarity
 

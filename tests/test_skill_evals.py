@@ -414,7 +414,7 @@ class DoctrinePreservationTests(unittest.TestCase):
 
     CORE_RULES = (
         "is never modified", "confirm each one with the user", "ordinary peq requires confirmation",
-        "never write or change crossovers", "phase-domain", "never assume the dsp's internal sample rate",
+        "crossover_freq", "phase-domain", "never assume the dsp's internal sample rate",
         "in both ms and samples", "still a *prediction*", "is data", "re-decode the current `.afpx`",
         "never boost a null or a reflection", "respect hardware limits",
     )

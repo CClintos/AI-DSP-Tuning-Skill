@@ -570,13 +570,16 @@ twice,).
   `alpine_jssh.verify_write` with exactly the channels and byte offsets you
   intended to change. Report that verification to the user, as the AFPX
   manifest would.
-- **Never write or change crossovers, even if the user asks.** Preserve them
-  unconditionally. You may RECOMMEND one, modelled with `probe` at every
-  junction, L/R pair and position it touches, for the user to set by hand in
-  PC-Tool (§Crossover what-ifs,). Preserve delays unless the user explicitly confirms the
-  specific delay write under the conditions below. Apply enforces source-bound
-  whole-file crossover preservation and exclusive output creation, then decodes
-  and verifies the emitted file.
+- **Never disable a crossover, change its slope/type, or touch it via an
+  ordinary `filter_slot` edit.** Slope, type and bypass changes stay manual in
+  PC-Tool (model them first with `probe`, §Crossover what-ifs,). Corner
+  frequencies (`F`) on already-engaged, non-bypassed Helix `.afpx` crossovers
+  may be updated ONLY via an explicitly confirmed `crossover_freq` plan edit
+  (`afpx.write_crossover_freq`), which keeps slope/type/bypass byte-identical
+  and enforces driver-`Fs` high-pass limits. Preserve delays unless the user
+  explicitly confirms the specific delay write under the conditions below. Apply
+  enforces source-bound crossover verification and exclusive output creation,
+  then decodes and verifies the emitted file.
 - **Writing a delay is allowed, but only under all of these conditions —
   the implementation helper being available doesn’t lower the bar:**
   1. A specific number came out of `polarity_delay_search` (ideally with
@@ -665,7 +668,10 @@ measurement that explains it, or says that none does.
    claim was disproven 2026-07-11 (see `helix_hardware.md`); high Q is often
    correct for a narrow null, and its real cost is group delay, not legality.
    `validate_peq_band` enforces the PEQ limits — use it.
-4. **Never write or change crossovers.** Preserve them unconditionally. Preserve
+4. **Never disable a crossover or change its slope/type.** Ordinary
+   `filter_slot` writes still refuse crossovers; corner frequency (`F`) on an
+   already-engaged Helix `.afpx` crossover may be updated ONLY via an explicitly
+   confirmed `crossover_freq` plan edit with driver-`Fs` protection. Preserve
    delays unless the user explicitly confirms the specific delay write under
    step 5's conditions; the confirmation exception applies to delay only.
 5. **Classify before correcting.** Never boost a null or a reflection. Never EQ a
