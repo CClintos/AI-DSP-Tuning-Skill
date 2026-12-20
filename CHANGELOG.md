@@ -2,6 +2,17 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.48.2
+
+- Fixed `zero_loopback.clean_slate_peq_rehab` de-embedding and SNR gating: `umik-audit --rehab` now de-embeds PEQs and shelves only (`_channel_eq_only_H`) instead of inverting active crossovers/output trims, and the `>= 12 dB` SNR gate uses the raw measured SPL (`measured_db`) rather than the de-embedded curve.
+- Fixed `zero_loopback.acoustic_xo_synthesize` noise-floor bleed by masking invalid/capped-inversion bins BEFORE 1/3-octave smoothing (`_smooth_frac_oct_masked`), and added `beam_off_db` to `beaming_model` so `H_mid_raw` is reconstructible.
+- Upgraded `zero_loopback.upfront_bass_audit` offset-XO LR24 search to evaluate actual measured `sub_db`/`mids_db` shifted via `|H_cand / H_cur|` ratios against `target_db`, reporting `predicted_iso_120hz_db`, `predicted_iso_100hz_db`, `predicted_bass_rms_db`, and `peak_cycles` (with current XO corners read from `--afpx`).
+- Fixed `zero_loopback.road_noise_masking_voicing` broadband dBA density normalization (`pts_per_oct / 48.0`), exact per-ERB `1/48`-oct bin integration (`48.0 * log2(hi / lo)`), and added Moore & Glasberg partial-loudness unmasking (`delta_part`).
+- Passed predicted minimum-phase difference `delta_phi_mp_rad` (from `--afpx` + fitted beaming model) into `FL`/`FR` `polarity_flip_phase_audit` calls and wired `xo_peq_phase_screen` onto proposed rehab vs current EQ (`rehab_xo_phase_screen`).
+- Fixed `zero_loopback.stage_height_blauert_audit` to check Barron's `15–25 ms` window against relative rear-minus-front delays when `front_mid_delays_ms` is supplied (while enforcing the hardware cap on raw rear delays).
+- Added `zero_loopback.rear_fill_audit` and auto-loaded `Rear Left`/`Rear Right` traces in `pipeline.py umik-audit` (passband level vs `Front Stage`, `1.5–3.5 kHz` glare peak, `300–1800 Hz` L/R balance, relative Barron window, and hardware cap).
+- Added `_resolve_channel_roles` so `pipeline.py umik-audit` maps driver roles from `afpx` `inferred_role` (and delay order for front vs rear mids) instead of hardcoded channel indices `0..6`.
+
 ## 1.48.1
 
 - Completed end-to-end wiring of `pipeline.py umik-audit` across all 9 zero-loopback modules: real target curve (`--target` with bundled default fallback), `--dsp-rate`, `--rehab`, `--afpx` PEQ pass-through to `duplex_lr_audit`, `acoustic_xo_synthesize` on FL/FR midbass, all 3 polarity-flip pairs (including `Front Midbass + Subwoofer` with optional `Front Midbass Mono` solo), and `stage_height_blauert_audit` using actual `ch4`/`ch5` rear delays.

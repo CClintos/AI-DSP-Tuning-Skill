@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-loopback UMIK-1 MMM & psychoacoustic audit suite (v1.48.0).
+"""Zero-loopback UMIK-1 MMM & psychoacoustic audit suite (v1.48.2).
 
 Implements nine advisory modules for car-audio DSP tuning without requiring
 a loopback cable or acoustic timing reference:
@@ -88,6 +88,19 @@ def _smooth_frac_oct(freqs, vals_db, frac=1.0 / 3.0):
     out = np.empty_like(p)
     for i, fi in enumerate(f):
         m = (f >= fi / half_bw) & (f <= fi * half_bw)
+        out[i] = float(np.mean(p[m])) if np.any(m) else p[i]
+    return 10.0 * np.log10(np.maximum(out, 1e-30))
+
+
+def _smooth_frac_oct_masked(freqs, vals_db, valid_mask, frac=1.0 / 3.0):
+    """Power-domain fractional-octave smoothing averaging only valid bins."""
+    f = np.asarray(freqs, dtype=np.float64)
+    p = _db_to_power(vals_db)
+    vm = np.asarray(valid_mask, dtype=bool)
+    half_bw = 2.0 ** (frac / 2.0)
+    out = np.empty_like(p)
+    for i, fi in enumerate(f):
+        m = vm & (f >= fi / half_bw) & (f <= fi * half_bw)
         out[i] = float(np.mean(p[m])) if np.any(m) else p[i]
     return 10.0 * np.log10(np.maximum(out, 1e-30))
 
@@ -309,7 +322,8 @@ def acoustic_xo_synthesize(
     he_ref = float(np.median(he_db[pb_mask])) if np.any(pb_mask) else 0.0
     inv_gain_db = he_ref - he_db
 
-    fit_mask = (f >= 600.0) & (f <= 5000.0) & ((m_db - amb) >= min_snr_db) & (inv_gain_db <= max_inv_db)
+    valid_mask = ((m_db - amb) >= min_snr_db) & (inv_gain_db <= max_inv_db)
+    fit_mask = (f >= 600.0) & (f <= 5000.0) & valid_mask
     if np.count_nonzero(fit_mask) < 8:
         return {
             'status': 'INSUFFICIENT_SNR',
@@ -317,8 +331,13 @@ def acoustic_xo_synthesize(
             'valid_bins': int(np.count_nonzero(fit_mask)),
         }
 
-    raw_db = _smooth_frac_oct(f, m_db - he_db, frac=1.0 / 3.0)
-    raw_ref = float(np.median(raw_db[pb_mask])) if np.any(pb_mask) else float(np.median(raw_db[fit_mask]))
+    # Mask noise-floor / capped-inversion bins BEFORE smoothing so stopband
+    # energy cannot bleed downward into the passband beaming fit.
+    raw_db = _smooth_frac_oct_masked(f, m_db - he_db, valid_mask, frac=1.0 / 3.0)
+    pb_valid = pb_mask & valid_mask
+    raw_ref = float(np.median(raw_db[pb_valid])) if np.any(pb_valid) else (
+        float(np.median(raw_db[pb_mask])) if np.any(pb_mask) else float(np.median(raw_db[fit_mask]))
+    )
     raw_norm_db = raw_db - raw_ref
 
     # Parametric 2nd-order minimum-phase beaming roll-off fit
@@ -413,6 +432,7 @@ def acoustic_xo_synthesize(
         'beaming_model': {
             'fb_hz': round(fb_opt, 1),
             'qb': round(qb_opt, 3),
+            'beam_off_db': round(beam_off, 2),
             'fit_rmse_db': round(math.sqrt(beam_mse), 2),
             'raw_loss_at_fc_db': round(float(np.interp(fc_hz, f, 20.0 * np.log10(np.maximum(np.abs(H_mid_raw), 1e-12)))), 2),
         },
@@ -680,6 +700,7 @@ def clean_slate_peq_rehab(
     raw_driver_db,
     target_db,
     ambient_db=None,
+    measured_db=None,
     role='midbass/mid',
     passband_hz=(100.0, 2000.0),
     fc_hz=None,
@@ -693,6 +714,8 @@ def clean_slate_peq_rehab(
     Iteratively allocates up to `max_bands` Helix-valid PEQs (1 Hz steps,
     0.25 dB gain steps) minimizing ERB-smoothed Buecklein (1.8x peak-weighted)
     error against `target_db` while strictly keeping `eq_health_audit` OK.
+    When `measured_db` is provided, the >=12 dB SNR gate is evaluated on the
+    actual measured SPL rather than the de-embedded curve.
     """
     f = np.asarray(freqs, dtype=np.float64)
     raw = np.asarray(raw_driver_db, dtype=np.float64)
@@ -701,7 +724,8 @@ def clean_slate_peq_rehab(
     mask = (f >= lo_hz) & (f <= hi_hz)
     if ambient_db is not None:
         amb = np.asarray(ambient_db, dtype=np.float64)
-        mask &= (raw - amb) >= 12.0
+        snr_src = raw if measured_db is None else np.asarray(measured_db, dtype=np.float64)
+        mask &= (snr_src - amb) >= 12.0
     if np.count_nonzero(mask) < 6:
         return {
             'status': 'INSUFFICIENT_SNR',
@@ -905,8 +929,10 @@ def road_noise_masking_voicing(
         (f2 + 20.6 ** 2) * np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194.0 ** 2)
     )
     a_wt_db = 20.0 * np.log10(np.maximum(ra, 1e-12)) + 2.0
-    # Convert 1/48-oct-like density to linear sum defensively (normalize count)
-    rn_a_db = 10.0 * np.log10(np.maximum(np.sum(_db_to_power(rn_db + a_wt_db)), 1e-30)) - 10.0 * math.log10(max(len(f) / 48.0, 1.0))
+    # Convert log-grid point density to 1/48-oct energy-integrated broadband dBA
+    pts_per_oct = (len(f) - 1) / max(math.log2(f[-1] / f[0]), 1e-6)
+    norm_1_48_db = 10.0 * math.log10(max(pts_per_oct / 48.0, 1e-6))
+    rn_a_db = 10.0 * np.log10(np.maximum(np.sum(_db_to_power(rn_db + a_wt_db)), 1e-30)) - norm_1_48_db
 
     warnings = []
     if str(speed_tag).lower() == 'idle':
@@ -920,7 +946,7 @@ def road_noise_masking_voicing(
     fc_erb = _cam_to_hz(cam_c)
 
     # Scale System Sum to nominal cruise SPL
-    ss_a_raw = 10.0 * np.log10(np.maximum(np.sum(_db_to_power(ss_db + a_wt_db)), 1e-30)) - 10.0 * math.log10(max(len(f) / 48.0, 1.0))
+    ss_a_raw = 10.0 * np.log10(np.maximum(np.sum(_db_to_power(ss_db + a_wt_db)), 1e-30)) - norm_1_48_db
     ss_cal_db = ss_db + (float(cruise_spl_dba) - ss_a_raw)
 
     l_noise = np.zeros(39, dtype=np.float64)
@@ -928,17 +954,19 @@ def road_noise_masking_voicing(
     tonal_offset = np.zeros(39, dtype=np.float64)
     for b in range(39):
         lo, hi = _cam_to_hz(cam_edges[b]), _cam_to_hz(cam_edges[b + 1])
+        hi = max(hi, lo * 1.0001)
+        n_bins_48 = 48.0 * math.log2(hi / lo)
         m = (f >= lo) & (f < hi)
         if not np.any(m):
             idx = int(np.argmin(np.abs(f - fc_erb[b])))
-            l_noise[b] = rn_db[idx]
-            l_music[b] = ss_cal_db[idx]
+            l_noise[b] = rn_db[idx] + 10.0 * math.log10(max(n_bins_48, 1e-6))
+            l_music[b] = ss_cal_db[idx] + 10.0 * math.log10(max(n_bins_48, 1e-6))
         else:
             p_n = _db_to_power(rn_db[m])
             p_m = _db_to_power(ss_cal_db[m])
-            # Energy sum scaled roughly per band
-            l_noise[b] = 10.0 * np.log10(np.maximum(np.mean(p_n) * (hi - lo) / max(fc_erb[b] * 0.015, 1.0), 1e-30))
-            l_music[b] = 10.0 * np.log10(np.maximum(np.mean(p_m) * (hi - lo) / max(fc_erb[b] * 0.015, 1.0), 1e-30))
+            # Energy integrated across exact number of 1/48-oct bins in this ERB band
+            l_noise[b] = 10.0 * np.log10(np.maximum(np.mean(p_n) * n_bins_48, 1e-30))
+            l_music[b] = 10.0 * np.log10(np.maximum(np.mean(p_m) * n_bins_48, 1e-30))
             # Spectral flatness tonality check (geometric mean / arithmetic mean)
             sfm_db = 10.0 * np.log10(max(float(np.exp(np.mean(np.log(np.maximum(p_n, 1e-30))))) / max(float(np.mean(p_n)), 1e-30), 1e-12))
             alpha_m = min(sfm_db / -60.0, 1.0)
@@ -956,13 +984,30 @@ def road_noise_masking_voicing(
             l_spread[i] = max(l_spread[i], lm + att)
     l_mask = l_spread - np.where(tonal_offset > 0, tonal_offset, 5.5)
 
-    # Complete masking recovery + ISO 226 1 kHz-anchored delta vs 82-phon parked ref
+    # Complete masking recovery + Moore & Glasberg partial loudness + ISO 226 1 kHz-anchored delta
     delta_unmask = 0.65 * np.maximum(0.0, (l_mask + 2.0) - l_music)
+    lf_erb = np.log10(np.clip(fc_erb, _ISO226_FREQS[0], _ISO226_FREQS[-1]))
+    lf_tab = np.log10(_ISO226_FREQS)
+    af_erb = np.interp(lf_erb, lf_tab, _ISO226_AF)
+    tf_erb = np.interp(lf_erb, lf_tab, _ISO226_TF)
+    e_s = np.power(10.0, np.clip(l_music, -60.0, 140.0) / 10.0)
+    e_m = np.power(10.0, np.clip(l_mask, -60.0, 140.0) / 10.0)
+    e_tn = np.power(10.0, np.clip(tf_erb, -60.0, 140.0) / 10.0)
+    e_req = np.maximum(
+        np.power(
+            np.maximum(np.power(e_s, af_erb) - np.power(e_tn, af_erb), 0.0) + np.power(e_m, af_erb),
+            1.0 / af_erb,
+        ) - e_m,
+        e_s,
+    )
+    delta_part = 0.55 * 10.0 * np.log10(np.maximum(e_req, 1e-30) / np.maximum(e_s, 1e-30))
+    delta_comb = np.maximum(delta_unmask, delta_part)
+
     idx_1k = int(np.argmin(np.abs(fc_erb - 1000.0)))
     delta_iso = (_iso226_spl(fc_erb, cruise_spl_dba) - _iso226_spl(1000.0, cruise_spl_dba)) - (
         _iso226_spl(fc_erb, 82.0) - _iso226_spl(1000.0, 82.0)
     )
-    delta_mask = np.maximum(0.0, delta_unmask - delta_unmask[idx_1k])
+    delta_mask = np.maximum(0.0, delta_comb - delta_comb[idx_1k])
     raw_offset = delta_mask + 0.30 * delta_iso
 
     # Anti-mud notch at 200 Hz, 4th-order LP gate at 450 Hz, cap at +5.0 dB (reduced if sub compresses)
@@ -1003,14 +1048,19 @@ def upfront_bass_audit(
     norm_db=None,
     inv_db=None,
     mid_fs_hz=49.0,
+    cur_sub_lp_hz=80.0,
+    cur_mid_hp_hz=80.0,
 ):
     """Evaluate boot-sub HF isolation (>=120 Hz), node-free +-60 deg phase
-    corridor (45-110 Hz), offset-XO LR24 search, and 80-160 vs 160-280 Hz balance."""
+    corridor (45-110 Hz), data-driven offset-XO LR24 search, and 80-160 vs
+    160-280 Hz balance."""
     f = np.asarray(freqs, dtype=np.float64)
     sub = np.asarray(sub_db, dtype=np.float64)
     mids = np.asarray(mids_db, dtype=np.float64)
     front = np.asarray(front_stage_db, dtype=np.float64)
     targ = np.asarray(target_db, dtype=np.float64)
+    cur_lp = max(float(cur_sub_lp_hz), 20.0)
+    cur_hp = max(float(cur_mid_hp_hz), 20.0)
 
     # 1. Boot-sub HF isolation gate (>=120 Hz: Sub <= Mids - 15 dB; at 100 Hz: <= -10 dB)
     iso_120 = (f >= 120.0) & (f <= 250.0)
@@ -1042,25 +1092,50 @@ def upfront_bass_audit(
     punch_dev = float(np.sqrt(np.mean(f_err[punch_m] ** 2))) if np.any(punch_m) else 0.0
     mud_peak = float(np.max(f_err[mud_m])) if np.any(mud_m) else 0.0
 
-    # 4. Offset-XO LR24 search (LP_sub in [50..80], HP_mid in [65..95], HP_mid >= LP_sub, HP_mid >= 1.15*mid_fs_hz)
+    # 4. Data-driven offset-XO LR24 search (LP_sub in [50..80], HP_mid in [65..95])
+    # Shift measured sub/mids using exact |H_cand / H_cur| ratios.
     min_hp_mid = 1.15 * float(mid_fs_hz)
     best_xo = None
-    f_chk = np.geomspace(30.0, 200.0, 200)
+    f_chk = np.geomspace(30.0, 250.0, 220)
+    sub_chk = np.interp(np.log10(f_chk), np.log10(f), sub)
+    mids_chk = np.interp(np.log10(f_chk), np.log10(f), mids)
+    targ_chk = np.interp(np.log10(f_chk), np.log10(f), targ)
+    hs_cur = tunelib.crossover_H(f_chk, 'lp', 'LR', 24, cur_lp)
+    hm_cur = tunelib.crossover_H(f_chk, 'hp', 'LR', 24, cur_hp)
+    abs_hs_cur = np.maximum(np.abs(hs_cur), 1e-12)
+    abs_hm_cur = np.maximum(np.abs(hm_cur), 1e-12)
+    chk_120 = (f_chk >= 120.0) & (f_chk <= 250.0)
+    chk_bass = (f_chk >= 35.0) & (f_chk <= 160.0)
+
     for lp_s in range(50, 81, 5):
+        hs_cand = tunelib.crossover_H(f_chk, 'lp', 'LR', 24, float(lp_s))
+        ds_db = np.clip(20.0 * np.log10(np.maximum(np.abs(hs_cand), 1e-12) / abs_hs_cur), -24.0, 24.0)
+        sub_cand = sub_chk + ds_db
+        p_sub_c = _db_to_power(sub_cand)
+        gd_s = tunelib.group_delay_ms_from_H(f_chk, hs_cand)
+        cyc = float(np.max(np.abs(gd_s) * f_chk / 1000.0))
+
         for hp_m in range(65, 96, 5):
             if hp_m < lp_s or hp_m < min_hp_mid:
                 continue
-            hs = tunelib.crossover_H(f_chk, 'lp', 'LR', 24, float(lp_s))
-            hm = tunelib.crossover_H(f_chk, 'hp', 'LR', 24, float(hp_m))
-            gd_s = tunelib.group_delay_ms_from_H(f_chk, hs)
-            # Peak normalized group delay (cycles = gd_ms * f / 1000)
-            cyc = float(np.max(np.abs(gd_s) * f_chk / 1000.0))
-            iso_bonus = 0.0 if lp_s <= 65 else (lp_s - 65) * 0.08
-            # Mild preference for dodging ~70 Hz cabin null when LP_sub <= 65 and HP_mid >= 80
-            gap_pen = abs((hp_m - lp_s) - 15.0) * 0.02
-            score = cyc + iso_bonus + gap_pen
+            hm_cand = tunelib.crossover_H(f_chk, 'hp', 'LR', 24, float(hp_m))
+            dm_db = np.clip(20.0 * np.log10(np.maximum(np.abs(hm_cand), 1e-12) / abs_hm_cur), -24.0, 24.0)
+            mids_cand = mids_chk + dm_db
+
+            pred_iso_120 = float(np.min((mids_cand - sub_cand)[chk_120])) if np.any(chk_120) else 99.0
+            pred_iso_100 = float(np.interp(100.0, f_chk, mids_cand - sub_cand))
+
+            # Predicted bass power sum vs target curve (shape-matched on 35-160 Hz)
+            sum_cand = 10.0 * np.log10(np.maximum(p_sub_c + _db_to_power(mids_cand), 1e-30))
+            off_b = float(np.median((sum_cand - targ_chk)[chk_bass])) if np.any(chk_bass) else 0.0
+            err_b = _smooth_frac_oct(f_chk, sum_cand - off_b - targ_chk, frac=1.0 / 3.0)
+            pred_bass_rms = float(np.sqrt(np.mean(err_b[chk_bass] ** 2))) if np.any(chk_bass) else 0.0
+
+            iso_pen = max(0.0, 15.0 - pred_iso_120) * 0.4 + max(0.0, 10.0 - pred_iso_100) * 0.4
+            cyc_pen = max(0.0, cyc - 1.0) * 2.0 + cyc * 0.35
+            score = pred_bass_rms + iso_pen + cyc_pen
             if best_xo is None or score < best_xo[0]:
-                best_xo = (score, lp_s, hp_m, cyc)
+                best_xo = (score, lp_s, hp_m, cyc, pred_iso_120, pred_iso_100, pred_bass_rms)
 
     flags = []
     if not isolation_ok:
@@ -1073,6 +1148,8 @@ def upfront_bass_audit(
     return {
         'status': 'WARN' if flags else 'OK',
         'flags': flags,
+        'cur_sub_lp_hz': round(cur_lp, 1),
+        'cur_mid_hp_hz': round(cur_hp, 1),
         'min_iso_120hz_db': round(min_iso_120_db, 1),
         'iso_100hz_db': round(iso_100_db, 1),
         'isolation_pass': bool(isolation_ok),
@@ -1083,6 +1160,9 @@ def upfront_bass_audit(
         'recommended_offset_xo': {
             'sub_lp_hz': best_xo[1],
             'mid_hp_hz': best_xo[2],
+            'predicted_iso_120hz_db': round(best_xo[4], 1),
+            'predicted_iso_100hz_db': round(best_xo[5], 1),
+            'predicted_bass_rms_db': round(best_xo[6], 2),
             'peak_cycles': round(best_xo[3], 2),
         } if best_xo else None,
     }
@@ -1160,6 +1240,7 @@ def stage_height_blauert_audit(
     fr_mid_db=None,
     fr_tw_db=None,
     rear_delays_ms=None,
+    front_mid_delays_ms=None,
     max_delay_ms=20.0,
 ):
     """Defensive Blauert front/back check (never recommends synthetic 4-8 kHz
@@ -1196,13 +1277,23 @@ def stage_height_blauert_audit(
         rl_ms, rr_ms = float(rear_delays_ms[0]), float(rear_delays_ms[1])
         stagger = abs(rr_ms - rl_ms)
         over_cap = (rl_ms > max_delay_ms) or (rr_ms > max_delay_ms)
+        if front_mid_delays_ms is not None and len(front_mid_delays_ms) == 2:
+            rel_rl = rl_ms - float(front_mid_delays_ms[0])
+            rel_rr = rr_ms - float(front_mid_delays_ms[1])
+            within_barron = (15.0 <= rel_rl <= 25.0) and (15.0 <= rel_rr <= 25.0)
+        else:
+            rel_rl = None
+            rel_rr = None
+            within_barron = (15.0 <= rl_ms <= 25.0) and (15.0 <= rr_ms <= 25.0)
         rear_stagger = {
             'rl_ms': round(rl_ms, 2),
             'rr_ms': round(rr_ms, 2),
+            'rel_rl_ms': round(rel_rl, 2) if rel_rl is not None else None,
+            'rel_rr_ms': round(rel_rr, 2) if rel_rr is not None else None,
             'stagger_ms': round(stagger, 2),
             'max_delay_ms': float(max_delay_ms),
             'within_hardware_cap': not over_cap,
-            'within_barron_15_25_window': (15.0 <= rl_ms <= 25.0) and (15.0 <= rr_ms <= 25.0),
+            'within_barron_15_25_window': bool(within_barron),
         }
         if over_cap:
             flags.append('REAR_DELAY_OVER_HARDWARE_CAP')
@@ -1214,6 +1305,78 @@ def stage_height_blauert_audit(
         'blauert_front_back_ratio_db': round(delta_fb, 2),
         'door_pull_tw_minus_mid_db': door_pull,
         'rear_stagger': rear_stagger,
+        'flags': flags,
+    }
+
+
+def rear_fill_audit(
+    freqs,
+    rl_db,
+    rr_db,
+    front_stage_db,
+    rear_delays_ms=None,
+    front_mid_delays_ms=None,
+    max_delay_ms=20.0,
+):
+    """Audit differential rear fill level, glare, L/R balance, and delays."""
+    f = np.asarray(freqs, dtype=np.float64)
+    rl = np.asarray(rl_db, dtype=np.float64)
+    rr = np.asarray(rr_db, dtype=np.float64)
+    front = np.asarray(front_stage_db, dtype=np.float64)
+
+    rear_sum = 10.0 * np.log10(np.maximum(_db_to_power(rl) + _db_to_power(rr), 1e-30))
+    pb = (f >= 400.0) & (f <= 1500.0)
+    rear_vs_front = float(np.mean((rear_sum - front)[pb])) if np.any(pb) else -99.0
+
+    glare_sm = _smooth_frac_oct(f, rear_sum - front, frac=1.0 / 6.0)
+    gm = (f >= 1500.0) & (f <= 3500.0)
+    glare_peak = float(np.max(glare_sm[gm])) if np.any(gm) else -99.0
+
+    bm = (f >= 300.0) & (f <= 1800.0)
+    lr_diff = float(np.mean((rl - rr)[bm])) if np.any(bm) else 0.0
+    lr_imbal = abs(lr_diff)
+
+    flags = []
+    if rear_vs_front > -10.0:
+        flags.append('REAR_LEVEL_HIGH')
+    elif rear_vs_front < -15.0:
+        flags.append('REAR_LEVEL_LOW')
+    if glare_peak > -9.0:
+        flags.append('REAR_GLARE_EXCESS')
+    if lr_imbal > 1.5:
+        flags.append('REAR_LR_IMBALANCE')
+
+    delay_info = None
+    if rear_delays_ms is not None and len(rear_delays_ms) == 2:
+        rl_ms, rr_ms = float(rear_delays_ms[0]), float(rear_delays_ms[1])
+        over_cap = (rl_ms > max_delay_ms) or (rr_ms > max_delay_ms)
+        if front_mid_delays_ms is not None and len(front_mid_delays_ms) == 2:
+            rel_rl = rl_ms - float(front_mid_delays_ms[0])
+            rel_rr = rr_ms - float(front_mid_delays_ms[1])
+            within_barron = (15.0 <= rel_rl <= 25.0) and (15.0 <= rel_rr <= 25.0)
+        else:
+            rel_rl = None
+            rel_rr = None
+            within_barron = (15.0 <= rl_ms <= 25.0) and (15.0 <= rr_ms <= 25.0)
+        delay_info = {
+            'rl_ms': round(rl_ms, 2),
+            'rr_ms': round(rr_ms, 2),
+            'rel_rl_ms': round(rel_rl, 2) if rel_rl is not None else None,
+            'rel_rr_ms': round(rel_rr, 2) if rel_rr is not None else None,
+            'within_hardware_cap': not over_cap,
+            'within_barron_15_25_window': bool(within_barron),
+        }
+        if over_cap:
+            flags.append('REAR_DELAY_OVER_HARDWARE_CAP')
+
+    return {
+        'status': 'WARN' if flags else 'OK',
+        'rear_vs_front_400_1500_db': round(rear_vs_front, 2),
+        'target_range_db': [-15.0, -10.0],
+        'glare_peak_1500_3500_db': round(glare_peak, 2),
+        'lr_balance_300_1800_db': round(lr_diff, 2),
+        'lr_imbalance_abs_db': round(lr_imbal, 2),
+        'delays': delay_info,
         'flags': flags,
     }
 
@@ -1238,14 +1401,71 @@ def _find_trace(folder, candidates):
     return None
 
 
-def _channel_complex_H(freqs, ch_info, lvl_db, fs=96000.0):
-    """Build exact complex digital transfer function for one afpx channel."""
-    H = np.ones_like(freqs, dtype=np.complex128) * (10.0 ** (float(lvl_db) / 20.0))
+def _channel_eq_only_H(freqs, ch_info, fs=96000.0):
+    """Build complex transfer function for PEQs + shelves only (no XO/trim)."""
+    H = np.ones_like(freqs, dtype=np.complex128)
     for f0, q0, g0 in ch_info.get('peqs', []):
         H *= tunelib.peaking_H(freqs, f0, q0, g0, fs=fs)
     for kind, f0, q0, g0 in ch_info.get('shelves', []):
         skind = 'high' if 'high' in str(kind).lower() else 'low'
         H *= tunelib.shelf_H(freqs, skind, f0, g0, q0, fs=fs)
+    return H
+
+
+def _resolve_channel_roles(chs):
+    """Map semantic driver roles to channel indices using afpx inferred_role."""
+    roles = {
+        'fl_tw': None,
+        'fr_tw': None,
+        'fl_mid': None,
+        'fr_mid': None,
+        'rl': None,
+        'rr': None,
+        'sub': None,
+    }
+    if not chs:
+        return roles
+    tws = [c['index'] for c in chs if c.get('inferred_role') == 'tweeter']
+    mids = [c['index'] for c in chs if c.get('inferred_role') == 'midbass/mid']
+    midranges = [c['index'] for c in chs if c.get('inferred_role') == 'midrange']
+    subs = [c['index'] for c in chs if c.get('inferred_role') == 'sub']
+
+    if len(tws) >= 1:
+        roles['fl_tw'] = tws[0]
+    if len(tws) >= 2:
+        roles['fr_tw'] = tws[1]
+
+    if len(mids) >= 4:
+        p1, p2 = mids[0:2], mids[2:4]
+        def _avg_delay(idxs):
+            vals = [float(chs[i]['delay_samples']) for i in idxs if i < len(chs) and chs[i].get('delay_samples') is not None]
+            return sum(vals) / len(vals) if vals else 0.0
+        # If the first pair is much more delayed than the second, assume rear came first
+        if _avg_delay(p1) > _avg_delay(p2) + 400.0:
+            p1, p2 = p2, p1
+        roles['fl_mid'], roles['fr_mid'] = p1[0], p1[1]
+        roles['rl'], roles['rr'] = p2[0], p2[1]
+    elif len(mids) >= 2:
+        roles['fl_mid'], roles['fr_mid'] = mids[0], mids[1]
+        if len(midranges) >= 2:
+            vals = [float(chs[i]['delay_samples']) for i in midranges[:2] if i < len(chs) and chs[i].get('delay_samples') is not None]
+            if vals and (sum(vals) / len(vals)) > 480.0:
+                roles['rl'], roles['rr'] = midranges[0], midranges[1]
+    elif len(mids) == 1:
+        roles['fl_mid'] = mids[0]
+
+    if subs:
+        roles['sub'] = subs[0]
+
+    # Fallback only when no semantic roles were detected at all
+    if all(v is None for v in roles.values()) and len(chs) >= 7:
+        roles.update({'fl_tw': 0, 'fr_tw': 1, 'fl_mid': 2, 'fr_mid': 3, 'rl': 4, 'rr': 5, 'sub': 6})
+    return roles
+
+
+def _channel_complex_H(freqs, ch_info, lvl_db, fs=96000.0):
+    """Build exact complex digital transfer function for one afpx channel."""
+    H = _channel_eq_only_H(freqs, ch_info, fs=fs) * (10.0 ** (float(lvl_db) / 20.0))
     hp_f = ch_info.get('hp_hz')
     lp_f = ch_info.get('lp_hz')
     if hp_f and ch_info.get('hp_slope_db_oct'):
@@ -1271,7 +1491,7 @@ def command(args):
     dsp_rate = float(getattr(args, 'dsp_rate', 96000.0) or 96000.0)
     fc_hz = float(getattr(args, 'fc_hz', 2000.0))
     tw_fs_hz = float(getattr(args, 'tweeter_fs_hz', 1205.0))
-    report = {'version': '1.48.1', 'dsp_rate_hz': dsp_rate, 'sections': {}}
+    report = {'version': '1.48.2', 'dsp_rate_hz': dsp_rate, 'sections': {}}
     grid = np.geomspace(20.0, 20000.0, 600)
     target_db, target_used = _load_default_target(grid, getattr(args, 'target', None))
     if target_used:
@@ -1289,6 +1509,7 @@ def command(args):
         xml = afpx.decode(args.afpx)
         chs = afpx.channels(xml)
         lvls = afpx.read_output_levels(xml)
+        roles = _resolve_channel_roles(chs)
         eq_health = {}
         for ch in chs:
             if ch.get('inferred_role') in ('tweeter', 'midbass/mid', 'midrange', 'sub'):
@@ -1296,6 +1517,8 @@ def command(args):
                     ch.get('peqs'), fs=dsp_rate, shelves=ch.get('shelves')
                 )
         report['sections']['eq_health'] = eq_health
+    else:
+        roles = _resolve_channel_roles([])
 
     folder = getattr(args, 'dir', None)
     if folder:
@@ -1319,6 +1542,8 @@ def command(args):
         sys_up = load_interp(_find_trace(folder, ['System Sum Volume Up.txt', 'System Sum Vol Up.txt']))
         road = load_interp(getattr(args, 'road_noise', None) or _find_trace(folder, ['Road Noise.txt']))
         sub = load_interp(_find_trace(folder, ['Subwoofer.txt', 'Sub.txt']))
+        rl_tr = load_interp(_find_trace(folder, ['Rear Left.txt', 'Rear L Mid.txt', 'Rear L.txt']))
+        rr_tr = load_interp(_find_trace(folder, ['Rear Right.txt', 'Rear R Mid.txt', 'Rear R.txt']))
 
         # 1. Vol-Up Klippel strain classifier
         if sys_sum is not None and sys_up is not None:
@@ -1334,15 +1559,20 @@ def command(args):
         if fl_tw is not None and fr_tw is not None and fl_mid is not None and fr_mid is not None:
             fl_tot = 10.0 * np.log10(_db_to_power(fl_tw) + _db_to_power(fl_mid))
             fr_tot = 10.0 * np.log10(_db_to_power(fr_tw) + _db_to_power(fr_mid))
-            fl_peqs = (chs[0]['peqs'] + chs[2]['peqs']) if len(chs) >= 4 else None
-            fr_peqs = (chs[1]['peqs'] + chs[3]['peqs']) if len(chs) >= 4 else None
+            fl_peqs = None
+            fr_peqs = None
+            if chs and roles['fl_tw'] is not None and roles['fl_mid'] is not None:
+                fl_peqs = list(chs[roles['fl_tw']]['peqs']) + list(chs[roles['fl_mid']]['peqs'])
+            if chs and roles['fr_tw'] is not None and roles['fr_mid'] is not None:
+                fr_peqs = list(chs[roles['fr_tw']]['peqs']) + list(chs[roles['fr_mid']]['peqs'])
             report['sections']['duplex_lr'] = duplex_lr_audit(grid, fl_tot, fr_tot, fl_peqs=fl_peqs, fr_peqs=fr_peqs)
 
         # 4. De-embedded acoustic-target asymmetric XO synthesis (FL & FR Mid)
-        if chs and len(chs) >= 4 and amb is not None:
-            axo = {}
-            for side, ci, mid_arr in (('FL', 2, fl_mid), ('FR', 3, fr_mid)):
-                if mid_arr is not None:
+        axo = {}
+        if chs and amb is not None:
+            for side, role_key, mid_arr in (('FL', 'fl_mid', fl_mid), ('FR', 'fr_mid', fr_mid)):
+                ci = roles[role_key]
+                if ci is not None and ci < len(chs) and mid_arr is not None:
                     h_cur = _channel_complex_H(grid, chs[ci], lvls.get(ci, {}).get('db', 0.0), fs=dsp_rate)
                     axo[side] = acoustic_xo_synthesize(
                         grid, mid_arr, amb, h_cur, fc_hz=fc_hz, tweeter_fs_hz=tw_fs_hz
@@ -1351,15 +1581,29 @@ def command(args):
                 report['sections']['acoustic_xo'] = axo
 
         # 5. All 3 zero-loopback polarity-flip pairs (FL, FR, Sub_Mids)
+        def _side_delta_phi_mp(side, tw_key, mid_key):
+            tw_i, mid_i = roles[tw_key], roles[mid_key]
+            bm = axo.get(side, {}).get('beaming_model') if axo else None
+            if not (chs and bm and tw_i is not None and mid_i is not None):
+                return None
+            h_tw = _channel_complex_H(grid, chs[tw_i], lvls.get(tw_i, {}).get('db', 0.0), fs=dsp_rate)
+            h_mid_ac = _channel_complex_H(grid, chs[mid_i], lvls.get(mid_i, {}).get('db', 0.0), fs=dsp_rate) * _biquad_lp2_H(grid, bm['fb_hz'], bm['qb'])
+            return np.angle(h_tw / np.where(np.abs(h_mid_ac) > 1e-12, h_mid_ac, 1e-12))
+
         pairs = {}
+        dphi_mp_map = {}
         fl_n = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass Normal.txt', 'Front L (Tw + Mid) Normal.txt', 'Front L Tweeter + Mid.txt']))
         fl_i = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass (Tweeter Inverted).txt', 'Front Left Tweeter + Midbass Tweeter Inverted.txt', 'Front L (Tw + Mid) Tw Inverted.txt']))
         if fl_tw is not None and fl_mid is not None and fl_n is not None and fl_i is not None:
-            pairs['FL'] = polarity_flip_phase_audit(grid, fl_tw, fl_mid, fl_n, fl_i, fc_hz=fc_hz)
+            dphi_fl = _side_delta_phi_mp('FL', 'fl_tw', 'fl_mid')
+            dphi_mp_map['FL'] = dphi_fl
+            pairs['FL'] = polarity_flip_phase_audit(grid, fl_tw, fl_mid, fl_n, fl_i, fc_hz=fc_hz, delta_phi_mp_rad=dphi_fl)
         fr_n = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass Normal.txt', 'Front R (Tw + Mid) Normal.txt', 'Front R Tweeter + Mid.txt']))
         fr_i = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass (Tweeter Inverted).txt', 'Front Right Tweeter + Midbass Tweeter Inverted.txt', 'Front R (Tw + Mid) Tw Inverted.txt']))
         if fr_tw is not None and fr_mid is not None and fr_n is not None and fr_i is not None:
-            pairs['FR'] = polarity_flip_phase_audit(grid, fr_tw, fr_mid, fr_n, fr_i, fc_hz=fc_hz)
+            dphi_fr = _side_delta_phi_mp('FR', 'fr_tw', 'fr_mid')
+            dphi_mp_map['FR'] = dphi_fr
+            pairs['FR'] = polarity_flip_phase_audit(grid, fr_tw, fr_mid, fr_n, fr_i, fc_hz=fc_hz, delta_phi_mp_rad=dphi_fr)
 
         sm_n = load_interp(_find_trace(folder, ['Front Midbass + Subwoofer Normal.txt', 'Front Mids + Sub Normal.txt']))
         sm_i = load_interp(_find_trace(folder, ['Front Midbass + Subwoofer (Subwoofer Inverted).txt', 'Front Midbass + Subwoofer Subwoofer Inverted.txt', 'Front Mids + Sub (Sub Inverted).txt']))
@@ -1375,39 +1619,63 @@ def command(args):
         if pairs:
             report['sections']['polarity_flip_phase'] = pairs
 
-        # 6. Up-front bass node-avoidance & offset-XO optimizer
+        # 6. Up-front bass node-avoidance & data-driven offset-XO optimizer
         if front is not None and sub is not None and mids_for_sub is not None:
+            cur_sub_lp = 80.0
+            cur_mid_hp = 80.0
+            if chs and roles['sub'] is not None and chs[roles['sub']].get('lp_hz'):
+                cur_sub_lp = float(chs[roles['sub']]['lp_hz'])
+            if chs and roles['fl_mid'] is not None and chs[roles['fl_mid']].get('hp_hz'):
+                cur_mid_hp = float(chs[roles['fl_mid']]['hp_hz'])
             report['sections']['upfront_bass'] = upfront_bass_audit(
-                grid, sub, mids_for_sub, front, target_db, norm_db=sm_n, inv_db=sm_i
+                grid, sub, mids_for_sub, front, target_db, norm_db=sm_n, inv_db=sm_i,
+                cur_sub_lp_hz=cur_sub_lp, cur_mid_hp_hz=cur_mid_hp,
             )
+
+        # Shared delay lookups for Barron relative window checks
+        rear_ms = None
+        front_mid_ms = None
+        if chs and roles['rl'] is not None and roles['rr'] is not None:
+            dl_r = chs[roles['rl']].get('delay_samples')
+            dr_r = chs[roles['rr']].get('delay_samples')
+            if dl_r is not None and dr_r is not None:
+                rear_ms = (float(dl_r) / (dsp_rate / 1000.0), float(dr_r) / (dsp_rate / 1000.0))
+        if chs and roles['fl_mid'] is not None and roles['fr_mid'] is not None:
+            dl_f = chs[roles['fl_mid']].get('delay_samples')
+            dr_f = chs[roles['fr_mid']].get('delay_samples')
+            if dl_f is not None and dr_f is not None:
+                front_mid_ms = (float(dl_f) / (dsp_rate / 1000.0), float(dr_f) / (dsp_rate / 1000.0))
 
         # 7. Defensive Blauert stage-height & hardware-capped rear stagger audit
         if front is not None:
-            rear_ms = None
-            if len(chs) >= 6 and chs[4].get('delay_samples') is not None and chs[5].get('delay_samples') is not None:
-                rear_ms = (
-                    float(chs[4]['delay_samples']) / (dsp_rate / 1000.0),
-                    float(chs[5]['delay_samples']) / (dsp_rate / 1000.0),
-                )
             report['sections']['stage_height'] = stage_height_blauert_audit(
-                grid, front, target_db, fl_mid, fl_tw, fr_mid, fr_tw, rear_delays_ms=rear_ms
+                grid, front, target_db, fl_mid, fl_tw, fr_mid, fr_tw,
+                rear_delays_ms=rear_ms, front_mid_delays_ms=front_mid_ms,
             )
 
-        # 8. Optional clean-slate psychoacoustic PEQ rehab proposals
+        # 8. Differential rear-fill audit (level, glare, L/R balance, delays)
+        if front is not None and rl_tr is not None and rr_tr is not None:
+            report['sections']['rear_fill'] = rear_fill_audit(
+                grid, rl_tr, rr_tr, front,
+                rear_delays_ms=rear_ms, front_mid_delays_ms=front_mid_ms,
+            )
+
+        # 9. Optional clean-slate psychoacoustic PEQ rehab proposals (PEQ-only de-embed)
         if getattr(args, 'rehab', False) and chs:
             rehab = {}
             rehab_specs = [
-                (0, fl_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
-                (1, fr_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
-                (2, fl_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
-                (3, fr_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
-                (6, sub, 'sub', (28.0, 75.0), 5, 2.0),
+                (roles['fl_tw'], fl_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
+                (roles['fr_tw'], fr_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
+                (roles['fl_mid'], fl_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
+                (roles['fr_mid'], fr_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
+                (roles['sub'], sub, 'sub', (28.0, 75.0), 5, 2.0),
             ]
+            rehab_by_ci = {}
             for ci, arr, role, pb, mb, mbst in rehab_specs:
-                if arr is None or ci >= len(chs):
+                if ci is None or arr is None or ci >= len(chs):
                     continue
-                h_cur = _channel_complex_H(grid, chs[ci], lvls.get(ci, {}).get('db', 0.0), fs=dsp_rate)
-                he_db = 20.0 * np.log10(np.maximum(np.abs(h_cur), 1e-12))
+                h_eq = _channel_eq_only_H(grid, chs[ci], fs=dsp_rate)
+                he_db = 20.0 * np.log10(np.maximum(np.abs(h_eq), 1e-12))
                 pb_m = (grid >= pb[0]) & (grid <= pb[1])
                 if not np.any(pb_m):
                     continue
@@ -1415,14 +1683,48 @@ def command(args):
                 # Cap de-embedding boost at +18 dB to prevent noise-floor amplification
                 delta_inv = np.clip(he_ref - he_db, -18.0, 18.0)
                 raw_drv = arr + delta_inv
-                # For rehab target, keep smooth crossover-free target inside passband
-                rehab[f'ch{ci}_{role}'] = clean_slate_peq_rehab(
-                    grid, raw_drv, target_db, ambient_db=amb, role=role,
+                res = clean_slate_peq_rehab(
+                    grid, raw_drv, target_db, ambient_db=amb, measured_db=arr, role=role,
                     passband_hz=pb, fc_hz=(fc_hz if role == 'tweeter' else None),
                     max_bands=mb, fs=dsp_rate, max_boost_db=mbst,
                 )
+                rehab[f'ch{ci}_{role}'] = res
+                rehab_by_ci[ci] = res
             if rehab:
                 report['sections']['clean_slate_rehab'] = rehab
+
+            # 10. Crossover-band PEQ phase co-screen on proposed rehab vs current EQ
+            if pairs and rehab_by_ci:
+                xo_screen = {}
+                for side, tw_k, mid_k, tw_arr, mid_arr, n_arr, i_arr in (
+                    ('FL', 'fl_tw', 'fl_mid', fl_tw, fl_mid, fl_n, fl_i),
+                    ('FR', 'fr_tw', 'fr_mid', fr_tw, fr_mid, fr_n, fr_i),
+                ):
+                    p_res = pairs.get(side)
+                    tw_i, mid_i = roles[tw_k], roles[mid_k]
+                    if not (p_res and p_res.get('status') == 'OK' and tw_i in rehab_by_ci and mid_i in rehab_by_ci):
+                        continue
+                    def _cand_delta_H(ci):
+                        h_old = _channel_eq_only_H(grid, chs[ci], fs=dsp_rate)
+                        h_new = np.ones_like(grid, dtype=np.complex128)
+                        for p in rehab_by_ci[ci].get('peqs', []):
+                            h_new *= tunelib.peaking_H(grid, p['f_hz'], p['q'], p['g_db'], fs=dsp_rate)
+                        return h_new / np.where(np.abs(h_old) > 1e-12, h_old, 1e-12)
+                    p_a = _db_to_power(tw_arr)
+                    p_b = _db_to_power(mid_arr)
+                    rho = np.clip((_db_to_power(n_arr) - _db_to_power(i_arr)) / np.maximum(4.0 * np.sqrt(p_a * p_b), 1e-30), -1.1, 1.1)
+                    signed_phi = None
+                    if p_res.get('sign_known') and dphi_mp_map.get(side) is not None:
+                        dt_s = float(p_res['residual_delay_ms']) / 1000.0
+                        pol_off = math.pi if int(p_res['polarity']) == -1 else 0.0
+                        signed_phi = dphi_mp_map[side] + 2.0 * np.pi * grid * dt_s + pol_off
+                    xo_screen[side] = xo_peq_phase_screen(
+                        grid, tw_arr, mid_arr, _cand_delta_H(tw_i), _cand_delta_H(mid_i),
+                        fc_hz=fc_hz, rho=rho, gamma_hat=float(p_res['gamma_hat']),
+                        sign_known=bool(p_res.get('sign_known')), signed_phase_rad=signed_phi,
+                    )
+                if xo_screen:
+                    report['sections']['rehab_xo_phase_screen'] = xo_screen
 
     return report
 

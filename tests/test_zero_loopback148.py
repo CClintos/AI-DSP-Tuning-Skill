@@ -1,4 +1,4 @@
-"""Tests for v1.48.0 zero-loopback UMIK-1 MMM suite and afpx <IC> delay fix."""
+"""Tests for v1.48.x zero-loopback UMIK-1 MMM suite and afpx <IC> delay fix."""
 
 from __future__ import annotations
 
@@ -299,11 +299,128 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], "1.48.1")
+            self.assertEqual(data["version"], "1.48.2")
             for key in ("vol_up_strain", "road_noise_voicing", "duplex_lr", "polarity_flip_phase", "upfront_bass", "stage_height"):
                 self.assertIn(key, data["sections"], proc.stdout + proc.stderr)
             self.assertIn("Sub_Mids", data["sections"]["polarity_flip_phase"])
             self.assertFalse(data["sections"]["polarity_flip_phase"]["Sub_Mids"]["uncorrelated_sub_mode"])
+
+    def test_road_noise_dba_calibration_and_partial_loudness(self):
+        # Construct an A-weighted flat noise spectrum integrating to 68.0 dBA across 20-20k Hz
+        def make_68dba(f):
+            f2 = f * f
+            ra = (12194.0 ** 2 * f2 * f2) / (
+                (f2 + 20.6 ** 2) * np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194.0 ** 2)
+            )
+            a_wt = 20.0 * np.log10(np.maximum(ra, 1e-12)) + 2.0
+            n_1_48 = 48.0 * math.log2(f[-1] / f[0])
+            return (68.0 - 10.0 * math.log10(n_1_48)) - a_wt
+
+        rn600 = make_68dba(self.freqs)
+        ss600 = np.full_like(self.freqs, 50.0)
+        res600 = zl.road_noise_masking_voicing(self.freqs, rn600, ss600, cruise_spl_dba=74.0, speed_tag="60-80kmh")
+        self.assertAlmostEqual(res600["est_road_noise_dba"], 68.0, delta=2.0)
+
+        # Verify grid-density invariance (1200 points gives same dBA)
+        f1200 = np.geomspace(20.0, 20000.0, 1200)
+        res1200 = zl.road_noise_masking_voicing(f1200, make_68dba(f1200), np.full_like(f1200, 50.0), cruise_spl_dba=74.0)
+        self.assertAlmostEqual(res1200["est_road_noise_dba"], res600["est_road_noise_dba"], delta=0.5)
+
+        # Moderate-SNR bass road noise triggers partial-loudness bass recovery (> 0 dB)
+        rn_bass = rn600.copy()
+        rn_bass[self.freqs <= 120.0] += 18.0
+        res_bass = zl.road_noise_masking_voicing(self.freqs, rn_bass, np.full_like(self.freqs, 55.0), cruise_spl_dba=78.0)
+        self.assertGreater(res_bass["recommended_bass_lift_db"], 0.0)
+
+    def test_upfront_bass_offset_xo_responds_to_measured_curves(self):
+        # Case A: sub already has LR24@80 and leaks HF above 100 Hz
+        h_sub_80 = tunelib.crossover_H(self.freqs, "lp", "LR", 24, 80.0)
+        h_mid_80 = tunelib.crossover_H(self.freqs, "hp", "LR", 24, 80.0)
+        sub_a = 80.0 + 20.0 * np.log10(np.maximum(np.abs(h_sub_80), 1e-12))
+        mid_a = 80.0 + 20.0 * np.log10(np.maximum(np.abs(h_mid_80), 1e-12))
+        targ = np.full_like(self.freqs, 80.0)
+        res_a = zl.upfront_bass_audit(
+            self.freqs, sub_a, mid_a, targ, targ, cur_sub_lp_hz=80.0, cur_mid_hp_hz=80.0
+        )
+        xo_a = res_a["recommended_offset_xo"]
+        for k in ("predicted_iso_120hz_db", "predicted_iso_100hz_db", "predicted_bass_rms_db", "peak_cycles"):
+            self.assertIn(k, xo_a)
+        # Moving LP_sub lower than 80 Hz improves predicted HF isolation
+        self.assertLessEqual(xo_a["sub_lp_hz"], 75)
+
+        # Case B: sub has a +6 dB peak at 65 Hz -> optimizer should respond differently
+        sub_b = sub_a + 20.0 * np.log10(np.abs(tunelib.peaking_H(self.freqs, 65.0, 3.0, 6.0)))
+        res_b = zl.upfront_bass_audit(
+            self.freqs, sub_b, mid_a, targ, targ, cur_sub_lp_hz=80.0, cur_mid_hp_hz=80.0
+        )
+        self.assertNotEqual(
+            (res_a["recommended_offset_xo"]["predicted_bass_rms_db"], res_a["recommended_offset_xo"]["sub_lp_hz"]),
+            (res_b["recommended_offset_xo"]["predicted_bass_rms_db"], res_b["recommended_offset_xo"]["sub_lp_hz"]),
+        )
+
+    def test_stage_height_relative_barron_window(self):
+        fs = np.zeros_like(self.freqs)
+        tg = np.zeros_like(self.freqs)
+        r_short = zl.stage_height_blauert_audit(
+            self.freqs, fs, tg, rear_delays_ms=(14.26, 15.75), front_mid_delays_ms=(1.80, 3.11), max_delay_ms=20.0
+        )
+        self.assertFalse(r_short["rear_stagger"]["within_barron_15_25_window"])
+        self.assertTrue(r_short["rear_stagger"]["within_hardware_cap"])
+        self.assertAlmostEqual(r_short["rear_stagger"]["rel_rl_ms"], 12.46, delta=0.02)
+
+        r_ok = zl.stage_height_blauert_audit(
+            self.freqs, fs, tg, rear_delays_ms=(17.76, 19.25), front_mid_delays_ms=(1.80, 3.11), max_delay_ms=20.0
+        )
+        self.assertTrue(r_ok["rear_stagger"]["within_barron_15_25_window"])
+        self.assertTrue(r_ok["rear_stagger"]["within_hardware_cap"])
+
+    def test_rear_fill_audit_flags_glare_and_passes_clean_fill(self):
+        front = np.full_like(self.freqs, 80.0)
+        # Clean -12 dB combined (-15 dB each) with 1800 Hz LR24 LP
+        lp_1800 = 20.0 * np.log10(np.maximum(np.abs(tunelib.crossover_H(self.freqs, "lp", "LR", 24, 1800.0)), 1e-12))
+        rl_ok = front - 15.0 + lp_1800
+        rr_ok = front - 15.0 + lp_1800
+        res_ok = zl.rear_fill_audit(
+            self.freqs, rl_ok, rr_ok, front, rear_delays_ms=(17.76, 19.25), front_mid_delays_ms=(1.80, 3.11)
+        )
+        self.assertEqual(res_ok["status"], "OK")
+        self.assertTrue(res_ok["delays"]["within_barron_15_25_window"])
+
+        # Glare spike (+8 dB at 2.2 kHz relative to -15 dB each -> -7 dB peak glare > -9 dB)
+        rl_glare = rl_ok.copy()
+        rr_glare = rr_ok.copy()
+        glare_bump = np.where((self.freqs >= 1900.0) & (self.freqs <= 2600.0), 14.0, 0.0)
+        res_glare = zl.rear_fill_audit(self.freqs, rl_glare + glare_bump, rr_glare + glare_bump, front)
+        self.assertIn("REAR_GLARE_EXCESS", res_glare["flags"])
+
+    def test_clean_slate_rehab_snr_gate_uses_measured_db(self):
+        amb = np.full_like(self.freqs, 50.0)
+        # Actual measured SPL is only 4 dB above ambient (should fail >= 12 dB SNR gate)
+        measured = np.full_like(self.freqs, 54.0)
+        # De-embedded curve was boosted +18 dB (looks like 22 dB SNR if mistakenly checked!)
+        de_embedded = measured + 18.0
+        targ = np.full_like(self.freqs, 72.0)
+        res = zl.clean_slate_peq_rehab(
+            self.freqs, de_embedded, targ, ambient_db=amb, measured_db=measured,
+            role="midbass/mid", passband_hz=(100.0, 1800.0),
+        )
+        self.assertEqual(res["status"], "INSUFFICIENT_SNR")
+
+    def test_acoustic_xo_masking_ignores_stopband_noise_spikes(self):
+        h_beam = zl._biquad_lp2_H(self.freqs, 2300.0, 0.65)
+        h_elec = tunelib.crossover_H(self.freqs, "lp", "LR", 24, 2000.0)
+        clean_mid = 80.0 + 20.0 * np.log10(np.maximum(np.abs(h_beam * h_elec), 1e-12))
+        amb = np.full_like(self.freqs, 25.0)
+        # Clean run
+        r_clean = zl.acoustic_xo_synthesize(self.freqs, clean_mid, amb, h_elec, fc_hz=2000.0)
+        # Inject massive +60 dB noise spike in stopband where real signal < ambient + 12 dB
+        noisy_mid = clean_mid.copy()
+        stop_mask = (clean_mid - amb) < 12.0
+        noisy_mid[stop_mask] = 32.0  # still < amb + 12 dB (37 dB), huge vs attenuated -40 dB signal
+        r_noisy = zl.acoustic_xo_synthesize(self.freqs, noisy_mid, amb, h_elec, fc_hz=2000.0)
+        self.assertEqual(r_clean["beaming_model"]["fb_hz"], r_noisy["beaming_model"]["fb_hz"])
+        self.assertEqual(r_clean["beaming_model"]["qb"], r_noisy["beaming_model"]["qb"])
+        self.assertIn("beam_off_db", r_clean["beaming_model"])
 
 
 if __name__ == "__main__":
