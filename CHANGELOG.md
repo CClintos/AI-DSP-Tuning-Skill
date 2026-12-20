@@ -2,6 +2,13 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.48.1
+
+- Completed end-to-end wiring of `pipeline.py umik-audit` across all 9 zero-loopback modules: real target curve (`--target` with bundled default fallback), `--dsp-rate`, `--rehab`, `--afpx` PEQ pass-through to `duplex_lr_audit`, `acoustic_xo_synthesize` on FL/FR midbass, all 3 polarity-flip pairs (including `Front Midbass + Subwoofer` with optional `Front Midbass Mono` solo), and `stage_height_blauert_audit` using actual `ch4`/`ch5` rear delays.
+- Added `zero_loopback.clean_slate_peq_rehab` (enabled via `umik-audit --rehab`) to rebuild heavily over-EQ'd legacy channels into lean, health-checked PEQ banks (Buecklein `1.8x` peak-weighted loss, `1 Hz` / `0.25 dB` steps, no tweeter boosts `< fc`, no narrow `>4.5 kHz` PEQs, marginal-return `<0.10 dB` cutoff).
+- Refined `eq_health_audit` so `WARN_CUMULATIVE_DIG` evaluates PEQs `>= 250 Hz` (`cumulative_dig_above_250_db`), exempting legitimate `<250 Hz` subwoofer/midbass modal cuts while still reporting `cumulative_dig_total_db`.
+- Expanded filename matching for full-word capture checklist exports alongside legacy short names.
+
 ## 1.48.0
 
 - Added `helix-rew-tuner/scripts/zero_loopback.py` and the read-only `pipeline.py umik-audit` command implementing nine zero-loopback UMIK-1 MMM & psychoacoustic upgrades:

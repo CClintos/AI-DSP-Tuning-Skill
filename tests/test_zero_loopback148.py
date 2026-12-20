@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -207,6 +210,100 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
         self.assertIn("STAGE_RECESSION_WARNING", res["flags"])
         self.assertIn("REAR_DELAY_OVER_HARDWARE_CAP", res["flags"])
         self.assertFalse(res["rear_stagger"]["within_hardware_cap"])
+
+    def test_eq_health_exempts_sub_250hz_modal_cuts_from_dig_warning(self):
+        sub_peqs = [(47.0, 3.0, -12.5), (56.5, 4.5, -6.5), (78.5, 1.4, -6.5)]
+        h = zl.eq_health_audit(sub_peqs)
+        self.assertEqual(h["status"], "OK")
+        self.assertNotIn("WARN_CUMULATIVE_DIG", h["flags"])
+        self.assertAlmostEqual(h["cumulative_dig_above_250_db"], 0.0)
+        self.assertGreater(h["cumulative_dig_total_db"], 24.0)
+
+    def test_clean_slate_peq_rehab_improves_rms_and_passes_health_gates(self):
+        # Resonant midbass curve (+5.5 dB @ 450 Hz, +4.0 dB @ 1100 Hz)
+        raw = 75.0 + 20.0 * np.log10(
+            np.abs(tunelib.peaking_H(self.freqs, 450.0, 2.2, 5.5))
+            * np.abs(tunelib.peaking_H(self.freqs, 1100.0, 2.5, 4.0))
+        )
+        targ = np.full_like(self.freqs, 75.0)
+        amb = np.full_like(self.freqs, 20.0)
+        res = zl.clean_slate_peq_rehab(
+            self.freqs, raw, targ, ambient_db=amb, role="midbass/mid",
+            passband_hz=(100.0, 2000.0), max_bands=6,
+        )
+        self.assertEqual(res["status"], "OK")
+        self.assertGreater(res["band_count"], 0)
+        self.assertLess(res["erb_rms_after_db"], res["erb_rms_before_db"] - 0.5)
+        self.assertEqual(res["health"]["status"], "OK")
+
+        # Tweeter with dip below fc and narrow comb above 4.5 kHz
+        tw_raw = 75.0 + 20.0 * np.log10(
+            np.abs(tunelib.peaking_H(self.freqs, 1500.0, 2.0, -5.0))
+            * np.abs(tunelib.peaking_H(self.freqs, 6000.0, 4.0, 5.0))
+        )
+        tw_res = zl.clean_slate_peq_rehab(
+            self.freqs, tw_raw, targ, ambient_db=amb, role="tweeter",
+            passband_hz=(2000.0, 16000.0), fc_hz=2000.0, max_bands=5,
+        )
+        self.assertEqual(tw_res["health"]["status"], "OK")
+        for b in tw_res["peqs"]:
+            if b["g_db"] > 0:
+                self.assertGreaterEqual(b["f_hz"], 2000.0)
+            if b["f_hz"] > 4500.0:
+                self.assertLessEqual(b["q"], 0.8)
+
+    def test_pipeline_umik_audit_cli_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            def save_txt(name, vals_db):
+                p = tdir / name
+                lines = [f"{fr:.2f} {db:.2f} 0.0\n" for fr, db in zip(self.freqs, vals_db)]
+                p.write_text("* REW export\n" + "".join(lines), encoding="utf-8")
+
+            # Synthetic 2-way full-word checklist files
+            amb = np.full_like(self.freqs, 25.0)
+            tw = 75.0 + 20.0 * np.log10(np.maximum(np.abs(tunelib.crossover_H(self.freqs, "hp", "LR", 24, 2000.0)), 1e-6))
+            mid = 75.0 + 20.0 * np.log10(np.maximum(np.abs(tunelib.crossover_H(self.freqs, "lp", "LR", 24, 2000.0) * tunelib.crossover_H(self.freqs, "hp", "LR", 24, 80.0)), 1e-6))
+            sub = 78.0 + 20.0 * np.log10(np.maximum(np.abs(tunelib.crossover_H(self.freqs, "lp", "LR", 24, 80.0)), 1e-6))
+            front = 10.0 * np.log10(2.0 * (10 ** (tw / 10) + 10 ** (mid / 10)))
+            sys_s = 10.0 * np.log10(10 ** (front / 10) + 10 ** (sub / 10))
+            rn = 74.0 - 10.0 * np.log2(self.freqs / 50.0)
+            norm_tm = 10.0 * np.log10(10 ** (tw / 10) + 10 ** (mid / 10) + 1.2 * np.sqrt(10 ** ((tw + mid) / 10)))
+            inv_tm = 10.0 * np.log10(np.maximum(10 ** (tw / 10) + 10 ** (mid / 10) - 1.2 * np.sqrt(10 ** ((tw + mid) / 10)), 1e-6))
+            mids_mono = mid + 3.0
+            norm_sm = 10.0 * np.log10(10 ** (sub / 10) + 10 ** (mids_mono / 10) + 1.6 * np.sqrt(10 ** ((sub + mids_mono) / 10)))
+            inv_sm = 10.0 * np.log10(np.maximum(10 ** (sub / 10) + 10 ** (mids_mono / 10) - 1.6 * np.sqrt(10 ** ((sub + mids_mono) / 10)), 1e-6))
+
+            save_txt("Ambient.txt", amb)
+            save_txt("Front Left Tweeter.txt", tw)
+            save_txt("Front Right Tweeter.txt", tw)
+            save_txt("Front Left Midbass.txt", mid)
+            save_txt("Front Right Midbass.txt", mid)
+            save_txt("Front Midbass Mono.txt", mids_mono)
+            save_txt("Subwoofer.txt", sub)
+            save_txt("Front Left Tweeter + Midbass Normal.txt", norm_tm)
+            save_txt("Front Left Tweeter + Midbass Tweeter Inverted.txt", inv_tm)
+            save_txt("Front Right Tweeter + Midbass Normal.txt", norm_tm)
+            save_txt("Front Right Tweeter + Midbass Tweeter Inverted.txt", inv_tm)
+            save_txt("Front Midbass + Subwoofer Normal.txt", norm_sm)
+            save_txt("Front Midbass + Subwoofer Subwoofer Inverted.txt", inv_sm)
+            save_txt("Front Stage.txt", front)
+            save_txt("System Sum.txt", sys_s)
+            save_txt("System Sum Volume Up.txt", sys_s + 7.0)
+            save_txt("Road Noise.txt", rn)
+
+            out_json = tdir / "report.json"
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS / "pipeline.py"), "umik-audit",
+                 "--dir", str(tdir), "--fc-hz", "2000", "--out", str(out_json)],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["version"], "1.48.1")
+            for key in ("vol_up_strain", "road_noise_voicing", "duplex_lr", "polarity_flip_phase", "upfront_bass", "stage_height"):
+                self.assertIn(key, data["sections"], proc.stdout + proc.stderr)
+            self.assertIn("Sub_Mids", data["sections"]["polarity_flip_phase"])
+            self.assertFalse(data["sections"]["polarity_flip_phase"]["Sub_Mids"]["uncorrelated_sub_mode"])
 
 
 if __name__ == "__main__":

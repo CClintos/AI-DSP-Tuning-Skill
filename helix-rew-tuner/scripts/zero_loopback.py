@@ -638,7 +638,8 @@ def eq_health_audit(peqs, fs=96000.0, shelves=None):
             if q0 > limit:
                 q_violations.append({'f_hz': f0, 'q': q0, 'g_db': g0, 'limit': limit, 'band': '>2000Hz'})
 
-    cum_dig_db = float(sum(abs(g) for _f, _q, g in active))
+    cum_dig_total_db = float(sum(abs(g) for _f, _q, g in active))
+    cum_dig_above_250_db = float(sum(abs(g) for f0, _q, g in active if f0 >= 250.0))
     flags = []
     if tv_cam > 2.0:
         flags.append('FAIL_TV_CAM')
@@ -652,7 +653,7 @@ def eq_health_audit(peqs, fs=96000.0, shelves=None):
         flags.append('FAIL_MID_GROUP_DELAY')
     if ping_pong:
         flags.append('PING_PONG_PAIRS')
-    if cum_dig_db > 24.0:
+    if cum_dig_above_250_db > 24.0:
         flags.append('WARN_CUMULATIVE_DIG')
     if q_violations:
         flags.append('Q_LIMIT_VIOLATIONS')
@@ -665,10 +666,163 @@ def eq_health_audit(peqs, fs=96000.0, shelves=None):
         'tv_cam_db_per_cam': round(tv_cam, 3),
         'pv_3cam_db': round(pv_3cam, 2),
         'max_mid_gd_ms': round(max_mid_gd_ms, 3),
-        'cumulative_dig_db': round(cum_dig_db, 2),
+        'cumulative_dig_db': round(cum_dig_above_250_db, 2),
+        'cumulative_dig_above_250_db': round(cum_dig_above_250_db, 2),
+        'cumulative_dig_total_db': round(cum_dig_total_db, 2),
         'ping_pong_pairs': ping_pong,
         'q_violations': q_violations,
         'flags': flags,
+    }
+
+
+def clean_slate_peq_rehab(
+    freqs,
+    raw_driver_db,
+    target_db,
+    ambient_db=None,
+    role='midbass/mid',
+    passband_hz=(100.0, 2000.0),
+    fc_hz=None,
+    max_bands=7,
+    fs=96000.0,
+    max_boost_db=3.0,
+    symmetric_hf=False,
+):
+    """Build a lean, health-checked clean-slate PEQ bank from scratch.
+
+    Iteratively allocates up to `max_bands` Helix-valid PEQs (1 Hz steps,
+    0.25 dB gain steps) minimizing ERB-smoothed Buecklein (1.8x peak-weighted)
+    error against `target_db` while strictly keeping `eq_health_audit` OK.
+    """
+    f = np.asarray(freqs, dtype=np.float64)
+    raw = np.asarray(raw_driver_db, dtype=np.float64)
+    targ = np.asarray(target_db, dtype=np.float64)
+    lo_hz, hi_hz = float(passband_hz[0]), float(passband_hz[1])
+    mask = (f >= lo_hz) & (f <= hi_hz)
+    if ambient_db is not None:
+        amb = np.asarray(ambient_db, dtype=np.float64)
+        mask &= (raw - amb) >= 12.0
+    if np.count_nonzero(mask) < 6:
+        return {
+            'status': 'INSUFFICIENT_SNR',
+            'peqs': [],
+            'band_count': 0,
+            'erb_rms_before_db': None,
+            'erb_rms_after_db': None,
+            'improvement_db': 0.0,
+            'health': eq_health_audit([], fs=fs),
+        }
+
+    is_tw = 'tw' in str(role).lower()
+    is_sub = 'sub' in str(role).lower()
+
+    def eval_curve_err(peqs_list):
+        H = np.ones_like(f, dtype=np.complex128)
+        for f0, q0, g0 in peqs_list:
+            H *= tunelib.peaking_H(f, f0, q0, g0, fs=fs)
+        cur = raw + 20.0 * np.log10(np.maximum(np.abs(H), 1e-12))
+        off = float(np.median((cur - targ)[mask]))
+        err_sm = tunelib.erb_smooth(f, cur - off - targ)
+        return err_sm, float(np.sqrt(np.mean(err_sm[mask] ** 2))), bucklein_asymmetric_loss(err_sm[mask], f[mask], peak_weight=1.8)
+
+    def max_q_for(f0, g0):
+        if f0 > 4500.0 and not symmetric_hf:
+            return 0.8
+        if f0 < 250.0:
+            return 2.5 if g0 > 0 else 6.0
+        if f0 <= 2000.0:
+            return 2.5 if g0 > 0 else 4.0
+        return 2.2
+
+    def health_ok(cand_peqs):
+        h = eq_health_audit(cand_peqs, fs=fs)
+        return (
+            h['status'] == 'OK'
+            and h['pv_3cam_db'] <= 5.0
+            and h['tv_cam_db_per_cam'] <= 1.5
+            and h['max_mid_gd_ms'] <= 0.60
+            and h['cumulative_dig_above_250_db'] <= 24.0
+            and not h['ping_pong_pairs']
+            and not h['q_violations']
+        )
+
+    err0, rms0, loss0 = eval_curve_err([])
+    peqs = []
+    cur_rms = rms0
+    cur_loss = loss0
+    cur_err = err0
+
+    # Candidate centre grid across passband (~1/6-oct spacing, rounded to 1 Hz)
+    cand_freqs = np.unique(np.round(np.geomspace(max(20.0, lo_hz), min(18000.0, hi_hz), 48)))
+
+    for _step in range(int(max_bands)):
+        # Shortlist up to 10 most prominent error peaks/dips to keep search fast & clean
+        f_mask_vals = []
+        for cf in cand_freqs:
+            e_cf = float(np.interp(cf, f, cur_err))
+            f_mask_vals.append((abs(e_cf), float(cf), e_cf))
+        f_mask_vals.sort(key=lambda x: x[0], reverse=True)
+        shortlist = f_mask_vals[:10]
+
+        best = None
+        for _mag, cf, e_cf in shortlist:
+            if abs(e_cf) < 0.75:
+                continue
+            # Propose corrective sign (cut peak if e_cf > 0, boost dip if e_cf < 0)
+            if e_cf > 0:
+                max_g = -min(12.0, round(abs(e_cf) * 1.2 * 4.0) / 4.0)
+                g_steps = sorted({round(v * 4.0) / 4.0 for v in np.linspace(-1.0, max_g, 5) if -12.0 <= v <= -0.5})
+                q_cap = max_q_for(cf, -1.0)
+                q_grid = sorted({q for q in (0.7, 1.0, 1.5, 2.2, 3.0, 4.0, 6.0) if q <= q_cap})
+            else:
+                if is_tw and fc_hz is not None and cf < float(fc_hz):
+                    continue
+                if is_sub and cf > 0.85 * hi_hz:
+                    continue
+                if float(max_boost_db) <= 0.0:
+                    continue
+                # Avoid stacking multiple same-sign boosts inside 0.35 oct (prevents chasing a dip/XO knee)
+                if any(g0 > 0 and abs(math.log2(cf / f0)) < 0.35 for f0, _q0, g0 in peqs):
+                    continue
+                cap_b = min(float(max_boost_db), round(abs(e_cf) * 0.9 * 4.0) / 4.0)
+                if cap_b < 0.5:
+                    continue
+                g_steps = sorted({round(v * 4.0) / 4.0 for v in np.linspace(0.5, cap_b, 4) if 0.5 <= v <= float(max_boost_db)})
+                q_cap = max_q_for(cf, 1.0)
+                q_grid = sorted({q for q in (0.7, 1.0, 1.5, 2.2, 2.5) if q <= q_cap})
+            if not q_grid:
+                continue
+            # Also avoid duplicate same-sign cuts stacked within 0.20 oct
+            if e_cf > 0 and any(g0 < 0 and abs(math.log2(cf / f0)) < 0.20 for f0, _q0, g0 in peqs):
+                continue
+
+            for qv in q_grid:
+                for gv in g_steps:
+                    cand_peqs = peqs + [(float(cf), float(qv), float(gv))]
+                    if is_sub and cf < 250.0:
+                        pass
+                    if not health_ok(cand_peqs):
+                        continue
+                    c_err, c_rms, c_loss = eval_curve_err(cand_peqs)
+                    if c_loss < cur_loss and (best is None or c_loss < best[0]):
+                        best = (c_loss, c_rms, c_err, (float(cf), float(qv), float(gv)))
+
+        if best is None or (cur_rms - best[1]) < 0.10:
+            break
+        cur_loss, cur_rms, cur_err, chosen = best
+        peqs.append(chosen)
+
+    final_health = eq_health_audit(peqs, fs=fs)
+    return {
+        'status': 'OK',
+        'role': role,
+        'passband_hz': [lo_hz, hi_hz],
+        'peqs': [{'f_hz': f0, 'q': q0, 'g_db': g0} for f0, q0, g0 in peqs],
+        'band_count': len(peqs),
+        'erb_rms_before_db': round(rms0, 2),
+        'erb_rms_after_db': round(cur_rms, 2),
+        'improvement_db': round(rms0 - cur_rms, 2),
+        'health': final_health,
     }
 
 
@@ -1084,10 +1238,44 @@ def _find_trace(folder, candidates):
     return None
 
 
+def _channel_complex_H(freqs, ch_info, lvl_db, fs=96000.0):
+    """Build exact complex digital transfer function for one afpx channel."""
+    H = np.ones_like(freqs, dtype=np.complex128) * (10.0 ** (float(lvl_db) / 20.0))
+    for f0, q0, g0 in ch_info.get('peqs', []):
+        H *= tunelib.peaking_H(freqs, f0, q0, g0, fs=fs)
+    for kind, f0, q0, g0 in ch_info.get('shelves', []):
+        skind = 'high' if 'high' in str(kind).lower() else 'low'
+        H *= tunelib.shelf_H(freqs, skind, f0, g0, q0, fs=fs)
+    hp_f = ch_info.get('hp_hz')
+    lp_f = ch_info.get('lp_hz')
+    if hp_f and ch_info.get('hp_slope_db_oct'):
+        H *= tunelib.crossover_H(freqs, 'hp', 'LR', int(round(ch_info['hp_slope_db_oct'])), hp_f, fs=fs)
+    if lp_f and ch_info.get('lp_slope_db_oct'):
+        H *= tunelib.crossover_H(freqs, 'lp', 'LR', int(round(ch_info['lp_slope_db_oct'])), lp_f, fs=fs)
+    return H
+
+
+def _load_default_target(grid, target_path=None):
+    if target_path and os.path.isfile(target_path):
+        tf, tdb = _load_rew_txt(target_path)
+        return np.interp(np.log10(grid), np.log10(tf), tdb), target_path
+    asset = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'assets', 'default_incar_target.txt')
+    if os.path.isfile(asset):
+        tf, tdb = _load_rew_txt(asset)
+        return np.interp(np.log10(grid), np.log10(tf), tdb), asset
+    return np.zeros_like(grid), None
+
+
 def command(args):
-    """Run available zero-loopback UMIK-1 audits on a capture folder and/or AFPX."""
-    report = {'version': '1.48.0', 'sections': {}}
+    """Run all available zero-loopback UMIK-1 audits on a capture folder and/or AFPX."""
+    dsp_rate = float(getattr(args, 'dsp_rate', 96000.0) or 96000.0)
+    fc_hz = float(getattr(args, 'fc_hz', 2000.0))
+    tw_fs_hz = float(getattr(args, 'tweeter_fs_hz', 1205.0))
+    report = {'version': '1.48.1', 'dsp_rate_hz': dsp_rate, 'sections': {}}
     grid = np.geomspace(20.0, 20000.0, 600)
+    target_db, target_used = _load_default_target(grid, getattr(args, 'target', None))
+    if target_used:
+        report['target_file'] = target_used
 
     def load_interp(path):
         if not path:
@@ -1095,61 +1283,146 @@ def command(args):
         fr, db = _load_rew_txt(path)
         return np.interp(np.log10(grid), np.log10(fr), db)
 
+    chs = []
+    lvls = {}
     if getattr(args, 'afpx', None):
         xml = afpx.decode(args.afpx)
         chs = afpx.channels(xml)
+        lvls = afpx.read_output_levels(xml)
         eq_health = {}
         for ch in chs:
             if ch.get('inferred_role') in ('tweeter', 'midbass/mid', 'midrange', 'sub'):
                 eq_health[f"ch{ch['index']}_{ch['inferred_role']}"] = eq_health_audit(
-                    ch.get('peqs'), shelves=ch.get('shelves')
+                    ch.get('peqs'), fs=dsp_rate, shelves=ch.get('shelves')
                 )
         report['sections']['eq_health'] = eq_health
 
     folder = getattr(args, 'dir', None)
     if folder:
-        amb = load_interp(_find_trace(folder, ['Ambient.txt']))
-        fl_tw = load_interp(_find_trace(folder, ['Front L Tweeter.txt', 'Front Left Tweeter.txt']))
-        fr_tw = load_interp(_find_trace(folder, ['Front R Tweeter.txt', 'Front Right Tweeter.txt']))
-        fl_mid = load_interp(_find_trace(folder, ['Front L Mid.txt', 'Front Left Midbass.txt']))
-        fr_mid = load_interp(_find_trace(folder, ['Front R Mid.txt', 'Front Right Midbass.txt']))
-        front = load_interp(_find_trace(folder, ['Front Stage.txt']))
+        amb_path = _find_trace(folder, ['Ambient.txt'])
+        if not amb_path:
+            # Check sibling correlated System Sum folder commonly used in Golf7 library layout
+            parent = os.path.dirname(os.path.normpath(folder))
+            for sib in os.listdir(parent) if os.path.isdir(parent) else []:
+                sp = os.path.join(parent, sib, 'Ambient.txt')
+                if os.path.isfile(sp):
+                    amb_path = sp
+                    break
+        amb = load_interp(amb_path)
+        fl_tw = load_interp(_find_trace(folder, ['Front Left Tweeter.txt', 'Front L Tweeter.txt']))
+        fr_tw = load_interp(_find_trace(folder, ['Front Right Tweeter.txt', 'Front R Tweeter.txt']))
+        fl_mid = load_interp(_find_trace(folder, ['Front Left Midbass.txt', 'Front L Mid.txt']))
+        fr_mid = load_interp(_find_trace(folder, ['Front Right Midbass.txt', 'Front R Mid.txt']))
+        mids_mono = load_interp(_find_trace(folder, ['Front Midbass Mono.txt', 'Front Mids.txt']))
+        front = load_interp(_find_trace(folder, ['Front Stage.txt', 'Front Tweeters + Mids.txt']))
         sys_sum = load_interp(_find_trace(folder, ['System Sum.txt']))
-        sys_up = load_interp(_find_trace(folder, ['System Sum Vol Up.txt', 'System Sum Volume Up.txt']))
+        sys_up = load_interp(_find_trace(folder, ['System Sum Volume Up.txt', 'System Sum Vol Up.txt']))
         road = load_interp(getattr(args, 'road_noise', None) or _find_trace(folder, ['Road Noise.txt']))
-        sub = load_interp(_find_trace(folder, ['Sub.txt', 'Subwoofer.txt']))
+        sub = load_interp(_find_trace(folder, ['Subwoofer.txt', 'Sub.txt']))
 
+        # 1. Vol-Up Klippel strain classifier
         if sys_sum is not None and sys_up is not None:
             report['sections']['vol_up_strain'] = vol_up_strain_classify(grid, sys_sum, sys_up, ambient_db=amb)
 
+        # 2. Road-noise ERB-masking & ISO 226 daily voicing
         if road is not None and sys_sum is not None:
             report['sections']['road_noise_voicing'] = road_noise_masking_voicing(
                 grid, road, sys_sum, cruise_spl_dba=float(getattr(args, 'cruise_spl_dba', 78.0))
             )
 
+        # 3. Duplex-theory frequency-segmented L/R matching (with real AFPX PEQs)
         if fl_tw is not None and fr_tw is not None and fl_mid is not None and fr_mid is not None:
             fl_tot = 10.0 * np.log10(_db_to_power(fl_tw) + _db_to_power(fl_mid))
             fr_tot = 10.0 * np.log10(_db_to_power(fr_tw) + _db_to_power(fr_mid))
-            report['sections']['duplex_lr'] = duplex_lr_audit(grid, fl_tot, fr_tot)
+            fl_peqs = (chs[0]['peqs'] + chs[2]['peqs']) if len(chs) >= 4 else None
+            fr_peqs = (chs[1]['peqs'] + chs[3]['peqs']) if len(chs) >= 4 else None
+            report['sections']['duplex_lr'] = duplex_lr_audit(grid, fl_tot, fr_tot, fl_peqs=fl_peqs, fr_peqs=fr_peqs)
 
-        if front is not None and sub is not None and fl_mid is not None and fr_mid is not None:
-            mids = 10.0 * np.log10(_db_to_power(fl_mid) + _db_to_power(fr_mid))
-            # Flat-tilt proxy target when no explicit target file provided
-            targ = np.zeros_like(grid)
-            report['sections']['upfront_bass'] = upfront_bass_audit(grid, sub, mids, front, targ)
+        # 4. De-embedded acoustic-target asymmetric XO synthesis (FL & FR Mid)
+        if chs and len(chs) >= 4 and amb is not None:
+            axo = {}
+            for side, ci, mid_arr in (('FL', 2, fl_mid), ('FR', 3, fr_mid)):
+                if mid_arr is not None:
+                    h_cur = _channel_complex_H(grid, chs[ci], lvls.get(ci, {}).get('db', 0.0), fs=dsp_rate)
+                    axo[side] = acoustic_xo_synthesize(
+                        grid, mid_arr, amb, h_cur, fc_hz=fc_hz, tweeter_fs_hz=tw_fs_hz
+                    )
+            if axo:
+                report['sections']['acoustic_xo'] = axo
 
-        # Polarity-flip pairs if present
+        # 5. All 3 zero-loopback polarity-flip pairs (FL, FR, Sub_Mids)
         pairs = {}
-        fl_n = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass Normal.txt', 'Front L (Tw + Mid) Normal.txt']))
-        fl_i = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass (Tweeter Inverted).txt', 'Front L (Tw + Mid) Tw Inverted.txt']))
+        fl_n = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass Normal.txt', 'Front L (Tw + Mid) Normal.txt', 'Front L Tweeter + Mid.txt']))
+        fl_i = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass (Tweeter Inverted).txt', 'Front Left Tweeter + Midbass Tweeter Inverted.txt', 'Front L (Tw + Mid) Tw Inverted.txt']))
         if fl_tw is not None and fl_mid is not None and fl_n is not None and fl_i is not None:
-            pairs['FL'] = polarity_flip_phase_audit(grid, fl_tw, fl_mid, fl_n, fl_i, fc_hz=float(getattr(args, 'fc_hz', 2000.0)))
-        fr_n = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass Normal.txt', 'Front R (Tw + Mid) Normal.txt']))
-        fr_i = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass (Tweeter Inverted).txt', 'Front R (Tw + Mid) Tw Inverted.txt']))
+            pairs['FL'] = polarity_flip_phase_audit(grid, fl_tw, fl_mid, fl_n, fl_i, fc_hz=fc_hz)
+        fr_n = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass Normal.txt', 'Front R (Tw + Mid) Normal.txt', 'Front R Tweeter + Mid.txt']))
+        fr_i = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass (Tweeter Inverted).txt', 'Front Right Tweeter + Midbass Tweeter Inverted.txt', 'Front R (Tw + Mid) Tw Inverted.txt']))
         if fr_tw is not None and fr_mid is not None and fr_n is not None and fr_i is not None:
-            pairs['FR'] = polarity_flip_phase_audit(grid, fr_tw, fr_mid, fr_n, fr_i, fc_hz=float(getattr(args, 'fc_hz', 2000.0)))
+            pairs['FR'] = polarity_flip_phase_audit(grid, fr_tw, fr_mid, fr_n, fr_i, fc_hz=fc_hz)
+
+        sm_n = load_interp(_find_trace(folder, ['Front Midbass + Subwoofer Normal.txt', 'Front Mids + Sub Normal.txt']))
+        sm_i = load_interp(_find_trace(folder, ['Front Midbass + Subwoofer (Subwoofer Inverted).txt', 'Front Midbass + Subwoofer Subwoofer Inverted.txt', 'Front Mids + Sub (Sub Inverted).txt']))
+        mids_for_sub = mids_mono if mids_mono is not None else (
+            10.0 * np.log10(_db_to_power(fl_mid) + _db_to_power(fr_mid))
+            if (fl_mid is not None and fr_mid is not None) else None
+        )
+        uncorr_sub = mids_mono is None
+        if sub is not None and mids_for_sub is not None and sm_n is not None and sm_i is not None:
+            pairs['Sub_Mids'] = polarity_flip_phase_audit(
+                grid, sub, mids_for_sub, sm_n, sm_i, fc_hz=80.0, uncorrelated_sub_mode=uncorr_sub
+            )
         if pairs:
             report['sections']['polarity_flip_phase'] = pairs
+
+        # 6. Up-front bass node-avoidance & offset-XO optimizer
+        if front is not None and sub is not None and mids_for_sub is not None:
+            report['sections']['upfront_bass'] = upfront_bass_audit(
+                grid, sub, mids_for_sub, front, target_db, norm_db=sm_n, inv_db=sm_i
+            )
+
+        # 7. Defensive Blauert stage-height & hardware-capped rear stagger audit
+        if front is not None:
+            rear_ms = None
+            if len(chs) >= 6 and chs[4].get('delay_samples') is not None and chs[5].get('delay_samples') is not None:
+                rear_ms = (
+                    float(chs[4]['delay_samples']) / (dsp_rate / 1000.0),
+                    float(chs[5]['delay_samples']) / (dsp_rate / 1000.0),
+                )
+            report['sections']['stage_height'] = stage_height_blauert_audit(
+                grid, front, target_db, fl_mid, fl_tw, fr_mid, fr_tw, rear_delays_ms=rear_ms
+            )
+
+        # 8. Optional clean-slate psychoacoustic PEQ rehab proposals
+        if getattr(args, 'rehab', False) and chs:
+            rehab = {}
+            rehab_specs = [
+                (0, fl_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
+                (1, fr_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
+                (2, fl_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
+                (3, fr_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
+                (6, sub, 'sub', (28.0, 75.0), 5, 2.0),
+            ]
+            for ci, arr, role, pb, mb, mbst in rehab_specs:
+                if arr is None or ci >= len(chs):
+                    continue
+                h_cur = _channel_complex_H(grid, chs[ci], lvls.get(ci, {}).get('db', 0.0), fs=dsp_rate)
+                he_db = 20.0 * np.log10(np.maximum(np.abs(h_cur), 1e-12))
+                pb_m = (grid >= pb[0]) & (grid <= pb[1])
+                if not np.any(pb_m):
+                    continue
+                he_ref = float(np.median(he_db[pb_m]))
+                # Cap de-embedding boost at +18 dB to prevent noise-floor amplification
+                delta_inv = np.clip(he_ref - he_db, -18.0, 18.0)
+                raw_drv = arr + delta_inv
+                # For rehab target, keep smooth crossover-free target inside passband
+                rehab[f'ch{ci}_{role}'] = clean_slate_peq_rehab(
+                    grid, raw_drv, target_db, ambient_db=amb, role=role,
+                    passband_hz=pb, fc_hz=(fc_hz if role == 'tweeter' else None),
+                    max_bands=mb, fs=dsp_rate, max_boost_db=mbst,
+                )
+            if rehab:
+                report['sections']['clean_slate_rehab'] = rehab
 
     return report
 
