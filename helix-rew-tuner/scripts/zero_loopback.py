@@ -1,0 +1,1159 @@
+#!/usr/bin/env python3
+"""Zero-loopback UMIK-1 MMM & psychoacoustic audit suite (v1.48.0).
+
+Implements nine advisory modules for car-audio DSP tuning without requiring
+a loopback cable or acoustic timing reference:
+  1. De-embedded acoustic-target asymmetric crossover synthesis (Rank 1)
+  2. Zero-loopback polarity-flip phase, delay & coherence estimator (Rank 2)
+  3. Crossover-band minimum-phase PEQ co-screen & all-pass guard (Rank 3)
+  4. Anti-over-EQ Cam-scale ripple & phase-roughness regularizer (Rank 4)
+  5. Duplex-theory frequency-segmented L/R matching audit (Rank 5)
+  6. Measured road-noise ERB-masking & ISO 226 daily voicing (Rank 6)
+  7. Up-front bass node-avoidance & offset-XO optimizer (Rank 7)
+  8. Klippel-grounded Vol-Up non-linear strain classifier (Rank 8)
+  9. Staggered differential rear-fill & defensive Blauert audit (Rank 9)
+
+All outputs are read-only recommendations / diagnostics; nothing writes to
+any .afpx file.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+import afpx
+import tunelib
+
+# Full 29-band ISO 226:2003 Table 1 (Section 4.1) anchor parameters
+_ISO226_FREQS = np.array([
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0,
+    200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0,
+    2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0,
+], dtype=np.float64)
+
+_ISO226_AF = np.array([
+    0.532, 0.506, 0.480, 0.455, 0.432, 0.409, 0.387, 0.367, 0.349, 0.330,
+    0.315, 0.301, 0.288, 0.276, 0.267, 0.259, 0.253, 0.250, 0.246, 0.244,
+    0.243, 0.243, 0.243, 0.242, 0.242, 0.245, 0.254, 0.271, 0.301,
+], dtype=np.float64)
+
+_ISO226_LU = np.array([
+    -31.6, -27.2, -23.0, -19.1, -15.9, -13.0, -10.3, -8.1, -6.2, -4.5,
+    -3.1, -2.0, -1.1, -0.4, 0.0, 0.3, 0.5, 0.0, -2.7, -4.1,
+    -1.0, 1.7, 2.5, 1.2, -2.1, -7.1, -11.2, -10.7, -3.1,
+], dtype=np.float64)
+
+_ISO226_TF = np.array([
+    78.5, 68.7, 59.5, 51.1, 44.0, 37.5, 31.5, 26.5, 22.1, 17.9,
+    14.4, 11.4, 8.6, 6.2, 4.4, 3.0, 2.2, 2.4, 3.5, 1.7,
+    -1.3, -4.2, -6.0, -5.4, -1.5, 6.0, 12.6, 13.9, 12.3,
+], dtype=np.float64)
+
+
+def _hz_to_cam(f_hz):
+    f = np.asarray(f_hz, dtype=np.float64)
+    return 21.4 * np.log10(0.00437 * np.maximum(f, 1e-9) + 1.0)
+
+
+def _cam_to_hz(cam):
+    c = np.asarray(cam, dtype=np.float64)
+    return (10.0 ** (c / 21.4) - 1.0) / 0.00437
+
+
+def _iso226_spl(freq_hz, phon):
+    """Equal-loudness SPL (dB) at freq_hz for loudness level phon (ISO 226:2003)."""
+    log_f = np.log10(np.clip(np.asarray(freq_hz, dtype=np.float64), _ISO226_FREQS[0], _ISO226_FREQS[-1]))
+    lf_tab = np.log10(_ISO226_FREQS)
+    af = np.interp(log_f, lf_tab, _ISO226_AF)
+    lu = np.interp(log_f, lf_tab, _ISO226_LU)
+    tf = np.interp(log_f, lf_tab, _ISO226_TF)
+    A = 4.47e-3 * (10.0 ** (0.025 * phon) - 1.15) + (0.4 * (10.0 ** ((tf + lu) / 10.0 - 9.0))) ** af
+    return (10.0 / af) * np.log10(np.maximum(A, 1e-30)) - lu + 94.0
+
+
+def _db_to_power(db):
+    return np.power(10.0, np.asarray(db, dtype=np.float64) / 10.0)
+
+
+def _smooth_frac_oct(freqs, vals_db, frac=1.0 / 3.0):
+    """Power-domain fractional-octave smoothing on a log-spaced frequency axis."""
+    f = np.asarray(freqs, dtype=np.float64)
+    p = _db_to_power(vals_db)
+    half_bw = 2.0 ** (frac / 2.0)
+    out = np.empty_like(p)
+    for i, fi in enumerate(f):
+        m = (f >= fi / half_bw) & (f <= fi * half_bw)
+        out[i] = float(np.mean(p[m])) if np.any(m) else p[i]
+    return 10.0 * np.log10(np.maximum(out, 1e-30))
+
+
+def _load_rew_txt(path):
+    """Load REW magnitude export (.txt) returning ascending (freqs, db)."""
+    freqs, vals = [], []
+    with open(path, 'r', encoding='utf-8', errors='ignore') as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith('*') or s[0].isalpha():
+                continue
+            parts = s.replace(',', ' ').split()
+            if len(parts) >= 2:
+                try:
+                    fr, db = float(parts[0]), float(parts[1])
+                except ValueError:
+                    continue
+                if fr > 0.0 and math.isfinite(fr) and math.isfinite(db):
+                    freqs.append(fr)
+                    vals.append(db)
+    if len(freqs) < 4:
+        raise ValueError(f'Not enough valid frequency points in {path}')
+    f_arr = np.asarray(freqs, dtype=np.float64)
+    v_arr = np.asarray(vals, dtype=np.float64)
+    order = np.argsort(f_arr)
+    f_arr, v_arr = f_arr[order], v_arr[order]
+    # Deduplicate identical frequencies defensively
+    uniq, idx = np.unique(f_arr, return_index=True)
+    return uniq, v_arr[idx]
+
+
+def _biquad_lp2_H(freqs, fc_hz, q=0.70710678):
+    """Analog-prototype 2nd-order low-pass complex response (used for Self-Define/BW12/LR12/beaming)."""
+    w = np.asarray(freqs, dtype=np.float64) / max(float(fc_hz), 1e-6)
+    s = 1j * w
+    return 1.0 / (s * s + s / max(float(q), 1e-6) + 1.0)
+
+
+def _peq_group_delay_ms(freqs, peqs, fs=96000.0):
+    """Total group delay (ms) of a cascade of Helix RBJ peaking EQs."""
+    H = np.ones_like(freqs, dtype=np.complex128)
+    for f0, q0, g0 in peqs:
+        if abs(g0) > 1e-9:
+            H *= tunelib.peaking_H(freqs, f0, q0, g0, fs=fs)
+    return tunelib.group_delay_ms_from_H(freqs, H)
+
+
+# ---------------------------------------------------------------------------
+# 1. Rank 2: Zero-loopback polarity-flip phase, delay & coherence estimator
+# ---------------------------------------------------------------------------
+def polarity_flip_phase_audit(
+    freqs,
+    p_a_db,
+    p_b_db,
+    p_norm_db,
+    p_inv_db,
+    fc_hz,
+    delta_phi_mp_rad=None,
+    uncorrelated_sub_mode=False,
+):
+    """Recover discrete polarity, residual delay magnitude & coherence from
+    magnitude-only Normal vs Inverted MMM pairs (no loopback required)."""
+    f = np.asarray(freqs, dtype=np.float64)
+    pa = _db_to_power(p_a_db)
+    pb = _db_to_power(p_b_db)
+    pnorm = _db_to_power(p_norm_db)
+    pinv = _db_to_power(p_inv_db)
+    fc = float(fc_hz)
+
+    band = (f >= 0.45 * fc) & (f <= 2.2 * fc)
+    if not np.any(band):
+        return {'status': 'INSUFFICIENT_BAND', 'fc_hz': fc}
+
+    denom_sum = np.maximum(2.0 * (pa + pb), 1e-30)
+    denom_cross = np.maximum(4.0 * np.sqrt(pa * pb), 1e-30)
+    w_ov = 2.0 * np.sqrt(pa * pb) / np.maximum(pa + pb, 1e-30)
+
+    e_err_db = 10.0 * np.log10(np.maximum(pnorm + pinv, 1e-30) / denom_sum)
+    ov_mask = band & (w_ov >= 0.45)
+    if np.count_nonzero(ov_mask) < 3:
+        return {'status': 'INSUFFICIENT_OVERLAP', 'fc_hz': fc}
+
+    w_e = w_ov[ov_mask]
+    e_rms_db = float(np.sqrt(np.sum(w_e * (e_err_db[ov_mask] ** 2)) / np.sum(w_e)))
+    if e_rms_db > 1.0:
+        return {
+            'status': 'CAPTURE_MISMATCH',
+            'fc_hz': fc,
+            'energy_err_rms_db': round(e_rms_db, 3),
+            'advice': (
+                'Normal + Inverted energy does not conserve 2*(A+B) within 1.0 dB. '
+                'Check mic trajectory repeatability, level drift, or pass Front Mids Mono Solo for correlated sub captures.'
+            ),
+        }
+
+    rho_all = np.clip((pnorm - pinv) / denom_cross, -1.1, 1.1)
+    rho_band = rho_all[ov_mask]
+    rho_p90 = float(np.percentile(np.abs(rho_band), 90))
+    if rho_p90 < 0.25:
+        return {
+            'status': 'DECOHERENT_SWEEP',
+            'fc_hz': fc,
+            'energy_err_rms_db': round(e_rms_db, 3),
+            'rho_p90': round(rho_p90, 3),
+            'advice': (
+                'Spatial coherence collapsed (<0.25). Keep polarity-flip MMM sweeps compact '
+                '(12-16 cm diameter along the ear axis) for mid/tweeter pairs.'
+            ),
+        }
+
+    f_ov = f[ov_mask]
+    w_fit = w_ov[ov_mask]
+    if delta_phi_mp_rad is not None:
+        phi_mp = np.asarray(delta_phi_mp_rad, dtype=np.float64)[ov_mask]
+    else:
+        phi_mp = np.zeros_like(f_ov)
+
+    dt_max = 0.75 / fc
+    dt_grid = np.linspace(-dt_max, dt_max, 601)
+    best = None
+    best_by_dt = {}
+
+    for s in (1, -1):
+        for dt in dt_grid:
+            c = s * np.cos(phi_mp + 2.0 * np.pi * f_ov * dt)
+            denom = float(np.sum(w_fit * c * c))
+            if denom <= 1e-12:
+                continue
+            gamma = float(np.clip(np.sum(w_fit * rho_band * c) / denom, 0.25, 1.0))
+            rmse = float(np.sqrt(np.sum(w_fit * (rho_band - gamma * c) ** 2) / np.sum(w_fit)))
+            prev = best_by_dt.get(dt)
+            if prev is None or rmse < prev[0]:
+                best_by_dt[dt] = (rmse, s, gamma)
+            if best is None or rmse < best[0]:
+                best = (rmse, s, float(dt), gamma)
+
+    rmse_best, pol_best, dt_best, gamma_best = best
+    # Compare opposite delay sign rmse(-dt_best)
+    opp_dt = dt_grid[int(np.argmin(np.abs(dt_grid - (-dt_best))))]
+    rmse_opp = best_by_dt.get(opp_dt, (rmse_best, pol_best, gamma_best))[0]
+    sign_known = bool((rmse_opp - rmse_best) > 0.03)
+
+    rho_at_fc = float(np.interp(fc, f, rho_all))
+    norm_rho_fc = float(np.clip(rho_at_fc / max(gamma_best, 0.25), -1.0, 1.0))
+    phase_mag_deg_fc = float(np.rad2deg(np.arccos(norm_rho_fc)))
+    within_60 = phase_mag_deg_fc <= 60.0
+
+    is_front = fc >= 300.0
+    dt_ms = dt_best * 1000.0
+    sub_delay_candidate = (not is_front) and (abs(dt_ms) > 1.5)
+    if is_front:
+        action = (
+            'Keep FL/FR physical delays locked (never shift one front side to fix crossover phase). '
+            'Fix phase with polarity, asymmetric acoustic XO, or crossover-band PEQ placement.'
+        )
+    elif sub_delay_candidate and not sign_known:
+        action = (
+            f'Delay sign ambiguous (|{abs(dt_ms):.2f} ms|). Test +{abs(dt_ms):.2f} ms on mono subwoofer; '
+            f'if summation worsens, try -{abs(dt_ms):.2f} ms on sub (or add +{abs(dt_ms):.2f} ms uniformly to fronts).'
+        )
+    elif sub_delay_candidate:
+        action = f'Candidate mono subwoofer delay adjustment: {dt_ms:+.2f} ms (verify with polarity-flip re-measure).'
+    else:
+        action = 'Phase corridor acceptable; no delay change needed.'
+
+    out = {
+        'status': 'OK',
+        'fc_hz': fc,
+        'energy_err_rms_db': round(e_rms_db, 3),
+        'rho_p90': round(rho_p90, 3),
+        'polarity': pol_best,
+        'polarity_label': 'normal' if pol_best == 1 else 'inverted',
+        'gamma_hat': round(gamma_best, 3),
+        'residual_delay_ms': round(dt_ms, 3),
+        'residual_delay_abs_ms': round(abs(dt_ms), 3),
+        'sign_known': sign_known,
+        'fit_rmse': round(rmse_best, 4),
+        'opp_sign_rmse': round(rmse_opp, 4),
+        'phase_abs_deg_at_fc': round(phase_mag_deg_fc, 1),
+        'within_60_deg_corridor': within_60,
+        'front_delay_locked': is_front,
+        'uncorrelated_sub_mode': bool(uncorrelated_sub_mode),
+        'action': action,
+    }
+    if not is_front and uncorrelated_sub_mode:
+        out['note'] = (
+            'Stereo uncorrelated noise caps observable Front Mids + Sub coherence at cos(delta_phi_LR / 2); '
+            'gamma_hat absorbs that ceiling automatically.'
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 2. Rank 1: De-embedded acoustic-target asymmetric XO synthesizer
+# ---------------------------------------------------------------------------
+def acoustic_xo_synthesize(
+    freqs,
+    mid_solo_db,
+    ambient_db,
+    cur_elec_H,
+    fc_hz=2000.0,
+    tweeter_fs_hz=1205.0,
+    max_inv_db=18.0,
+    min_snr_db=12.0,
+    lambda_phi=20.0,
+):
+    """De-embed natural door-midbass roll-off (SNR-gated, +18 dB cap) and
+    recommend Helix-native asymmetric midbass LPF settings targeting true
+    acoustic LR24 summation at fc_hz (advisory only)."""
+    f = np.asarray(freqs, dtype=np.float64)
+    m_db = np.asarray(mid_solo_db, dtype=np.float64)
+    amb = np.interp(np.log10(f), np.log10(f), np.asarray(ambient_db, dtype=np.float64))
+    He = np.asarray(cur_elec_H, dtype=np.complex128)
+    he_db = 20.0 * np.log10(np.maximum(np.abs(He), 1e-12))
+
+    # Passband reference (400-900 Hz) for normalized de-embedding inversion cap
+    pb_mask = (f >= 400.0) & (f <= 900.0)
+    he_ref = float(np.median(he_db[pb_mask])) if np.any(pb_mask) else 0.0
+    inv_gain_db = he_ref - he_db
+
+    fit_mask = (f >= 600.0) & (f <= 5000.0) & ((m_db - amb) >= min_snr_db) & (inv_gain_db <= max_inv_db)
+    if np.count_nonzero(fit_mask) < 8:
+        return {
+            'status': 'INSUFFICIENT_SNR',
+            'fc_hz': float(fc_hz),
+            'valid_bins': int(np.count_nonzero(fit_mask)),
+        }
+
+    raw_db = _smooth_frac_oct(f, m_db - he_db, frac=1.0 / 3.0)
+    raw_ref = float(np.median(raw_db[pb_mask])) if np.any(pb_mask) else float(np.median(raw_db[fit_mask]))
+    raw_norm_db = raw_db - raw_ref
+
+    # Parametric 2nd-order minimum-phase beaming roll-off fit
+    f_fit = f[fit_mask]
+    y_fit = raw_norm_db[fit_mask]
+    best_beam = None
+    for fb in np.geomspace(1100.0, 4500.0, 35):
+        for qb in (0.45, 0.55, 0.65, 0.75, 0.90, 1.05):
+            h_b = _biquad_lp2_H(f_fit, fb, qb)
+            m_b = 20.0 * np.log10(np.maximum(np.abs(h_b), 1e-12))
+            offset = float(np.median(y_fit - m_b))
+            offset = float(np.clip(offset, -4.0, 4.0))
+            err = float(np.mean((y_fit - (m_b + offset)) ** 2))
+            if best_beam is None or err < best_beam[0]:
+                best_beam = (err, float(fb), float(qb), offset)
+
+    beam_mse, fb_opt, qb_opt, beam_off = best_beam
+    H_mid_raw = _biquad_lp2_H(f, fb_opt, qb_opt) * (10.0 ** (beam_off / 20.0))
+
+    # Ideal acoustic LR24 LP target at fc_hz
+    H_targ = tunelib.crossover_H(f, 'lp', 'LR', 24, fc_hz)
+    targ_mag = 20.0 * np.log10(np.maximum(np.abs(H_targ), 1e-12))
+    targ_ph = np.angle(H_targ)
+
+    xo_mask = (f >= 0.5 * fc_hz) & (f <= 2.5 * fc_hz)
+    f_xo = f[xo_mask]
+    hmr_xo = H_mid_raw[xo_mask]
+    tmag_xo = targ_mag[xo_mask]
+    tph_xo = targ_ph[xo_mask]
+    # Weight highest around fc_hz
+    w_xo = np.exp(-0.5 * (np.log2(f_xo / fc_hz) / 0.7) ** 2)
+    w_xo /= np.sum(w_xo)
+
+    brk_mask = f >= 2.5 * fc_hz
+    candidates = []
+    lp_grid = np.linspace(0.7 * fc_hz, 1.6 * fc_hz, 19)
+    specs = [
+        ('LR24', lambda fx, flp: tunelib.crossover_H(fx, 'lp', 'LR', 24, flp), None),
+        ('BW18', lambda fx, flp: tunelib.crossover_H(fx, 'lp', 'BW', 18, flp), None),
+        ('BW12', lambda fx, flp: tunelib.crossover_H(fx, 'lp', 'BW', 12, flp), None),
+        ('LR12', lambda fx, flp: tunelib.crossover_H(fx, 'lp', 'LR', 12, flp), None),
+    ]
+    for q_sd in (0.45, 0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15):
+        specs.append((f'Self-Define 12dB Q={q_sd:.2f}', lambda fx, flp, q=q_sd: _biquad_lp2_H(fx, flp, q), q_sd))
+
+    for topo, fn, q_sd in specs:
+        for flp in lp_grid:
+            h_lp_xo = fn(f_xo, flp)
+            h_ac_xo = hmr_xo * h_lp_xo
+            mag_xo = 20.0 * np.log10(np.maximum(np.abs(h_ac_xo), 1e-12))
+            # Optimal trim within +-2.5 dB
+            trim = float(np.clip(np.sum(w_xo * (tmag_xo - mag_xo)), -2.5, 2.5))
+            mag_err = (mag_xo + trim) - tmag_xo
+            ph_err = np.angle(np.exp(1j * (np.angle(h_ac_xo) - tph_xo)))
+            cost = float(np.sum(w_xo * (mag_err ** 2 + lambda_phi * (ph_err ** 2))))
+            # Breakup guard past 2.5 * fc_hz
+            brk_ok = True
+            max_brk_db = -99.0
+            if np.any(brk_mask):
+                h_ac_brk = H_mid_raw[brk_mask] * fn(f[brk_mask], flp) * (10.0 ** (trim / 20.0))
+                max_brk_db = float(np.max(20.0 * np.log10(np.maximum(np.abs(h_ac_brk), 1e-12))))
+                brk_ok = max_brk_db <= -12.0
+            candidates.append((brk_ok, cost, topo, float(flp), trim, q_sd, max_brk_db, float(np.interp(fc_hz, f_xo, np.rad2deg(ph_err)))))
+
+    # Prefer breakup-safe candidates; compare against symmetric LR24 @ fc
+    safe = [c for c in candidates if c[0]]
+    pool = safe if safe else candidates
+    pool.sort(key=lambda c: c[1])
+    best = pool[0]
+
+    # Evaluate symmetric LR24 @ fc for comparison
+    sym_h_xo = hmr_xo * tunelib.crossover_H(f_xo, 'lp', 'LR', 24, fc_hz)
+    sym_mag = 20.0 * np.log10(np.maximum(np.abs(sym_h_xo), 1e-12))
+    sym_ph_fc = float(np.interp(fc_hz, f_xo, np.rad2deg(np.angle(np.exp(1j * (np.angle(sym_h_xo) - tph_xo))))))
+    sym_cost = float(np.sum(w_xo * ((sym_mag - tmag_xo) ** 2 + lambda_phi * (np.angle(np.exp(1j * (np.angle(sym_h_xo) - tph_xo))) ** 2))))
+
+    tw_fs_ok = fc_hz >= (1.8 * float(tweeter_fs_hz))
+    warnings = []
+    if not tw_fs_ok:
+        warnings.append(
+            f'Target tweeter HPF {fc_hz:.0f} Hz is below 1.8x Fs ({1.8 * tweeter_fs_hz:.0f} Hz).'
+        )
+    if not safe:
+        warnings.append('No candidate cleared the -12 dB breakup guard past 2.5*fc.')
+
+    return {
+        'status': 'OK',
+        'advisory_only': True,
+        'fc_hz': float(fc_hz),
+        'tweeter_fs_hz': float(tweeter_fs_hz),
+        'tweeter_hpf_safe': tw_fs_ok,
+        'beaming_model': {
+            'fb_hz': round(fb_opt, 1),
+            'qb': round(qb_opt, 3),
+            'fit_rmse_db': round(math.sqrt(beam_mse), 2),
+            'raw_loss_at_fc_db': round(float(np.interp(fc_hz, f, 20.0 * np.log10(np.maximum(np.abs(H_mid_raw), 1e-12)))), 2),
+        },
+        'recommended_mid_lpf': {
+            'topology': best[2],
+            'lp_hz': round(best[3], 0),
+            'gain_trim_db': round(best[4], 2),
+            'self_define_q': best[5],
+            'phase_err_at_fc_deg': round(best[7], 1),
+            'max_above_2p5fc_db': round(best[6], 2),
+            'breakup_guard_pass': bool(best[0]),
+            'cost': round(best[1], 3),
+        },
+        'symmetric_lr24_baseline': {
+            'lp_hz': float(fc_hz),
+            'phase_err_at_fc_deg': round(sym_ph_fc, 1),
+            'cost': round(sym_cost, 3),
+        },
+        'warnings': warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Rank 3: Crossover-band min-phase PEQ co-screen & all-pass guard
+# ---------------------------------------------------------------------------
+def xo_peq_phase_screen(
+    freqs,
+    p_a_db,
+    p_b_db,
+    cand_eq_a_H,
+    cand_eq_b_H,
+    fc_hz,
+    rho,
+    gamma_hat,
+    sign_known=False,
+    signed_phase_rad=None,
+):
+    """Evaluate minimum-phase PEQ rotation inside [0.5*fc, 2.0*fc].
+
+    When sign_known is False, checks both +delta_phi_0 and -delta_phi_0
+    (minimax) and flags phase differentials >15 deg inside [0.7*fc, 1.4*fc]
+    whenever baseline |delta_phi_0| > 35 deg.
+    """
+    f = np.asarray(freqs, dtype=np.float64)
+    pa = _db_to_power(p_a_db)
+    pb = _db_to_power(p_b_db)
+    ha = np.asarray(cand_eq_a_H, dtype=np.complex128)
+    hb = np.asarray(cand_eq_b_H, dtype=np.complex128)
+    rho_arr = np.asarray(rho, dtype=np.float64)
+    g = float(np.clip(gamma_hat, 0.25, 1.0))
+
+    if sign_known and signed_phase_rad is not None:
+        phi0 = np.asarray(signed_phase_rad, dtype=np.float64)
+        signs = [1.0]
+    else:
+        phi0 = np.arccos(np.clip(rho_arr / g, -1.0, 1.0))
+        signs = [1.0, -1.0]
+
+    dphi_eq = np.angle(ha / np.where(np.abs(hb) > 1e-12, hb, 1e-12))
+    dphi_eq_deg = np.rad2deg(np.angle(np.exp(1j * dphi_eq)))
+
+    band = (f >= 0.5 * fc_hz) & (f <= 2.0 * fc_hz)
+    tight = (f >= 0.7 * fc_hz) & (f <= 1.4 * fc_hz)
+
+    pa_p = pa * (np.abs(ha) ** 2)
+    pb_p = pb * (np.abs(hb) ** 2)
+    p_base = pa + pb + 2.0 * np.sqrt(pa * pb) * g * np.cos(phi0)
+    worst_delta_db = 99.0
+    for sgn in signs:
+        p_pred = pa_p + pb_p + 2.0 * np.sqrt(pa_p * pb_p) * g * np.cos(sgn * phi0 + dphi_eq)
+        # Pure-phase delta (remove magnitude-only effect by comparing against dphi_eq=0)
+        p_mag_only = pa_p + pb_p + 2.0 * np.sqrt(pa_p * pb_p) * g * np.cos(sgn * phi0)
+        delta_db = 10.0 * np.log10(np.maximum(p_pred, 1e-30) / np.maximum(p_mag_only, 1e-30))
+        if np.any(band):
+            worst_delta_db = min(worst_delta_db, float(np.min(delta_db[band])))
+
+    max_eq_dphi_tight_deg = float(np.max(np.abs(dphi_eq_deg[tight]))) if np.any(tight) else 0.0
+    max_base_phi_deg = float(np.max(np.abs(np.rad2deg(phi0[tight])))) if np.any(tight) else 0.0
+    minimax_violated = (not sign_known) and (max_base_phi_deg > 35.0) and (max_eq_dphi_tight_deg > 15.0)
+
+    return {
+        'status': 'WARN' if (minimax_violated or worst_delta_db < -1.0) else 'OK',
+        'fc_hz': float(fc_hz),
+        'sign_known': bool(sign_known),
+        'worst_pure_phase_delta_db': round(worst_delta_db, 2) if worst_delta_db < 90 else 0.0,
+        'max_eq_phase_diff_deg_tight': round(max_eq_dphi_tight_deg, 1),
+        'max_baseline_phase_deg_tight': round(max_base_phi_deg, 1),
+        'minimax_violation': bool(minimax_violated),
+    }
+
+
+def allpass_lateralization_guard(channel_role, order, f0_hz, q=0.707, paired_lr=False):
+    """Enforce Moller et al. (JAES 2007) 35 us unilateral lateralization limit
+    and Audiofrog mono-subwoofer Q=0.5-0.707 ceiling."""
+    role = str(channel_role).lower()
+    order = int(order)
+    f0 = float(f0_hz)
+    qv = float(q)
+    if order not in (1, 2):
+        raise ValueError(f'All-pass order must be 1 or 2, got {order}')
+    if f0 <= 0.0 or qv <= 0.0:
+        raise ValueError('f0_hz and q must be positive')
+
+    if order == 1:
+        tau_lf_s = 1.0 / (math.pi * f0)
+        tau_peak_s = tau_lf_s
+    else:
+        tau_lf_s = 1.0 / (math.pi * f0 * qv)
+        tau_peak_s = (2.0 * qv) / (math.pi * f0)
+
+    tau_lf_us = tau_lf_s * 1e6
+    tau_peak_ms = tau_peak_s * 1e3
+    is_sub = 'sub' in role
+
+    if is_sub:
+        if order == 2 and not (0.5 <= qv <= 0.707 + 1e-6):
+            return {
+                'allowed': False,
+                'reason': f'Mono subwoofer 2nd-order all-pass Q={qv:.3f} outside 0.5-0.707 (keeps cumulative group delay near ~1 cycle).',
+                'tau_lf_us': round(tau_lf_us, 1),
+                'tau_peak_ms': round(tau_peak_ms, 3),
+            }
+        return {
+            'allowed': True,
+            'reason': 'Mono subwoofer has no L/R ITD mismatch; use explicit EQ-slot APF (not opaque P= slider) after polarity/XO/delay.',
+            'tau_lf_us': round(tau_lf_us, 1),
+            'tau_peak_ms': round(tau_peak_ms, 3),
+        }
+
+    if not paired_lr and tau_lf_us > 35.0:
+        return {
+            'allowed': False,
+            'reason': f'Unilateral {order}st/2nd-order APF at {f0:.0f} Hz adds {tau_lf_us:.0f} us LF delay (>35 us Moller lateralization ceiling).',
+            'tau_lf_us': round(tau_lf_us, 1),
+            'tau_peak_ms': round(tau_peak_ms, 3),
+        }
+    if paired_lr and tau_peak_ms > 0.5:
+        return {
+            'allowed': False,
+            'reason': f'Matched L/R dual APF peak group delay {tau_peak_ms:.3f} ms exceeds 0.50 ms ceiling.',
+            'tau_lf_us': round(tau_lf_us, 1),
+            'tau_peak_ms': round(tau_peak_ms, 3),
+        }
+    return {
+        'allowed': True,
+        'reason': 'Within Moller 35 us lateralization and 0.50 ms peak group-delay guardrails.',
+        'tau_lf_us': round(tau_lf_us, 1),
+        'tau_peak_ms': round(tau_peak_ms, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Rank 4: Anti-over-EQ Cam-scale ripple & phase-roughness regularizer
+# ---------------------------------------------------------------------------
+def bucklein_asymmetric_loss(err_db, freqs=None, peak_weight=1.8):
+    """Buecklein (JAES 1981) peak-weighted squared error (peaks > dips above 300 Hz)."""
+    e = np.asarray(err_db, dtype=np.float64)
+    if freqs is not None:
+        f = np.asarray(freqs, dtype=np.float64)
+        w = np.where((f > 300.0) & (e > 0.0), float(peak_weight), 1.0)
+    else:
+        w = np.where(e > 0.0, float(peak_weight), 1.0)
+    return float(np.mean(w * (e ** 2)))
+
+
+def eq_health_audit(peqs, fs=96000.0, shelves=None):
+    """Audit a PEQ chain for over-EQ artifacts: Cam-scale direct-sound ripple,
+    opposite-sign ping-pong pairs, frequency-banded Q limits, midrange group
+    delay ceiling (<=0.60 ms), and cumulative filter dig (>24 dB).
+
+    Smooth broadband voicing shelves are passed via `shelves` and intentionally
+    exempted from ripple and cumulative-dig budgets.
+    """
+    active = [(float(f), float(q), float(g)) for f, q, g in (peqs or []) if abs(float(g)) > 1e-6]
+    cam_grid = np.linspace(float(_hz_to_cam(250.0)), float(_hz_to_cam(10000.0)), 400)
+    f_cam = _cam_to_hz(cam_grid)
+    d_cam = float(cam_grid[1] - cam_grid[0])
+
+    H_eq = np.ones_like(f_cam, dtype=np.complex128)
+    for f0, q0, g0 in active:
+        H_eq *= tunelib.peaking_H(f_cam, f0, q0, g0, fs=fs)
+    mag_db = 20.0 * np.log10(np.maximum(np.abs(H_eq), 1e-12))
+
+    # Total variation in dB/Cam across 250 Hz - 10 kHz
+    tv_cam = float(np.sum(np.abs(np.diff(mag_db))) / (cam_grid[-1] - cam_grid[0]))
+
+    # 3-Cam sliding peak-to-valley ripple
+    win = max(2, int(round(3.0 / d_cam)))
+    pv_3cam = 0.0
+    for i in range(0, len(mag_db) - win + 1):
+        seg = mag_db[i:i + win]
+        pv_3cam = max(pv_3cam, float(np.max(seg) - np.min(seg)))
+
+    # Midrange group delay ceiling (500-4000 Hz)
+    f_gd = np.geomspace(500.0, 4000.0, 400)
+    gd_ms = _peq_group_delay_ms(f_gd, active, fs=fs)
+    max_mid_gd_ms = float(np.max(np.abs(gd_ms))) if len(gd_ms) else 0.0
+
+    # Opposite-sign ping-pong pairs (>350 Hz, <0.55 oct, both |g| >= 2.0 dB)
+    sorted_peqs = sorted(active, key=lambda x: x[0])
+    ping_pong = []
+    for a, b in zip(sorted_peqs, sorted_peqs[1:]):
+        if a[0] > 350.0 and b[0] > 350.0 and (a[2] * b[2] < 0.0):
+            if abs(a[2]) >= 2.0 and abs(b[2]) >= 2.0:
+                spacing = abs(math.log2(b[0] / a[0]))
+                if spacing < 0.55:
+                    ping_pong.append({'f1_hz': a[0], 'g1_db': a[2], 'f2_hz': b[0], 'g2_db': b[2], 'spacing_oct': round(spacing, 3)})
+
+    # Frequency-banded Q checks
+    q_violations = []
+    for f0, q0, g0 in active:
+        if f0 < 250.0:
+            if g0 < 0 and q0 > 8.0:
+                q_violations.append({'f_hz': f0, 'q': q0, 'g_db': g0, 'limit': 8.0, 'band': '<250Hz'})
+            elif g0 > 0 and q0 > 3.0:
+                q_violations.append({'f_hz': f0, 'q': q0, 'g_db': g0, 'limit': 3.0, 'band': '<250Hz boost'})
+        elif f0 <= 2000.0:
+            limit = 3.0 if g0 > 0 else 4.5
+            if q0 > limit:
+                q_violations.append({'f_hz': f0, 'q': q0, 'g_db': g0, 'limit': limit, 'band': '300-2000Hz'})
+        else:
+            limit = 2.5
+            if q0 > limit:
+                q_violations.append({'f_hz': f0, 'q': q0, 'g_db': g0, 'limit': limit, 'band': '>2000Hz'})
+
+    cum_dig_db = float(sum(abs(g) for _f, _q, g in active))
+    flags = []
+    if tv_cam > 2.0:
+        flags.append('FAIL_TV_CAM')
+    elif tv_cam > 1.5:
+        flags.append('WARN_TV_CAM')
+    if pv_3cam > 6.5:
+        flags.append('FAIL_PV_3CAM')
+    elif pv_3cam > 4.0:
+        flags.append('WARN_PV_3CAM')
+    if max_mid_gd_ms > 0.60:
+        flags.append('FAIL_MID_GROUP_DELAY')
+    if ping_pong:
+        flags.append('PING_PONG_PAIRS')
+    if cum_dig_db > 24.0:
+        flags.append('WARN_CUMULATIVE_DIG')
+    if q_violations:
+        flags.append('Q_LIMIT_VIOLATIONS')
+
+    status = 'FAIL' if any(fl.startswith('FAIL_') or fl == 'PING_PONG_PAIRS' for fl in flags) else ('WARN' if flags else 'OK')
+    return {
+        'status': status,
+        'active_peq_count': len(active),
+        'exempt_shelf_count': len(shelves or []),
+        'tv_cam_db_per_cam': round(tv_cam, 3),
+        'pv_3cam_db': round(pv_3cam, 2),
+        'max_mid_gd_ms': round(max_mid_gd_ms, 3),
+        'cumulative_dig_db': round(cum_dig_db, 2),
+        'ping_pong_pairs': ping_pong,
+        'q_violations': q_violations,
+        'flags': flags,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Rank 5: Duplex-theory frequency-segmented L/R matching audit
+# ---------------------------------------------------------------------------
+def duplex_lr_audit(freqs, fl_db, fr_db, fl_peqs=None, fr_peqs=None):
+    """Frequency-segmented L/R matching schedule grounded in Duplex theory."""
+    f = np.asarray(freqs, dtype=np.float64)
+    fl = np.asarray(fl_db, dtype=np.float64)
+    fr = np.asarray(fr_db, dtype=np.float64)
+
+    schedule = [
+        ('80-250 Hz', 80.0, 250.0, 1.0 / 6.0, 2.5, 'Cabin modes + summing'),
+        ('250-2500 Hz', 250.0, 2500.0, 1.0 / 6.0, 1.5, 'Primary phantom-center lock (ITD + emerging ILD)'),
+        ('2500-4500 Hz', 2500.0, 4500.0, 1.0 / 3.0, 2.0, 'Smooth 1/3-oct envelope only'),
+        ('4500-20000 Hz', 4500.0, 20000.0, 1.0, 2.0, 'Broadband tilt only; no narrow asymmetric PEQ'),
+    ]
+    bands = []
+    for name, lo, hi, frac, tol_db, role in schedule:
+        sm_l = _smooth_frac_oct(f, fl, frac=frac)
+        sm_r = _smooth_frac_oct(f, fr, frac=frac)
+        m = (f >= lo) & (f <= hi)
+        if not np.any(m):
+            continue
+        diff = sm_l[m] - sm_r[m]
+        rms = float(np.sqrt(np.mean(diff ** 2)))
+        mx = float(np.max(np.abs(diff)))
+        bands.append({
+            'band': name,
+            'role': role,
+            'smoothing_oct': round(frac, 3),
+            'rms_diff_db': round(rms, 2),
+            'max_abs_diff_db': round(mx, 2),
+            'tol_db': tol_db,
+            'pass': rms <= tol_db,
+        })
+
+    # Detect asymmetric narrowband PEQs (Q > 0.8) above 4.5 kHz
+    asym_hf = []
+    lp_list = [(round(float(fq), 1), round(float(q), 2), round(float(g), 2)) for fq, q, g in (fl_peqs or []) if float(fq) > 4500.0 and float(q) > 0.8 and abs(float(g)) > 0.1]
+    rp_list = [(round(float(fq), 1), round(float(q), 2), round(float(g), 2)) for fq, q, g in (fr_peqs or []) if float(fq) > 4500.0 and float(q) > 0.8 and abs(float(g)) > 0.1]
+    for fq, q, g in lp_list:
+        matched = any(abs(math.log2(rf / fq)) < 0.08 and abs(rq - q) < 0.4 and abs(rg - g) < 0.75 for rf, rq, rg in rp_list)
+        if not matched:
+            asym_hf.append({'side': 'FL', 'f_hz': fq, 'q': q, 'g_db': g})
+    for fq, q, g in rp_list:
+        matched = any(abs(math.log2(lf / fq)) < 0.08 and abs(lq - q) < 0.4 and abs(lg - g) < 0.75 for lf, lq, lg in lp_list)
+        if not matched:
+            asym_hf.append({'side': 'FR', 'f_hz': fq, 'q': q, 'g_db': g})
+
+    return {
+        'status': 'WARN' if (asym_hf or any(not b['pass'] for b in bands)) else 'OK',
+        'bands': bands,
+        'asymmetric_hf_peqs_above_4k5': asym_hf,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Rank 6: Measured road-noise ERB-masking & ISO 226 daily voicing
+# ---------------------------------------------------------------------------
+def road_noise_masking_voicing(
+    freqs,
+    road_noise_db,
+    system_sum_db,
+    cruise_spl_dba=78.0,
+    speed_tag='60-80kmh',
+    sub_compression_db=0.0,
+):
+    """Compute a non-bloated daily-driving voicing offset from measured cabin
+    Road Noise using 39 1-Cam ERB bands, Raemoe/Vaelimaeki spreading, and
+    ISO 226:2003 equal-loudness delta."""
+    f = np.asarray(freqs, dtype=np.float64)
+    rn_db = np.asarray(road_noise_db, dtype=np.float64)
+    ss_db = np.asarray(system_sum_db, dtype=np.float64)
+
+    # Approximate broadband dBA of road noise (coarse A-weighting curve)
+    f2 = f * f
+    ra = (12194.0 ** 2 * f2 * f2) / (
+        (f2 + 20.6 ** 2) * np.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194.0 ** 2)
+    )
+    a_wt_db = 20.0 * np.log10(np.maximum(ra, 1e-12)) + 2.0
+    # Convert 1/48-oct-like density to linear sum defensively (normalize count)
+    rn_a_db = 10.0 * np.log10(np.maximum(np.sum(_db_to_power(rn_db + a_wt_db)), 1e-30)) - 10.0 * math.log10(max(len(f) / 48.0, 1.0))
+
+    warnings = []
+    if str(speed_tag).lower() == 'idle':
+        warnings.append('Road Noise tagged idle-only: misses 60-300 Hz tire/pavement masking energy.')
+    if rn_a_db < 60.0:
+        warnings.append(f'Estimated Road Noise {rn_a_db:.1f} dBA < 60 dBA; verify UMIK-1 Sens Factor calibration or capture speed.')
+
+    # 39 contiguous 1-Cam ERB bands from 20 Hz to 16 kHz
+    cam_edges = np.linspace(float(_hz_to_cam(20.0)), float(_hz_to_cam(16000.0)), 40)
+    cam_c = 0.5 * (cam_edges[:-1] + cam_edges[1:])
+    fc_erb = _cam_to_hz(cam_c)
+
+    # Scale System Sum to nominal cruise SPL
+    ss_a_raw = 10.0 * np.log10(np.maximum(np.sum(_db_to_power(ss_db + a_wt_db)), 1e-30)) - 10.0 * math.log10(max(len(f) / 48.0, 1.0))
+    ss_cal_db = ss_db + (float(cruise_spl_dba) - ss_a_raw)
+
+    l_noise = np.zeros(39, dtype=np.float64)
+    l_music = np.zeros(39, dtype=np.float64)
+    tonal_offset = np.zeros(39, dtype=np.float64)
+    for b in range(39):
+        lo, hi = _cam_to_hz(cam_edges[b]), _cam_to_hz(cam_edges[b + 1])
+        m = (f >= lo) & (f < hi)
+        if not np.any(m):
+            idx = int(np.argmin(np.abs(f - fc_erb[b])))
+            l_noise[b] = rn_db[idx]
+            l_music[b] = ss_cal_db[idx]
+        else:
+            p_n = _db_to_power(rn_db[m])
+            p_m = _db_to_power(ss_cal_db[m])
+            # Energy sum scaled roughly per band
+            l_noise[b] = 10.0 * np.log10(np.maximum(np.mean(p_n) * (hi - lo) / max(fc_erb[b] * 0.015, 1.0), 1e-30))
+            l_music[b] = 10.0 * np.log10(np.maximum(np.mean(p_m) * (hi - lo) / max(fc_erb[b] * 0.015, 1.0), 1e-30))
+            # Spectral flatness tonality check (geometric mean / arithmetic mean)
+            sfm_db = 10.0 * np.log10(max(float(np.exp(np.mean(np.log(np.maximum(p_n, 1e-30))))) / max(float(np.mean(p_n)), 1e-30), 1e-12))
+            alpha_m = min(sfm_db / -60.0, 1.0)
+            nu_b = b + 1.0
+            tonal_offset[b] = alpha_m * (14.5 + nu_b) + (1.0 - alpha_m) * 5.5
+
+    # Two-slope auditory spreading (Raemoe & Vaelimaeki)
+    l_spread = np.full(39, -100.0, dtype=np.float64)
+    for j in range(39):
+        lm = l_noise[j]
+        up_slope = min(-5.0, -27.0 + 0.37 * max(lm - 40.0, 0.0))
+        for i in range(39):
+            d_nu = (cam_c[i] - cam_c[j]) / 1.35
+            att = (-27.0 * abs(d_nu)) if d_nu < 0 else (up_slope * d_nu)
+            l_spread[i] = max(l_spread[i], lm + att)
+    l_mask = l_spread - np.where(tonal_offset > 0, tonal_offset, 5.5)
+
+    # Complete masking recovery + ISO 226 1 kHz-anchored delta vs 82-phon parked ref
+    delta_unmask = 0.65 * np.maximum(0.0, (l_mask + 2.0) - l_music)
+    idx_1k = int(np.argmin(np.abs(fc_erb - 1000.0)))
+    delta_iso = (_iso226_spl(fc_erb, cruise_spl_dba) - _iso226_spl(1000.0, cruise_spl_dba)) - (
+        _iso226_spl(fc_erb, 82.0) - _iso226_spl(1000.0, 82.0)
+    )
+    delta_mask = np.maximum(0.0, delta_unmask - delta_unmask[idx_1k])
+    raw_offset = delta_mask + 0.30 * delta_iso
+
+    # Anti-mud notch at 200 Hz, 4th-order LP gate at 450 Hz, cap at +5.0 dB (reduced if sub compresses)
+    anti_mud = 1.0 - 0.70 * np.exp(-0.5 * (np.log2(fc_erb / 200.0) / 0.50) ** 2)
+    lp_gate = 1.0 / (1.0 + (fc_erb / 450.0) ** 8)
+    cap_db = max(1.0, 5.0 + min(0.0, float(sub_compression_db)))
+    bass_lift = np.clip(raw_offset * anti_mud * lp_gate, 0.0, cap_db)
+
+    # Ear-canal fatigue trim around 3.5 kHz
+    fatigue = np.clip(-0.22 * max(0.0, float(cruise_spl_dba) - 74.0) * np.exp(-0.5 * (np.log2(fc_erb / 3500.0) / 0.75) ** 2), -1.8, 0.0)
+    total_offset = bass_lift + fatigue
+
+    peak_bass_idx = int(np.argmax(bass_lift))
+    return {
+        'status': 'WARN' if warnings else 'OK',
+        'speed_tag': speed_tag,
+        'cruise_spl_dba': float(cruise_spl_dba),
+        'est_road_noise_dba': round(float(rn_a_db), 1),
+        'recommended_bass_lift_db': round(float(bass_lift[peak_bass_idx]), 2),
+        'recommended_bass_peak_hz': round(float(fc_erb[peak_bass_idx]), 1),
+        'recommended_fatigue_trim_3k5_db': round(float(np.interp(3500.0, fc_erb, fatigue)), 2),
+        'cap_applied_db': round(cap_db, 2),
+        'erb_centers_hz': [round(float(x), 1) for x in fc_erb],
+        'offset_db': [round(float(x), 2) for x in total_offset],
+        'warnings': warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Rank 7: Up-front bass node-avoidance & offset-XO optimizer
+# ---------------------------------------------------------------------------
+def upfront_bass_audit(
+    freqs,
+    sub_db,
+    mids_db,
+    front_stage_db,
+    target_db,
+    norm_db=None,
+    inv_db=None,
+    mid_fs_hz=49.0,
+):
+    """Evaluate boot-sub HF isolation (>=120 Hz), node-free +-60 deg phase
+    corridor (45-110 Hz), offset-XO LR24 search, and 80-160 vs 160-280 Hz balance."""
+    f = np.asarray(freqs, dtype=np.float64)
+    sub = np.asarray(sub_db, dtype=np.float64)
+    mids = np.asarray(mids_db, dtype=np.float64)
+    front = np.asarray(front_stage_db, dtype=np.float64)
+    targ = np.asarray(target_db, dtype=np.float64)
+
+    # 1. Boot-sub HF isolation gate (>=120 Hz: Sub <= Mids - 15 dB; at 100 Hz: <= -10 dB)
+    iso_120 = (f >= 120.0) & (f <= 250.0)
+    min_iso_120_db = float(np.min((mids - sub)[iso_120])) if np.any(iso_120) else 99.0
+    iso_100_db = float(np.interp(100.0, f, mids - sub))
+    isolation_ok = (min_iso_120_db >= 15.0) and (iso_100_db >= 10.0)
+
+    # 2. Node-free +-60 deg corridor (45-110 Hz)
+    node_risk = False
+    min_norm_rho = None
+    if norm_db is not None and inv_db is not None:
+        p_info = polarity_flip_phase_audit(f, sub, mids, norm_db, inv_db, fc_hz=80.0)
+        if p_info.get('status') == 'OK':
+            gamma = p_info['gamma_hat']
+            pn, pi = _db_to_power(norm_db), _db_to_power(inv_db)
+            ps, pm = _db_to_power(sub), _db_to_power(mids)
+            rho = np.clip((pn - pi) / np.maximum(4.0 * np.sqrt(ps * pm), 1e-30), -1.1, 1.1)
+            ov = (f >= 45.0) & (f <= 110.0) & (np.abs(sub - mids) <= 10.0)
+            if np.any(ov):
+                min_norm_rho = float(np.min(rho[ov] / max(gamma, 0.25)))
+                node_risk = min_norm_rho < 0.0
+
+    # 3. Front punch (80-160 Hz) vs cabin mud (160-280 Hz)
+    anc = (f >= 300.0) & (f <= 2000.0)
+    off = float(np.median(front[anc] - targ[anc])) if np.any(anc) else 0.0
+    f_err = _smooth_frac_oct(f, front - off - targ, frac=1.0 / 3.0)
+    punch_m = (f >= 80.0) & (f <= 160.0)
+    mud_m = (f >= 160.0) & (f <= 280.0)
+    punch_dev = float(np.sqrt(np.mean(f_err[punch_m] ** 2))) if np.any(punch_m) else 0.0
+    mud_peak = float(np.max(f_err[mud_m])) if np.any(mud_m) else 0.0
+
+    # 4. Offset-XO LR24 search (LP_sub in [50..80], HP_mid in [65..95], HP_mid >= LP_sub, HP_mid >= 1.15*mid_fs_hz)
+    min_hp_mid = 1.15 * float(mid_fs_hz)
+    best_xo = None
+    f_chk = np.geomspace(30.0, 200.0, 200)
+    for lp_s in range(50, 81, 5):
+        for hp_m in range(65, 96, 5):
+            if hp_m < lp_s or hp_m < min_hp_mid:
+                continue
+            hs = tunelib.crossover_H(f_chk, 'lp', 'LR', 24, float(lp_s))
+            hm = tunelib.crossover_H(f_chk, 'hp', 'LR', 24, float(hp_m))
+            gd_s = tunelib.group_delay_ms_from_H(f_chk, hs)
+            # Peak normalized group delay (cycles = gd_ms * f / 1000)
+            cyc = float(np.max(np.abs(gd_s) * f_chk / 1000.0))
+            iso_bonus = 0.0 if lp_s <= 65 else (lp_s - 65) * 0.08
+            # Mild preference for dodging ~70 Hz cabin null when LP_sub <= 65 and HP_mid >= 80
+            gap_pen = abs((hp_m - lp_s) - 15.0) * 0.02
+            score = cyc + iso_bonus + gap_pen
+            if best_xo is None or score < best_xo[0]:
+                best_xo = (score, lp_s, hp_m, cyc)
+
+    flags = []
+    if not isolation_ok:
+        flags.append('BOOT_SUB_HF_LEAK')
+    if node_risk:
+        flags.append('REAR_PULL_NODE_RISK')
+    if mud_peak > 1.5:
+        flags.append('CABIN_MUD_EXCESS')
+
+    return {
+        'status': 'WARN' if flags else 'OK',
+        'flags': flags,
+        'min_iso_120hz_db': round(min_iso_120_db, 1),
+        'iso_100hz_db': round(iso_100_db, 1),
+        'isolation_pass': bool(isolation_ok),
+        'min_norm_rho_45_110': round(min_norm_rho, 3) if min_norm_rho is not None else None,
+        'node_risk': bool(node_risk),
+        'punch_rms_80_160_db': round(punch_dev, 2),
+        'mud_max_160_280_db': round(mud_peak, 2),
+        'recommended_offset_xo': {
+            'sub_lp_hz': best_xo[1],
+            'mid_hp_hz': best_xo[2],
+            'peak_cycles': round(best_xo[3], 2),
+        } if best_xo else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Rank 8: Klippel-grounded Vol-Up non-linear strain classifier
+# ---------------------------------------------------------------------------
+def vol_up_strain_classify(freqs, nom_db, volup_db, ambient_db=None):
+    """Classify subwoofer excursion, woofer thermal Qts shift, tweeter thermal
+    compression, and amp/DSP clipping from nominal vs Vol-Up MMM captures."""
+    f = np.asarray(freqs, dtype=np.float64)
+    nom = np.asarray(nom_db, dtype=np.float64)
+    vup = np.asarray(volup_db, dtype=np.float64)
+
+    warnings = []
+    if ambient_db is not None:
+        amb = np.asarray(ambient_db, dtype=np.float64)
+        snr_m = (f >= 30.0) & (f <= 14000.0)
+        min_snr = float(np.min((nom - amb)[snr_m])) if np.any(snr_m) else 99.0
+        if min_snr < 15.0:
+            warnings.append(f'Minimum SNR across 30 Hz-14 kHz is {min_snr:.1f} dB (<15 dB target).')
+
+    delta = _smooth_frac_oct(f, vup - nom, frac=1.0 / 3.0)
+    anc = (f >= 700.0) & (f <= 1800.0)
+    if not np.any(anc):
+        return {'status': 'INSUFFICIENT_BAND'}
+    d_ref = float(np.median(delta[anc]))
+    d_res = delta - d_ref
+
+    def bmean(lo, hi):
+        m = (f >= lo) & (f <= hi)
+        return float(np.mean(d_res[m])) if np.any(m) else 0.0
+
+    d_sub = bmean(30.0, 75.0)
+    d_fs = bmean(45.0, 68.0)
+    d_midb = bmean(100.0, 250.0)
+    d_tw = bmean(2500.0, 8000.0)
+    d_uhf = bmean(6000.0, 14000.0)
+
+    flags = []
+    if d_sub < -1.0:
+        flags.append('SUB_EXCURSION_CRITICAL' if d_sub <= -2.0 else 'SUB_EXCURSION_OR_LIMITER')
+    if (d_fs - d_midb) > 0.8 and d_midb < -0.35:
+        flags.append('KLIPPEL_THERMAL_QTS_SHIFT')
+    if d_tw < -0.8:
+        flags.append('TWEETER_THERMAL_COMP')
+    if d_uhf > 0.8 and (d_sub < -0.5 or d_midb < -0.5):
+        flags.append('CLIPPING_HARMONIC_SPILLOVER')
+
+    return {
+        'status': 'FAIL' if any(fl in ('SUB_EXCURSION_CRITICAL', 'CLIPPING_HARMONIC_SPILLOVER') for fl in flags) else ('WARN' if flags else 'OK'),
+        'linear_step_db': round(d_ref, 2),
+        'residuals_db': {
+            'sub_30_75': round(d_sub, 2),
+            'fs_mid_45_68': round(d_fs, 2),
+            'midb_100_250': round(d_midb, 2),
+            'tw_2k5_8k': round(d_tw, 2),
+            'uhf_6k_14k': round(d_uhf, 2),
+        },
+        'flags': flags,
+        'warnings': warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 9. Rank 9: Staggered differential rear-fill & defensive Blauert audit
+# ---------------------------------------------------------------------------
+def stage_height_blauert_audit(
+    freqs,
+    front_stage_db,
+    target_db,
+    fl_mid_db=None,
+    fl_tw_db=None,
+    fr_mid_db=None,
+    fr_tw_db=None,
+    rear_delays_ms=None,
+    max_delay_ms=20.0,
+):
+    """Defensive Blauert front/back check (never recommends synthetic 4-8 kHz
+    boosts), door-pull stage-height check, and hardware-capped rear stagger check."""
+    f = np.asarray(freqs, dtype=np.float64)
+    fs = np.asarray(front_stage_db, dtype=np.float64)
+    tg = np.asarray(target_db, dtype=np.float64)
+    anc = (f >= 300.0) & (f <= 3000.0)
+    off = float(np.median(fs[anc] - tg[anc])) if np.any(anc) else 0.0
+    err = fs - off - tg
+
+    def emean(lo, hi):
+        m = (f >= lo) & (f <= hi)
+        return float(np.mean(err[m])) if np.any(m) else 0.0
+
+    delta_fb = emean(2500.0, 4500.0) - emean(800.0, 1200.0)
+    flags = []
+    if delta_fb < -2.5:
+        flags.append('STAGE_RECESSION_WARNING')
+
+    door_pull = {}
+    for side, mid, tw in (('FL', fl_mid_db, fl_tw_db), ('FR', fr_mid_db, fr_tw_db)):
+        if mid is not None and tw is not None:
+            m_arr = np.asarray(mid, dtype=np.float64)
+            t_arr = np.asarray(tw, dtype=np.float64)
+            bm = (f >= 2200.0) & (f <= 2500.0)
+            dom = float(np.mean((t_arr - m_arr)[bm])) if np.any(bm) else 0.0
+            door_pull[side] = round(dom, 2)
+            if dom < 3.0:
+                flags.append(f'VERTICAL_STAGE_PULL_TO_DOORS_{side}')
+
+    rear_stagger = None
+    if rear_delays_ms is not None and len(rear_delays_ms) == 2:
+        rl_ms, rr_ms = float(rear_delays_ms[0]), float(rear_delays_ms[1])
+        stagger = abs(rr_ms - rl_ms)
+        over_cap = (rl_ms > max_delay_ms) or (rr_ms > max_delay_ms)
+        rear_stagger = {
+            'rl_ms': round(rl_ms, 2),
+            'rr_ms': round(rr_ms, 2),
+            'stagger_ms': round(stagger, 2),
+            'max_delay_ms': float(max_delay_ms),
+            'within_hardware_cap': not over_cap,
+            'within_barron_15_25_window': (15.0 <= rl_ms <= 25.0) and (15.0 <= rr_ms <= 25.0),
+        }
+        if over_cap:
+            flags.append('REAR_DELAY_OVER_HARDWARE_CAP')
+        if stagger > 4.0:
+            flags.append('REAR_STAGGER_EXCESSIVE')
+
+    return {
+        'status': 'WARN' if flags else 'OK',
+        'blauert_front_back_ratio_db': round(delta_fb, 2),
+        'door_pull_tw_minus_mid_db': door_pull,
+        'rear_stagger': rear_stagger,
+        'flags': flags,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint wired into pipeline.py `umik-audit`
+# ---------------------------------------------------------------------------
+def _find_trace(folder, candidates):
+    if not folder or not os.path.isdir(folder):
+        return None
+    files = os.listdir(folder)
+    low = {fn.lower(): os.path.join(folder, fn) for fn in files if fn.lower().endswith('.txt')}
+    for cand in candidates:
+        cl = cand.lower()
+        if cl in low:
+            return low[cl]
+    for cand in candidates:
+        cl = cand.lower().replace('.txt', '')
+        for fn_l, path in low.items():
+            if cl in fn_l:
+                return path
+    return None
+
+
+def command(args):
+    """Run available zero-loopback UMIK-1 audits on a capture folder and/or AFPX."""
+    report = {'version': '1.48.0', 'sections': {}}
+    grid = np.geomspace(20.0, 20000.0, 600)
+
+    def load_interp(path):
+        if not path:
+            return None
+        fr, db = _load_rew_txt(path)
+        return np.interp(np.log10(grid), np.log10(fr), db)
+
+    if getattr(args, 'afpx', None):
+        xml = afpx.decode(args.afpx)
+        chs = afpx.channels(xml)
+        eq_health = {}
+        for ch in chs:
+            if ch.get('inferred_role') in ('tweeter', 'midbass/mid', 'midrange', 'sub'):
+                eq_health[f"ch{ch['index']}_{ch['inferred_role']}"] = eq_health_audit(
+                    ch.get('peqs'), shelves=ch.get('shelves')
+                )
+        report['sections']['eq_health'] = eq_health
+
+    folder = getattr(args, 'dir', None)
+    if folder:
+        amb = load_interp(_find_trace(folder, ['Ambient.txt']))
+        fl_tw = load_interp(_find_trace(folder, ['Front L Tweeter.txt', 'Front Left Tweeter.txt']))
+        fr_tw = load_interp(_find_trace(folder, ['Front R Tweeter.txt', 'Front Right Tweeter.txt']))
+        fl_mid = load_interp(_find_trace(folder, ['Front L Mid.txt', 'Front Left Midbass.txt']))
+        fr_mid = load_interp(_find_trace(folder, ['Front R Mid.txt', 'Front Right Midbass.txt']))
+        front = load_interp(_find_trace(folder, ['Front Stage.txt']))
+        sys_sum = load_interp(_find_trace(folder, ['System Sum.txt']))
+        sys_up = load_interp(_find_trace(folder, ['System Sum Vol Up.txt', 'System Sum Volume Up.txt']))
+        road = load_interp(getattr(args, 'road_noise', None) or _find_trace(folder, ['Road Noise.txt']))
+        sub = load_interp(_find_trace(folder, ['Sub.txt', 'Subwoofer.txt']))
+
+        if sys_sum is not None and sys_up is not None:
+            report['sections']['vol_up_strain'] = vol_up_strain_classify(grid, sys_sum, sys_up, ambient_db=amb)
+
+        if road is not None and sys_sum is not None:
+            report['sections']['road_noise_voicing'] = road_noise_masking_voicing(
+                grid, road, sys_sum, cruise_spl_dba=float(getattr(args, 'cruise_spl_dba', 78.0))
+            )
+
+        if fl_tw is not None and fr_tw is not None and fl_mid is not None and fr_mid is not None:
+            fl_tot = 10.0 * np.log10(_db_to_power(fl_tw) + _db_to_power(fl_mid))
+            fr_tot = 10.0 * np.log10(_db_to_power(fr_tw) + _db_to_power(fr_mid))
+            report['sections']['duplex_lr'] = duplex_lr_audit(grid, fl_tot, fr_tot)
+
+        if front is not None and sub is not None and fl_mid is not None and fr_mid is not None:
+            mids = 10.0 * np.log10(_db_to_power(fl_mid) + _db_to_power(fr_mid))
+            # Flat-tilt proxy target when no explicit target file provided
+            targ = np.zeros_like(grid)
+            report['sections']['upfront_bass'] = upfront_bass_audit(grid, sub, mids, front, targ)
+
+        # Polarity-flip pairs if present
+        pairs = {}
+        fl_n = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass Normal.txt', 'Front L (Tw + Mid) Normal.txt']))
+        fl_i = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass (Tweeter Inverted).txt', 'Front L (Tw + Mid) Tw Inverted.txt']))
+        if fl_tw is not None and fl_mid is not None and fl_n is not None and fl_i is not None:
+            pairs['FL'] = polarity_flip_phase_audit(grid, fl_tw, fl_mid, fl_n, fl_i, fc_hz=float(getattr(args, 'fc_hz', 2000.0)))
+        fr_n = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass Normal.txt', 'Front R (Tw + Mid) Normal.txt']))
+        fr_i = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass (Tweeter Inverted).txt', 'Front R (Tw + Mid) Tw Inverted.txt']))
+        if fr_tw is not None and fr_mid is not None and fr_n is not None and fr_i is not None:
+            pairs['FR'] = polarity_flip_phase_audit(grid, fr_tw, fr_mid, fr_n, fr_i, fc_hz=float(getattr(args, 'fc_hz', 2000.0)))
+        if pairs:
+            report['sections']['polarity_flip_phase'] = pairs
+
+    return report
+
+
+if __name__ == '__main__':
+    print('Import zero_loopback or run via: python pipeline.py umik-audit ...')
+    sys.exit(0)

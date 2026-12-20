@@ -1,0 +1,213 @@
+"""Tests for v1.48.0 zero-loopback UMIK-1 MMM suite and afpx <IC> delay fix."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import sys
+import unittest
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "helix-rew-tuner" / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import afpx
+import tunelib
+import zero_loopback as zl
+
+
+PSIX_IC_LAYOUT = (
+    '<ATF>'
+    '<OC ON="0" CINV="0"><Fil T="1"/><T T="209" PM="4" P="0"/></OC>'
+    '<OC ON="1" CINV="0"><Fil T="1"/><T T="339" PM="4" P="0"/></OC>'
+    '<OC ON="2" CINV="0"><Fil T="1"/><T T="1369" PM="1" P="0"/></OC>'
+    '<IC IN="0"><Fil T="17" F="3200.00" Q="4.3" G="0"/><T T="0"/></IC>'
+    '<IC IN="6"/>'
+    '<IC IN="1"><Fil T="17" F="12500.00" Q="4.3" G="0"/><T T="0"/></IC>'
+    '</ATF>'
+)
+
+
+class AfpxIcDelayLayoutTests(unittest.TestCase):
+    def test_delay_tags_exclude_ic_blocks_and_allow_write(self):
+        afpx.check_layout(PSIX_IC_LAYOUT, delays=True)
+        self.assertEqual(len(afpx.delay_tags(PSIX_IC_LAYOUT)), 3)
+        updated = afpx.write_delay_samples(PSIX_IC_LAYOUT, 2, 1705)
+        self.assertTrue(afpx.verify_delay_write(PSIX_IC_LAYOUT, updated, 2, 1705)["pass"])
+        self.assertIn('T="1705"', updated)
+        # IC blocks stay byte-identical
+        self.assertEqual(updated.count('<T T="0"/>'), 2)
+
+    def test_phase_write_allows_ic_blocks_and_catches_ic_tamper(self):
+        updated = afpx.write_phase_rotation(PSIX_IC_LAYOUT, 0, 84.375)
+        self.assertTrue(afpx.verify_phase_write(PSIX_IC_LAYOUT, updated, 0, 84.375)["pass"])
+        tampered = updated.replace('<T T="0"/>', '<T T="5"/>', 1)
+        self.assertFalse(afpx.verify_phase_write(PSIX_IC_LAYOUT, tampered, 0, 84.375)["pass"])
+        d_upd = afpx.write_delay_samples(PSIX_IC_LAYOUT, 2, 1705).replace('<T T="0"/>', '<T T="5"/>', 1)
+        self.assertFalse(afpx.verify_delay_write(PSIX_IC_LAYOUT, d_upd, 2, 1705)["pass"])
+
+    def test_unbalanced_ic_or_stray_t_tag_still_refused(self):
+        stray = PSIX_IC_LAYOUT.replace("</ATF>", '<T T="0" PM="1" P="0"/></ATF>')
+        with self.assertRaisesRegex(ValueError, "refusing to write"):
+            afpx.check_layout(stray, delays=True)
+        nested_ic = PSIX_IC_LAYOUT.replace("</IC>", '<IC IN="9"></IC></IC>', 1)
+        with self.assertRaisesRegex(ValueError, "refusing to write"):
+            afpx.check_layout(nested_ic, delays=True)
+
+
+class ZeroLoopbackSuiteTests(unittest.TestCase):
+    def setUp(self):
+        self.freqs = np.geomspace(20.0, 20000.0, 600)
+
+    def test_polarity_flip_recovers_polarity_and_delay_magnitude(self):
+        fc = 2000.0
+        dt_true = 0.00018  # 0.18 ms
+        gamma_true = 0.65
+        ha = tunelib.crossover_H(self.freqs, "hp", "LR", 24, fc)
+        hb = tunelib.crossover_H(self.freqs, "lp", "LR", 24, fc)
+        pa = np.abs(ha) ** 2
+        pb = np.abs(hb) ** 2
+        dphi = 2.0 * np.pi * self.freqs * dt_true
+        p_norm = pa + pb + 2.0 * np.sqrt(pa * pb) * gamma_true * np.cos(dphi)
+        p_inv = pa + pb - 2.0 * np.sqrt(pa * pb) * gamma_true * np.cos(dphi)
+
+        res = zl.polarity_flip_phase_audit(
+            self.freqs,
+            10 * np.log10(np.maximum(pa, 1e-20)),
+            10 * np.log10(np.maximum(pb, 1e-20)),
+            10 * np.log10(np.maximum(p_norm, 1e-20)),
+            10 * np.log10(np.maximum(p_inv, 1e-20)),
+            fc_hz=fc,
+        )
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(res["polarity"], 1)
+        self.assertAlmostEqual(res["residual_delay_abs_ms"], 0.18, delta=0.03)
+        self.assertAlmostEqual(res["gamma_hat"], gamma_true, delta=0.05)
+        self.assertFalse(res["sign_known"])
+        self.assertTrue(res["front_delay_locked"])
+
+    def test_polarity_flip_gates_capture_mismatch_and_decoherence(self):
+        fc = 2000.0
+        pa_db = np.zeros_like(self.freqs)
+        pb_db = np.zeros_like(self.freqs)
+        # Level drift fails energy conservation
+        bad_e = zl.polarity_flip_phase_audit(self.freqs, pa_db, pb_db, pa_db + 6.0, pb_db + 6.0, fc)
+        self.assertEqual(bad_e["status"], "CAPTURE_MISMATCH")
+        # Zero contrast fails decoherence gate
+        deco = zl.polarity_flip_phase_audit(self.freqs, pa_db, pb_db, pa_db + 3.01, pb_db + 3.01, fc)
+        self.assertEqual(deco["status"], "DECOHERENT_SWEEP")
+
+    def test_acoustic_xo_synthesize_detects_beaming_and_recommends_gentler_lpf(self):
+        # Simulate a 6.5" door mid with 2nd-order beaming at 2350 Hz Q=0.65 + current LR24@2000
+        h_beam = zl._biquad_lp2_H(self.freqs, 2350.0, 0.65)
+        h_elec = tunelib.crossover_H(self.freqs, "lp", "LR", 24, 2000.0)
+        mid_db = 80.0 + 20.0 * np.log10(np.maximum(np.abs(h_beam * h_elec), 1e-12))
+        amb_db = np.full_like(self.freqs, 20.0)
+        res = zl.acoustic_xo_synthesize(self.freqs, mid_db, amb_db, h_elec, fc_hz=2000.0, tweeter_fs_hz=1205.0)
+        self.assertEqual(res["status"], "OK")
+        self.assertFalse(res["tweeter_hpf_safe"])  # 2000 < 1.8 * 1205 = 2169
+        self.assertTrue(res["recommended_mid_lpf"]["cost"] < res["symmetric_lr24_baseline"]["cost"])
+
+    def test_xo_peq_phase_screen_and_allpass_guard(self):
+        ha = tunelib.peaking_H(self.freqs, 2550.0, 2.5, -6.5)
+        hb = np.ones_like(self.freqs, dtype=np.complex128)
+        pa_db = np.zeros_like(self.freqs)
+        pb_db = np.zeros_like(self.freqs)
+        rho = np.zeros_like(self.freqs)  # ~90 deg baseline phase error
+        scr = zl.xo_peq_phase_screen(self.freqs, pa_db, pb_db, ha, hb, 2000.0, rho, 1.0, sign_known=False)
+        self.assertTrue(scr["minimax_violation"])
+        self.assertLess(scr["worst_pure_phase_delta_db"], -1.0)
+
+        # Unilateral front all-pass @ 2 kHz breaches 35 us Moller limit
+        ap_tw = zl.allpass_lateralization_guard("tweeter", 1, 2000.0, paired_lr=False)
+        self.assertFalse(ap_tw["allowed"])
+        self.assertGreater(ap_tw["tau_lf_us"], 150.0)
+        # Matched L+R 2nd-order @ 2 kHz Q=0.707 stays <= 0.5 ms
+        ap_pair = zl.allpass_lateralization_guard("tweeter", 2, 2000.0, q=0.707, paired_lr=True)
+        self.assertTrue(ap_pair["allowed"])
+        # Mono sub allows Q=0.707, rejects Q=1.5
+        self.assertTrue(zl.allpass_lateralization_guard("sub", 2, 80.0, q=0.707)["allowed"])
+        self.assertFalse(zl.allpass_lateralization_guard("sub", 2, 80.0, q=1.5)["allowed"])
+
+    def test_eq_health_audit_flags_aggressive_ping_pong_and_passes_light_tune(self):
+        light = [(80.0, 1.2, -3.0), (500.0, 1.5, -2.5), (2500.0, 1.6, -2.0)]
+        r_ok = zl.eq_health_audit(light, shelves=[("low_shelf", 40.0, 0.7, 3.0)])
+        self.assertEqual(r_ok["status"], "OK")
+        self.assertEqual(r_ok["exempt_shelf_count"], 1)
+
+        agg = [
+            (600.0, 5.0, -5.0), (750.0, 5.0, 4.5), (950.0, 5.0, -5.0),
+            (1200.0, 5.5, 4.0), (1500.0, 5.5, -6.0), (2000.0, 6.0, 4.5),
+            (2600.0, 6.0, -6.0),
+        ]
+        r_bad = zl.eq_health_audit(agg)
+        self.assertEqual(r_bad["status"], "FAIL")
+        self.assertIn("PING_PONG_PAIRS", r_bad["flags"])
+        self.assertIn("Q_LIMIT_VIOLATIONS", r_bad["flags"])
+        self.assertGreater(r_bad["max_mid_gd_ms"], 0.60)
+        # Buecklein weights peaks higher than dips
+        self.assertGreater(
+            zl.bucklein_asymmetric_loss([2.0], [1000.0]),
+            zl.bucklein_asymmetric_loss([-2.0], [1000.0]),
+        )
+
+    def test_duplex_lr_audit_flags_asymmetric_hf_peq(self):
+        fl = np.zeros_like(self.freqs)
+        fr = np.zeros_like(self.freqs)
+        res = zl.duplex_lr_audit(
+            self.freqs, fl, fr,
+            fl_peqs=[(8234.0, 9.5, -4.5)],
+            fr_peqs=[(6100.0, 4.0, -1.75)],
+        )
+        self.assertEqual(res["status"], "WARN")
+        self.assertEqual(len(res["asymmetric_hf_peqs_above_4k5"]), 2)
+
+    def test_road_noise_masking_voicing_warns_on_idle(self):
+        rn = 75.0 - 12.0 * np.log2(self.freqs / 50.0)
+        ss = np.full_like(self.freqs, 76.0)
+        res_cruise = zl.road_noise_masking_voicing(self.freqs, rn, ss, cruise_spl_dba=78.0, speed_tag="60-80kmh")
+        self.assertEqual(len(res_cruise["erb_centers_hz"]), 39)
+        self.assertLessEqual(res_cruise["recommended_bass_lift_db"], 5.0)
+        self.assertLess(res_cruise["recommended_fatigue_trim_3k5_db"], 0.0)
+        res_idle = zl.road_noise_masking_voicing(self.freqs, rn - 25.0, ss, cruise_spl_dba=78.0, speed_tag="idle")
+        self.assertEqual(res_idle["status"], "WARN")
+        self.assertTrue(len(res_idle["warnings"]) >= 1)
+
+    def test_upfront_bass_audit_and_offset_xo(self):
+        h_sub = tunelib.crossover_H(self.freqs, "lp", "LR", 24, 65.0)
+        h_mid = tunelib.crossover_H(self.freqs, "hp", "LR", 24, 80.0)
+        sub_db = 20.0 * np.log10(np.maximum(np.abs(h_sub), 1e-12))
+        mid_db = 20.0 * np.log10(np.maximum(np.abs(h_mid), 1e-12))
+        front_db = np.zeros_like(self.freqs)
+        res = zl.upfront_bass_audit(self.freqs, sub_db, mid_db, front_db, front_db)
+        self.assertTrue(res["isolation_pass"])
+        self.assertIsNotNone(res["recommended_offset_xo"])
+        self.assertGreaterEqual(res["recommended_offset_xo"]["mid_hp_hz"], res["recommended_offset_xo"]["sub_lp_hz"])
+
+    def test_vol_up_strain_classifier(self):
+        nom = np.full_like(self.freqs, 78.0)
+        # Simulate +8 dB linear step, -1.6 dB sub excursion, -1.1 dB tweeter thermal comp
+        vup = nom + 8.0
+        vup[(self.freqs >= 30.0) & (self.freqs <= 75.0)] -= 1.6
+        vup[(self.freqs >= 2500.0) & (self.freqs <= 8000.0)] -= 1.1
+        res = zl.vol_up_strain_classify(self.freqs, nom, vup)
+        self.assertIn("SUB_EXCURSION_OR_LIMITER", res["flags"])
+        self.assertIn("TWEETER_THERMAL_COMP", res["flags"])
+
+    def test_stage_height_blauert_audit_respects_hardware_cap(self):
+        fs = np.zeros_like(self.freqs)
+        fs[(self.freqs >= 800.0) & (self.freqs <= 1200.0)] += 3.5
+        tg = np.zeros_like(self.freqs)
+        res = zl.stage_height_blauert_audit(
+            self.freqs, fs, tg, rear_delays_ms=(17.5, 20.5), max_delay_ms=20.0
+        )
+        self.assertIn("STAGE_RECESSION_WARNING", res["flags"])
+        self.assertIn("REAR_DELAY_OVER_HARDWARE_CAP", res["flags"])
+        self.assertFalse(res["rear_stagger"]["within_hardware_cap"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4032,6 +4032,14 @@ def build_parser():
     hi = sub.add_parser('hardware-inspect', help='inventory tune features without writing')
     hi.add_argument('--tune', required=True)
     hi.add_argument('--out')
+    ua = sub.add_parser('umik-audit', help='run zero-loopback UMIK-1 MMM & psychoacoustic audits (read-only)')
+    ua.add_argument('--afpx', help='Helix .afpx preset for EQ health audit')
+    ua.add_argument('--dir', help='folder containing exported REW .txt MMM captures')
+    ua.add_argument('--fc-hz', type=float, default=2000.0, help='target front crossover frequency (Hz)')
+    ua.add_argument('--tweeter-fs-hz', type=float, default=1205.0, help='tweeter Fs (Hz) for HPF safety check')
+    ua.add_argument('--road-noise', help='explicit path to Road Noise.txt capture')
+    ua.add_argument('--cruise-spl-dba', type=float, default=78.0, help='typical cruising music level in dBA')
+    ua.add_argument('--out', help='optional JSON output path')
     rear = sub.add_parser('rear-fill', help='screen differential rear fill')
     rear.add_argument('--front', required=True)
     rear.add_argument('--rear', required=True)
@@ -4651,7 +4659,7 @@ def _dispatch(args):
     elif args.cmd == 'apply':
         print(json.dumps(apply_plan(args.plan), indent=2))
     elif args.cmd in ('analyze', 'propose', 'source-audit', 'imaging', 'junction', 'probe', 'align', 'peak-budget',
-                      'common-eq', 'hardware-inspect', 'rear-fill', 'diagnose-heard', 'binaural', 'lr-phase', 'driver-stress', 'audition', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
+                      'common-eq', 'hardware-inspect', 'umik-audit', 'rear-fill', 'diagnose-heard', 'binaural', 'lr-phase', 'driver-stress', 'audition', 'refine', 'ab-make', 'ab-result', 'mmm-compare', 'lr-match',
                       'verify', 'voice-variants', 'emma-volume', 'noise-check', 'bass-trials', 'voice-match', 'stereo-propose', 'stereo-refine',
                       'capture-plan', 'next', 'finish', 'capture-audit', 'coherence', 'mmm-align', 'stability', 'xo-check',
                       'acoustic-xo', 'bass-optimize',
@@ -4674,7 +4682,9 @@ def _dispatch(args):
         import diagnose_heard
         import rear_fill
         import hardware_inspect
+        import zero_loopback
         report = {'diagnose-heard': diagnose_heard.command, 'hardware-inspect': hardware_inspect.command,
+                  'umik-audit': zero_loopback.command,
                   'rear-fill': rear_fill.command, 'binaural': binaural.command, 'lr-phase': lr_phase.command,
                   'driver-stress': driver_stress.command, 'audition': audition.command,
                   'common-eq': common_eq.command, 'analyze': analyze, 'propose': propose_cmd, 'source-audit': source_audit,

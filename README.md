@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-[Download the skill](helix-rew-tuner.skill) (currently `1.47.0`).
+[Download the skill](helix-rew-tuner.skill) (currently `1.48.0`).
 
 ## How it helps
 
@@ -36,7 +36,8 @@ A car DSP tune is a judgment problem built on top of strict maths. Neither a sta
 - **Tone, EQ & bass/crossover analysis:** Jointly propose and refine PEQ banks (`propose`, `refine`, `stereo-refine`), solve sub and front midbasses together (`bass-optimize`, `mmm-align`), check acoustic crossover roll-offs (`acoustic-xo`), flag ringing and driver stress (`finish`, `driver-stress`), and screen clean-output headroom (`peak-budget`).
 - **Imaging, binaural & rear-fill diagnostics:** Track frequency-dependent phantom centre pull (`imaging`), compare left/right ear sweeps (`binaural`) and L/R phase options (`lr-phase`), and audit differential rear-fill level, peak glare, and delay zones (`rear-fill`).
 - **Real-world voicing (parked SQ vs daily driving):** Separate voicing taste from measurement correction (`voice-variants`, `--allow-peq-shelf-fallback`), estimate ISO 226 level shifts (`listening-level`) and road-noise masking (`road-noise`), build blind level-matched A/B tests (`ab-make`, `ab-result`), preview EQ on WAV clips (`audition`), and follow a science-backed by-ear protocol (`references/by_ear_voicing.md`).
-- **Safe DSP file verification:** Read-only hardware inspection including inherited `Q > 3` boost audits (`hardware-inspect`), strict `plan` → per-edit confirmation → `apply` writes that never alter the source tune or crossovers, and before/after verification on fresh captures (`verify`).
+- **Zero-loopback UMIK-1 MMM & psychoacoustic suite (`umik-audit`):** Recover polarity, residual delay magnitude, and spatial coherence from Normal/Inverted MMM pairs (with energy-conservation and decoherence gates), synthesize advisory asymmetric acoustic-LR24 crossovers for door beaming, screen crossover-band minimum-phase PEQ rotation and block unilateral front L/R all-pass edits (`>35 us`), audit Cam-scale direct-sound ripple/ping-pong/group delay, enforce duplex-theory frequency-segmented L/R matching, compute measured road-noise ERB-masking + ISO 226 daily voicing, audit up-front bass isolation and offset-XO options, classify Klippel Vol-Up strain, and run defensive Blauert stage-height checks.
+- **Safe DSP file verification:** Read-only hardware inspection including inherited `Q > 3` boost audits (`hardware-inspect`), strict `plan` → per-edit confirmation → `apply` writes that never alter the source tune or crossovers (with P SIX DSP MK2 `<IC>` input delay tags properly excluded from `<OC>` delay checks), and before/after verification on fresh captures (`verify`).
 
 ## Moving microphone measurements
 

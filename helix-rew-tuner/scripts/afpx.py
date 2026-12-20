@@ -244,23 +244,41 @@ def infer_role(hp_hz, lp_hz):
     return 'unknown (confirm manually)'
 
 
+def _input_channel_spans(xml):
+    return list(re.finditer(r'<IC\b(?![^>]*/>)[^>]*>.*?</IC>', xml, re.S))
+
+
+def _output_delay_matches(xml):
+    ic_spans = _input_channel_spans(xml)
+    return [
+        m for m in re.finditer(r'<T [^>]*/?>', xml)
+        if not any(ic.start() <= m.start() < ic.end() for ic in ic_spans)
+    ]
+
+
 def delay_tags(xml):
-    return re.findall(r'<T [^>]*/?>', xml)
+    return [m.group(0) for m in _output_delay_matches(xml)]
 
 
 def check_layout(xml, delays=False):
     """Refuse to write into a file whose channel layout is not the verified one:
     one <OC> block per output channel, never nested -- and, for a delay or
-    phase write (delays=True), one <T> delay tag per channel. Channels and
-    delays are found by position, so a file with extra blocks or delay tags --
-    for example one saved with Virtual Channel Processing switched on, whose
-    layout has not been checked -- could put an edit on the wrong channel.
+    phase write (delays=True), one output <T> delay tag per channel (excluding
+    <T> tags inside balanced, non-nested <IC>...</IC> input blocks, which real
+    P SIX DSP MK2 exports include). Channels and delays are found by position,
+    so a file with extra blocks or stray delay tags -- for example one saved
+    with Virtual Channel Processing switched on, whose layout has not been
+    checked -- could put an edit on the wrong channel.
     Reading such a file is still allowed."""
     opens = len(re.findall(r'<OC\b', xml))
     closes = xml.count('</OC>')
     blocks = len(channel_blocks(xml))
+    ic_opens = len(re.findall(r'<IC\b(?![^>]*/>)[^>]*>', xml))
+    ic_closes = xml.count('</IC>')
+    ic_blocks = len(_input_channel_spans(xml))
     tags = len(delay_tags(xml))
-    if not opens == closes == blocks or (delays and tags != blocks):
+    ic_bad = delays and not (ic_opens == ic_closes == ic_blocks)
+    if not opens == closes == blocks or ic_bad or (delays and tags != blocks):
         raise ValueError('refusing to write: this file has %d channel blocks (%d opening tags, %d closing) '
                          'and %d delay tags, where the verified layout has one of each per channel. If '
                          'it was saved with Virtual Channel Processing on, its layout has not been '
@@ -345,7 +363,7 @@ def write_delay_samples(xml, channel_index, samples):
     samples = int(round(samples))
     if samples < 0:
         raise ValueError('delay samples must be non-negative: %d' % samples)
-    matches = list(re.finditer(r'<T [^>]*/?>', xml))
+    matches = _output_delay_matches(xml)
     if channel_index < 0 or channel_index >= len(matches):
         raise ValueError('channel_index %d out of range (%d delay tags found)'
                          % (channel_index, len(matches)))
@@ -395,7 +413,7 @@ def write_phase_rotation(xml, channel_index, degrees):
     steps = degrees / PHASE_STEP_DEG
     if abs(steps - round(steps)) > 1e-9:
         raise ValueError('phase %r deg is off the 5.625 deg grid' % degrees)
-    matches = list(re.finditer(r'<T [^>]*/?>', xml))
+    matches = _output_delay_matches(xml)
     if channel_index < 0 or channel_index >= len(matches):
         raise ValueError('channel_index %d out of range (%d delay tags found)'
                          % (channel_index, len(matches)))
@@ -446,6 +464,8 @@ def verify_phase_write(old_xml, new_xml, channel_index, expected_degrees):
                 nb = nb.replace(new_raw[i], '', 1)
             if ob != nb:
                 errors.append('ch%d: <OC> block content changed unexpectedly' % i)
+    if [m.group(0) for m in _input_channel_spans(old_xml)] != [m.group(0) for m in _input_channel_spans(new_xml)]:
+        errors.append('input channel (<IC>) blocks changed unexpectedly')
     return {'pass': not errors, 'errors': errors}
 
 
@@ -516,6 +536,8 @@ def verify_delay_write(old_xml, new_xml, channel_index, expected_samples):
             if ob_cmp != nb_cmp:
                 errors.append('ch%d: <OC> block content changed unexpectedly '
                               '(only the delay tag should differ)' % i)
+    if [m.group(0) for m in _input_channel_spans(old_xml)] != [m.group(0) for m in _input_channel_spans(new_xml)]:
+        errors.append('input channel (<IC>) blocks changed unexpectedly')
     return {'pass': not errors, 'errors': errors}
 
 
@@ -1122,6 +1144,18 @@ def _selftest():
     vn2 = verify_delay_write(nested_xml, nested_corrupted, 1, 182)
     assert not vn2['pass'], 'must still catch a filter-gain edit inside the same nested OC block'
     print('afpx selftest: nested-delay-tag collateral-edit detection OK')
+
+    ic_xml = ('<ATF>'
+              '<OC ON="0" CINV="0"><Fil T="1"/><T PM="1" P="0" T="10"/></OC>'
+              '<OC ON="1" CINV="0"><Fil T="1"/><T PM="4" P="0" T="20"/></OC>'
+              '<IC IN="0"><Fil T="17" F="1000" G="0" Q="4.3"/><T T="0"/></IC>'
+              '<IC IN="1"><Fil T="17" F="1000" G="0" Q="4.3"/><T T="0"/></IC>'
+              '</ATF>')
+    check_layout(ic_xml, delays=True)
+    ic_new = write_delay_samples(ic_xml, 1, 96)
+    vi = verify_delay_write(ic_xml, ic_new, 1, 96)
+    assert vi['pass'], 'IC input delay tags must be ignored for OC delay write: %r' % vi['errors']
+    print('afpx selftest: <IC> input delay tags excluded + preserved OK')
 
     # ---- output trim -------------------------------------------------------
     # NOTE ch1 deliberately has NO <Vol> tag, and ch2 does -- this reproduces

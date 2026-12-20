@@ -284,9 +284,13 @@ dict/sorted-tuple), not byte-wise. `afpx.roundtrip_lint` and
 ## Writing safely
 
 0. Every writer starts with `afpx.check_layout(xml)`: one `<OC>` block per output
-   channel, never nested, and -- for delay and phase writes -- one `<T>` delay tag
-   per channel, because channels and delays are found by position. Anything else (for example a file saved
-   with Virtual Channel Processing, not verified yet) is refused, not guessed.
+   channel, never nested, and -- for delay and phase writes -- one output `<T>`
+   delay tag per `<OC>` channel (ignoring `<T>` tags inside balanced, non-nested
+   `<IC>...</IC>` input-channel blocks found on real P SIX DSP MK2 exports, which
+   `verify_delay_write` / `verify_phase_write` confirm remain byte-identical).
+   Any stray `<T>` tag outside `<OC>`/`<IC>`, or unbalanced/nested blocks (for
+   example a file saved with Virtual Channel Processing, not verified yet), is
+   refused, not guessed.
 1. Convert a free slot (`T="1"`) to a PEQ by setting `T="17"` and its `F/Q/G`
    (keep `dF`, give a unique `FN`), or use `tunelib` writers for shelf/APF.
 2. Validate every PEQ with `tunelib.validate_peq_band(F, Q, G)`.

@@ -2,6 +2,21 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.48.0
+
+- Added `helix-rew-tuner/scripts/zero_loopback.py` and the read-only `pipeline.py umik-audit` command implementing nine zero-loopback UMIK-1 MMM & psychoacoustic upgrades:
+  1. `polarity_flip_phase_audit`: energy-conservation gate (`CAPTURE_MISMATCH`), spatial decoherence gate (`DECOHERENT_SWEEP`), discrete polarity, residual delay magnitude with `sign_known` guard, and Wehmeyer front delay-lock guidance.
+  2. `acoustic_xo_synthesize`: SNR-gated (`+12 dB`, `+18 dB` cap) door-beaming de-embedding with parametric 2nd-order minimum-phase roll-off fit and advisory Helix-native asymmetric midbass LPF recommendations (tweeter `>= 1.8x Fs` + breakup guards).
+  3. `xo_peq_phase_screen` & `allpass_lateralization_guard`: crossover-band minimum-phase PEQ co-screen with sign-uncertain minimax check, plus Moller et al. (JAES 2007) `35 us` unilateral front L/R all-pass ban and mono-subwoofer `Q=0.5-0.707` guard.
+  4. `eq_health_audit` & `bucklein_asymmetric_loss`: 400-point Cam-scale direct-sound ripple (`TV_Cam`, `PV_3Cam`), opposite-sign ping-pong ban (`>350 Hz`), frequency-banded Q caps, midrange PEQ group-delay ceiling (`<= 0.60 ms`), cumulative dig warning (`>24 dB`), and Buecklein peak-weighted loss (exempting `<250 Hz` and smooth voicing shelves).
+  5. `duplex_lr_audit`: four-band duplex-theory L/R matching schedule plus detection of asymmetric narrowband PEQs (`Q > 0.8`) above `4.5 kHz`.
+  6. `road_noise_masking_voicing`: 39-band 1-Cam ERB masking, Raemoe & Vaelimaeki two-slope spreading with spectral-flatness tonality offset, full 29-band ISO 226:2003 equal-loudness delta, `200 Hz` anti-mud taper, `450 Hz` LP gate, `+5.0 dB` cap, and `3.5 kHz` fatigue trim.
+  7. `upfront_bass_audit`: boot-sub HF isolation gate (`>= 120 Hz`), `45-110 Hz` node-free corridor, offset-XO LR24 search (`<1 cycle` group delay), and `80-160` vs `160-280 Hz` punch/mud check.
+  8. `vol_up_strain_classify`: Klippel-grounded 5-band Vol-Up classifier (`SUB_EXCURSION_OR_LIMITER`, `KLIPPEL_THERMAL_QTS_SHIFT`, `TWEETER_THERMAL_COMP`, `CLIPPING_HARMONIC_SPILLOVER`).
+  9. `stage_height_blauert_audit`: defensive Blauert front/back check, door-pull height check, and hardware-capped rear stagger check.
+- Fixed `afpx.py` (`delay_tags`, `check_layout(delays=True)`, `write_delay_samples`, `write_phase_rotation`, `verify_delay_write`, `verify_phase_write`) to exclude `<T>` delay tags inside balanced, non-nested `<IC>...</IC>` input-channel blocks (present on real Helix P SIX DSP MK2 exports) while verifying `<IC>` blocks remain byte-identical and continuing to refuse stray `<T>` tags or unbalanced/nested layouts.
+- Added `tests/test_zero_loopback148.py`.
+
 ## 1.47.0
 
 - Added guarded `crossover_freq` edit support for Helix `.afpx` files (`afpx.write_crossover_freq`, `afpx.verify_crossover_freq_write`, `afpx.roundtrip_lint_crossover_freq`, `afpx.write_with_verified_crossovers`, and `pipeline.py apply`).
