@@ -105,11 +105,38 @@ leaving `2–8 kHz` exposed above a much quieter noise floor.
   `90–110 Hz` (`Q ~0.65`) applied **identically to both sub and front
   midbass** (keeping the acoustic crossover anchored on the dash). Step up to
   `+2.5–3.5 dB` only if your specific tires/roads still sound thin.
-- **Fatigue shelf:** leave treble flat on the first drive. If 30–45 minutes at
-  highway volume still feels forward or tiring (after checking overall SPL and
-  amp headroom), add `-1.0 to -1.5 dB` high shelf at `2.5–3.5 kHz` (`Q ~0.65`).
+- **Fatigue shelf (scooped-target check):** leave treble flat on the first drive.
+  If 30–45 minutes at highway volume still feels forward or tiring (after
+  checking overall SPL and amp headroom), add `-1.0 to -1.5 dB` high shelf at
+  `2.5–3.5 kHz` (`Q ~0.65`) — **unless** your house curve already scoops
+  `2.5–3.5 kHz` by `>= 5 dB` below `400 Hz` (such as ResoNix 2026). On an
+  already-scooped curve, extra attenuation at `2.5–3.5 kHz` can veil vocals in
+  `600–2500 Hz` tyre noise while leaving a `6 kHz` sibilance crest untouched;
+  prefer trimming any measured `5.5–6.5 kHz` crest (`e.g. 6200 Hz, Q2.0, -1.0 dB`)
+  or bypassing the `3.5 kHz` cut if highway vocals sound recessed.
+- **Uncorrelated RTA vs real mono bass:** uncorrelated stereo pink noise (`r=0`)
+  under-reports mono-mixed bass (`<120 Hz`) by `~2.5–3.0 dB` and drives
+  differential rear fill `1.6–8.2 dB` hotter than typical stereo music
+  (`r=0.3–0.85`). Expect to dial a physical subwoofer knob back `2–3 dB` by ear
+  on bass-heavy recordings with the engine idling.
 - **Highway ambience:** optionally raise rear fill `+1.0 to +1.5 dB` so road
   noise does not erase stage depth.
+
+## 5-track ear-based verification protocol (engine idling, ~72–82 dB)
+
+1. **Correlated Mono Pink Noise (`-10 dB`):** phantom-centre ribbon locked tight
+   on the dash; differential rear doors silent. Lower warmth leaning left/right
+   points to residual `180–250 Hz` ILD asymmetry.
+2. **Chris Jones — *"No Sanctuary Here"*:** deep baritone chest (`120–250 Hz`)
+   dead-centre and natural — neither hollow nor nasal (`630–850 Hz`).
+3. **Eagles — *"Hotel California"* (Hell Freezes Over, live):** kick thump stops
+   cleanly without `45–50 Hz` boom overhang and snaps on the front dash; crowd
+   applause wraps without pulling centre guitars rearward.
+4. **Rebecca Pidgeon — *"Spanish Harlem"*:** plucked upright bass walk stays
+   even note-to-note across `70–100 Hz`; vocal intimacy stays open without
+   `5–7 kHz` sibilant zing.
+5. **Nils Lofgren — *"Keith Don't Go"* (Acoustic Live):** steel-string plucks
+   stay pinpoint-centred with zero tweeter glare or strain at `~82–85 dBC`.
 
 ## Folklore to skip
 

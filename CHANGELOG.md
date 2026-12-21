@@ -2,6 +2,14 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.48.3
+
+- Fixed `zero_loopback.eq_health_audit` midrange group-delay classification: split `max_mid_gd_ms` into causal negative cut GD (`max_neg_mid_gd_ms`, zero pre-ringing, cancels minimum-phase acoustic resonance GD) vs positive boost GD (`max_pos_mid_gd_ms`), gating `FAIL_MID_GROUP_DELAY` on positive PEQ GD `> 1.60 ms` instead of misapplying non-causal `0.60 ms` pre-ringing limits to causal minimum-phase cuts.
+- Added optional `apfs` reporting to `eq_health_audit` (`apf_max_pos_gd_ms`, `apf_max_lf_delay_us`, advisory `INFO_LEGACY_APF_EXCESS_PHASE`) and wired `ch.get('all_passes')` in `pipeline.py umik-audit`, explicitly warning never to disable legacy high-Q all-pass filters blindly without timed coherent `L+R` sweeps.
+- Added `zero_loopback.uncorrelated_noise_bias_note` (wired into `umik-audit` as `uncorrelated_noise_bias`) quantifying the `+2.5–3.0 dB` mono-bass shift below `120 Hz` and `-1.6 to -8.2 dB` stereo-music differential rear-fill drop relative to uncorrelated pink noise.
+- Updated `references/by_ear_voicing.md` with the scooped-target daily-road treble check (`2.5–3.5 kHz` vs `5.5–6.5 kHz`), uncorrelated-vs-mono bass level guidance, and a 5-track ear-based verification protocol.
+- Updated `references/core_workflow.md` with multi-pass per-edit ablation (`1/3-oct` / ERB sensitivity + multi-session directional consensus), the minimal 3–7 capture verification re-measure checklist, and legacy APF protection guidance.
+
 ## 1.48.2
 
 - Fixed `zero_loopback.clean_slate_peq_rehab` de-embedding and SNR gating: `umik-audit --rehab` now de-embeds PEQs and shelves only (`_channel_eq_only_H`) instead of inverting active crossovers/output trims, and the `>= 12 dB` SNR gate uses the raw measured SPL (`measured_db`) rather than the de-embedded curve.

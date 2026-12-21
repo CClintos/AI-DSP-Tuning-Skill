@@ -772,3 +772,21 @@ unrelated sessions separate. Optional tests are for unresolved questions.
 For changes that should improve sound directly, use the correction paths and
 release criteria in `references/audible_tuning.md`: consistent baseline references,
 joint stereo, measured output limits, bass trials and actual-system voicing matches.
+
+**Multi-pass ablation, minimal re-measure, and legacy APF rules (v1.48.3):**
+- **Never bundle unmeasured edits without per-edit ablation** across every valid pass
+  plus `1/3-oct` / ERB sensitivity. Require multi-session directional `L−R` consensus
+  before adding narrow `<250 Hz` centring cuts, and reject `Q6→Q8` tightenings that
+  lose on `1/3-oct` smoothing for `<0.01 dB` ERB gain.
+- **Minimal verification re-measure (3–7 captures, locked volume):** to confirm a
+  retune without re-shooting 18 captures, take `Front L Normal`, `Front R Normal`,
+  and `System Sum` on uncorrelated stereo pink noise (~2 mins). Add 3–4 optional
+  **correlated mono** (`L+R`) pink-noise captures (`Front Mids Mono`, `Subwoofer Mono`,
+  `Front Mids + Sub Mono Normal`, and optional `Sub Inverted`) before changing
+  sub-to-midbass crossover corners or evaluating `<120 Hz` mono handoff.
+- **Causal PEQ cuts vs legacy high-Q all-pass filters:** causal minimum-phase PEQ
+  cuts produce negative electrical group delay with zero pre-ringing (do not soften
+  cuts clearing large raw cabin peaks just to lower `|GD|`). Conversely, never
+  disable a legacy unilateral 2nd-order all-pass filter from electrical GD alone
+  without timed coherent `L+R` sweeps — it may be cancelling a `~180°` cabin
+  reflection wrap across the driver head zone.

@@ -598,10 +598,12 @@ def bucklein_asymmetric_loss(err_db, freqs=None, peak_weight=1.8):
     return float(np.mean(w * (e ** 2)))
 
 
-def eq_health_audit(peqs, fs=96000.0, shelves=None):
+def eq_health_audit(peqs, fs=96000.0, shelves=None, apfs=None):
     """Audit a PEQ chain for over-EQ artifacts: Cam-scale direct-sound ripple,
-    opposite-sign ping-pong pairs, frequency-banded Q limits, midrange group
-    delay ceiling (<=0.60 ms), and cumulative filter dig (>24 dB).
+    opposite-sign ping-pong pairs, frequency-banded Q limits, causal positive
+    midrange group delay (<=1.60 ms; negative GD from causal minimum-phase cuts
+    produces zero pre-ringing and is reported separately), cumulative filter dig
+    (>24 dB above 250 Hz), and optional advisory excess-phase APF reporting.
 
     Smooth broadband voicing shelves are passed via `shelves` and intentionally
     exempted from ripple and cumulative-dig budgets.
@@ -626,10 +628,43 @@ def eq_health_audit(peqs, fs=96000.0, shelves=None):
         seg = mag_db[i:i + win]
         pv_3cam = max(pv_3cam, float(np.max(seg) - np.min(seg)))
 
-    # Midrange group delay ceiling (500-4000 Hz)
+    # Midrange PEQ group delay (500-4000 Hz): separate positive (boost/post-ringing)
+    # from negative (causal minimum-phase cuts: zero pre-ringing, cancels modal GD).
     f_gd = np.geomspace(500.0, 4000.0, 400)
     gd_ms = _peq_group_delay_ms(f_gd, active, fs=fs)
     max_mid_gd_ms = float(np.max(np.abs(gd_ms))) if len(gd_ms) else 0.0
+    max_pos_mid_gd_ms = float(np.max(np.maximum(gd_ms, 0.0))) if len(gd_ms) else 0.0
+    max_neg_mid_gd_ms = float(np.max(np.maximum(-gd_ms, 0.0))) if len(gd_ms) else 0.0
+
+    # Optional advisory excess-phase all-pass summary (never auto-fails legacy APFs)
+    apf_max_pos_gd_ms = 0.0
+    apf_max_lf_delay_us = 0.0
+    apf_advisories = []
+    for ap in (apfs or []):
+        if len(ap) < 2:
+            continue
+        kind, f0 = str(ap[0]).lower(), float(ap[1])
+        q0 = float(ap[2]) if len(ap) > 2 and ap[2] is not None else 0.707
+        if f0 <= 0.0:
+            continue
+        if '2' in kind:
+            # 2nd-order APF: peak GD ~ 2*Q / (pi * f0), LF phase delay = 2 / (2*pi*f0*Q)
+            pk_gd = (2.0 * q0 / (math.pi * f0)) * 1000.0
+            lf_us = (2.0 / (2.0 * math.pi * f0 * max(q0, 1e-6))) * 1e6
+            apf_max_pos_gd_ms = max(apf_max_pos_gd_ms, pk_gd)
+            apf_max_lf_delay_us = max(apf_max_lf_delay_us, lf_us)
+            if pk_gd > 1.60 or lf_us > 35.0:
+                apf_advisories.append({
+                    'kind': kind,
+                    'f_hz': round(f0, 1),
+                    'q': round(q0, 2),
+                    'peak_gd_ms': round(pk_gd, 2),
+                    'lf_delay_us': round(lf_us, 1),
+                    'note': 'Verify coherent L+R phase with timed sweeps before changing or disabling; legacy high-Q APFs often cancel a 180-deg cabin reflection wrap.',
+                })
+        else:
+            pk_gd = (1.0 / (math.pi * f0)) * 1000.0
+            apf_max_pos_gd_ms = max(apf_max_pos_gd_ms, pk_gd)
 
     # Opposite-sign ping-pong pairs (>350 Hz, <0.55 oct, both |g| >= 2.0 dB)
     sorted_peqs = sorted(active, key=lambda x: x[0])
@@ -669,7 +704,7 @@ def eq_health_audit(peqs, fs=96000.0, shelves=None):
         flags.append('FAIL_PV_3CAM')
     elif pv_3cam > 4.0:
         flags.append('WARN_PV_3CAM')
-    if max_mid_gd_ms > 0.60:
+    if max_pos_mid_gd_ms > 1.60:
         flags.append('FAIL_MID_GROUP_DELAY')
     if ping_pong:
         flags.append('PING_PONG_PAIRS')
@@ -677,8 +712,10 @@ def eq_health_audit(peqs, fs=96000.0, shelves=None):
         flags.append('WARN_CUMULATIVE_DIG')
     if q_violations:
         flags.append('Q_LIMIT_VIOLATIONS')
+    if apf_advisories:
+        flags.append('INFO_LEGACY_APF_EXCESS_PHASE')
 
-    status = 'FAIL' if any(fl.startswith('FAIL_') or fl == 'PING_PONG_PAIRS' for fl in flags) else ('WARN' if flags else 'OK')
+    status = 'FAIL' if any(fl.startswith('FAIL_') or fl == 'PING_PONG_PAIRS' for fl in flags) else ('WARN' if any(fl.startswith('WARN_') or fl == 'Q_LIMIT_VIOLATIONS' for fl in flags) else 'OK')
     return {
         'status': status,
         'active_peq_count': len(active),
@@ -686,6 +723,11 @@ def eq_health_audit(peqs, fs=96000.0, shelves=None):
         'tv_cam_db_per_cam': round(tv_cam, 3),
         'pv_3cam_db': round(pv_3cam, 2),
         'max_mid_gd_ms': round(max_mid_gd_ms, 3),
+        'max_pos_mid_gd_ms': round(max_pos_mid_gd_ms, 3),
+        'max_neg_mid_gd_ms': round(max_neg_mid_gd_ms, 3),
+        'apf_max_pos_gd_ms': round(apf_max_pos_gd_ms, 2),
+        'apf_max_lf_delay_us': round(apf_max_lf_delay_us, 1),
+        'apf_advisories': apf_advisories,
         'cumulative_dig_db': round(cum_dig_above_250_db, 2),
         'cumulative_dig_above_250_db': round(cum_dig_above_250_db, 2),
         'cumulative_dig_total_db': round(cum_dig_total_db, 2),
@@ -1381,6 +1423,24 @@ def rear_fill_audit(
     }
 
 
+def uncorrelated_noise_bias_note(rear_vs_front_db=None):
+    """Quantify systematic biases of uncorrelated stereo pink noise (r = 0)
+    relative to correlated mono bass and typical stereo music (r = 0.3..0.85)."""
+    note = {
+        'mono_bass_rise_below_120hz_db': [2.5, 3.0],
+        'rear_fill_drop_stereo_music_db': [-1.6, -8.2],
+        'guidance': [
+            'Real mono-mixed bass (<120 Hz) sums ~2.5-3.0 dB hotter than uncorrelated stereo pink noise (set physical sub knob by ear with engine idling, and trim narrow ~90 Hz midbass crests).',
+            'Differential rear fill (L-R) drops 1.6-8.2 dB on typical stereo music (r=0.3-0.85) and drops out completely on dead-centre mono vocals (r->1).',
+            'Verify phantom-centre lock with correlated mono pink noise by ear; add 3-4 correlated mono bass captures (<120 Hz) before changing sub-to-midbass crossover corners.',
+        ],
+    }
+    if rear_vs_front_db is not None:
+        rv = float(rear_vs_front_db)
+        note['estimated_music_rear_vs_front_db'] = [round(rv - 8.24, 1), round(rv - 1.55, 1)]
+    return note
+
+
 # ---------------------------------------------------------------------------
 # CLI entrypoint wired into pipeline.py `umik-audit`
 # ---------------------------------------------------------------------------
@@ -1491,7 +1551,7 @@ def command(args):
     dsp_rate = float(getattr(args, 'dsp_rate', 96000.0) or 96000.0)
     fc_hz = float(getattr(args, 'fc_hz', 2000.0))
     tw_fs_hz = float(getattr(args, 'tweeter_fs_hz', 1205.0))
-    report = {'version': '1.48.2', 'dsp_rate_hz': dsp_rate, 'sections': {}}
+    report = {'version': '1.48.3', 'dsp_rate_hz': dsp_rate, 'sections': {}}
     grid = np.geomspace(20.0, 20000.0, 600)
     target_db, target_used = _load_default_target(grid, getattr(args, 'target', None))
     if target_used:
@@ -1514,7 +1574,7 @@ def command(args):
         for ch in chs:
             if ch.get('inferred_role') in ('tweeter', 'midbass/mid', 'midrange', 'sub'):
                 eq_health[f"ch{ch['index']}_{ch['inferred_role']}"] = eq_health_audit(
-                    ch.get('peqs'), fs=dsp_rate, shelves=ch.get('shelves')
+                    ch.get('peqs'), fs=dsp_rate, shelves=ch.get('shelves'), apfs=ch.get('all_passes')
                 )
         report['sections']['eq_health'] = eq_health
     else:
@@ -1654,11 +1714,18 @@ def command(args):
             )
 
         # 8. Differential rear-fill audit (level, glare, L/R balance, delays)
+        rear_vs_front_db = None
         if front is not None and rl_tr is not None and rr_tr is not None:
-            report['sections']['rear_fill'] = rear_fill_audit(
+            rf_res = rear_fill_audit(
                 grid, rl_tr, rr_tr, front,
                 rear_delays_ms=rear_ms, front_mid_delays_ms=front_mid_ms,
             )
+            report['sections']['rear_fill'] = rf_res
+            rear_vs_front_db = rf_res.get('rear_vs_front_400_1500_db')
+
+        report['sections']['uncorrelated_noise_bias'] = uncorrelated_noise_bias_note(
+            rear_vs_front_db=rear_vs_front_db
+        )
 
         # 9. Optional clean-slate psychoacoustic PEQ rehab proposals (PEQ-only de-embed)
         if getattr(args, 'rehab', False) and chs:

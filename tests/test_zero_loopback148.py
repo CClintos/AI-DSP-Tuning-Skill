@@ -299,7 +299,8 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], "1.48.2")
+            self.assertEqual(data["version"], "1.48.3")
+            self.assertIn("uncorrelated_noise_bias", data["sections"])
             for key in ("vol_up_strain", "road_noise_voicing", "duplex_lr", "polarity_flip_phase", "upfront_bass", "stage_height"):
                 self.assertIn(key, data["sections"], proc.stdout + proc.stderr)
             self.assertIn("Sub_Mids", data["sections"]["polarity_flip_phase"])
@@ -421,6 +422,29 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
         self.assertEqual(r_clean["beaming_model"]["fb_hz"], r_noisy["beaming_model"]["fb_hz"])
         self.assertEqual(r_clean["beaming_model"]["qb"], r_noisy["beaming_model"]["qb"])
         self.assertIn("beam_off_db", r_clean["beaming_model"])
+
+    def test_eq_health_separates_causal_cut_gd_from_boost_gd_and_reports_apfs(self):
+        # Deep causal minimum-phase cut produces negative GD (zero pre-ringing) and must NOT fail GD
+        cut = [(632.0, 4.4, -12.75)]
+        r_cut = zl.eq_health_audit(cut, apfs=[("allpass2", 402.8, 8.0)])
+        self.assertGreater(r_cut["max_neg_mid_gd_ms"], 2.0)
+        self.assertLess(r_cut["max_pos_mid_gd_ms"], 0.6)
+        self.assertNotIn("FAIL_MID_GROUP_DELAY", r_cut["flags"])
+        self.assertIn("INFO_LEGACY_APF_EXCESS_PHASE", r_cut["flags"])
+        self.assertGreater(r_cut["apf_max_pos_gd_ms"], 10.0)
+        self.assertGreater(r_cut["apf_max_lf_delay_us"], 90.0)
+
+        # Positive boost of similar depth creates large positive GD and MUST fail
+        boost = [(632.0, 4.4, +10.0)]
+        r_boost = zl.eq_health_audit(boost)
+        self.assertGreater(r_boost["max_pos_mid_gd_ms"], 1.60)
+        self.assertIn("FAIL_MID_GROUP_DELAY", r_boost["flags"])
+
+    def test_uncorrelated_noise_bias_note(self):
+        note = zl.uncorrelated_noise_bias_note(rear_vs_front_db=-11.66)
+        self.assertEqual(note["mono_bass_rise_below_120hz_db"], [2.5, 3.0])
+        self.assertAlmostEqual(note["estimated_music_rear_vs_front_db"][0], -19.9, places=1)
+        self.assertAlmostEqual(note["estimated_music_rear_vs_front_db"][1], -13.2, places=1)
 
 
 if __name__ == "__main__":
