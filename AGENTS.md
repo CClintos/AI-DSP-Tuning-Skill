@@ -773,6 +773,28 @@ For changes that should improve sound directly, use the correction paths and
 release criteria in `references/audible_tuning.md`: consistent baseline references,
 joint stereo, measured output limits, bass trials and actual-system voicing matches.
 
+**Session evidence before an EQ decision (v1.49.0):** `umik-audit` now checks the
+captures as well as the tune. Read these parts of its report first:
+- `solo_levels`: each solo against its own tweeter + mid capture. `CORRECTED` means the
+  volume moved during the session and the shift was removed for the report only. On
+  `HOLD`, re-measure the named solo and use no L/R, phase or share result built on it.
+  On `NOT_CHECKED`, tell the user that L/R results assume the volume never moved.
+- `captures.not_used` and `captures.warnings`: name every skipped capture to the user.
+  A check that did not run is unknown, not a pass.
+- `tone_scores`: uncorrelated noise and mono programme side by side. Quote both. For the
+  mono score add `System Sum Mono.txt` (correlated noise, same volume) or
+  `--mono-ref MONO UNCORRELATED AFPX` from an earlier session. When its source says
+  ROUGH, use it for direction only. A mono-only bass excess is not by itself a reason to cut.
+- `candidates` (`--candidate AFPX`, repeatable): predicted scores against the `--afpx` tune.
+  When the folder has no solos, borrow them with `--solos DIR AFPX`. Tunes that differ
+  in timing, polarity, all-pass or crossover are not scored.
+- `lr_consensus` and `lr_edit` (`--lr-session DIR AFPX`, repeatable): do not propose a
+  left/right-only edit unless its region reads `SUPPORTED`. That needs the error on every
+  one of at least two dates, taken from the REW headers. Passes from one evening are one
+  date. A repeatable gap may still be a physical dip: never boost the quiet side.
+- Sub timing: follow `polarity_flip_phase.Sub_Mids.action` as written. Never quote the
+  fitted `residual_delay_ms` as a setting. A delay and a polarity flip are one trial.
+
 **Multi-pass ablation, minimal re-measure, and legacy APF rules (v1.48.3):**
 - **Never bundle unmeasured edits without per-edit ablation** across every valid pass
   plus `1/3-oct` / ERB sensitivity. Require multi-session directional `L−R` consensus

@@ -2,6 +2,14 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.49.0
+
+- Fixed unsafe subwoofer advice in `umik-audit`. It could suggest a delay near half a cycle while the crossover phase was already acceptable, and it left out the polarity flip its own fit relied on. Rebuilt from timed sweeps, the case that exposed this lost 4 to 15 dB at 63-90 Hz with the suggested +6.62 ms. The command now recommends no change inside the 60 degree corridor, asks for timed sweeps when delay and polarity cannot be separated, and always states both together. A plainly reversed sub is no longer reported as acceptable.
+- Added `solo_levels`: finds a volume change between solo and combined captures from the bands where one driver dominates, corrects it for the report only, and holds when the solo differs in shape. On a real session a 5.6 dB change had been reported as a 5.7 dB left/right error at 250-2500 Hz; it is now 2.1 dB.
+- Capture names: `Front L Tweeter + Mid Tweeter Inverted` and `System Sum Louder` are recognised. A loose match can no longer take an inverted, louder, mono or combined capture for the plain one. The report lists every capture it did not use.
+- Added `tone_scores` for uncorrelated noise and mono programme (`--mono-sum`, `--mono-ref`), and `--candidate` / `--solos` to compare tunes on both.
+- Added `lr_consensus` and a verdict for each left/right-only region of a candidate (`--lr-session`). Evidence must repeat on at least two dates read from the REW headers.
+
 ## 1.48.3
 
 - Fixed `zero_loopback.eq_health_audit` midrange group-delay classification: split `max_mid_gd_ms` into causal negative cut GD (`max_neg_mid_gd_ms`, zero pre-ringing, cancels minimum-phase acoustic resonance GD) vs positive boost GD (`max_pos_mid_gd_ms`), gating `FAIL_MID_GROUP_DELAY` on positive PEQ GD `> 1.60 ms` instead of misapplying non-causal `0.60 ms` pre-ringing limits to causal minimum-phase cuts.

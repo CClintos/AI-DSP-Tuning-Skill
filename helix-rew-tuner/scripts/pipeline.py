@@ -4041,6 +4041,15 @@ def build_parser():
     ua.add_argument('--cruise-spl-dba', type=float, default=78.0, help='typical cruising music level in dBA')
     ua.add_argument('--target', help='optional target curve .txt (defaults to bundled in-car target)')
     ua.add_argument('--dsp-rate', type=float, default=96000.0, help='DSP sample rate in Hz (default 96000)')
+    ua.add_argument('--mono-sum', help='System Sum of the same session played with correlated (mono) noise')
+    ua.add_argument('--mono-ref', nargs=3, metavar=('MONO', 'UNCORRELATED', 'AFPX'),
+                    help='an earlier mono and uncorrelated System Sum pair and the tune loaded then')
+    ua.add_argument('--solos', nargs=2, metavar=('DIR', 'AFPX'),
+                    help='session to take driver solos from, and its tune, when --dir has none')
+    ua.add_argument('--candidate', action='append', metavar='AFPX',
+                    help='tune to score against --afpx: noise tone, mono tone and L/R evidence (repeatable)')
+    ua.add_argument('--lr-session', nargs=2, action='append', metavar=('DIR', 'AFPX'),
+                    help='captures from another date and the tune loaded then, as L/R evidence (repeatable)')
     ua.add_argument('--rehab', action='store_true', help='propose clean-slate health-checked PEQ banks')
     ua.add_argument('--out', help='optional JSON output path')
     rear = sub.add_parser('rear-fill', help='screen differential rear fill')

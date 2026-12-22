@@ -22,11 +22,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
 
 import numpy as np
 
 import afpx
+import session_checks
 import tunelib
 
 # Full 29-band ISO 226:2003 Table 1 (Section 4.1) anchor parameters
@@ -244,28 +246,44 @@ def polarity_flip_phase_audit(
     rmse_opp = best_by_dt.get(opp_dt, (rmse_best, pol_best, gamma_best))[0]
     sign_known = bool((rmse_opp - rmse_best) > 0.03)
 
-    rho_at_fc = float(np.interp(fc, f, rho_all))
+    # Power-average +-1/6 octave: one noisy bin must not decide the corridor
+    near = (f >= fc / 2.0 ** (1.0 / 6.0)) & (f <= fc * 2.0 ** (1.0 / 6.0))
+    rho_at_fc = float(np.interp(fc, f, rho_all)) if not np.any(near) else float(np.clip(
+        np.mean((pnorm - pinv)[near]) / max(float(np.mean(denom_cross[near])), 1e-30), -1.1, 1.1))
     norm_rho_fc = float(np.clip(rho_at_fc / max(gamma_best, 0.25), -1.0, 1.0))
     phase_mag_deg_fc = float(np.rad2deg(np.arccos(norm_rho_fc)))
     within_60 = phase_mag_deg_fc <= 60.0
 
     is_front = fc >= 300.0
     dt_ms = dt_best * 1000.0
-    sub_delay_candidate = (not is_front) and (abs(dt_ms) > 1.5)
+    # Half a cycle of delay plus a polarity flip looks like no delay near fc, so a
+    # magnitude-only fit cannot separate the two.
+    half_cycle_ms = 500.0 / fc
+    ambiguous_half_cycle = (abs(dt_ms) > 0.6 * half_cycle_ms) or (
+        pol_best == -1 and abs(dt_ms) > 0.4 * half_cycle_ms)
+    sub_trials = []
     if is_front:
         action = (
             'Keep FL/FR physical delays locked (never shift one front side to fix crossover phase). '
             'Fix phase with polarity, asymmetric acoustic XO, or crossover-band PEQ placement.'
         )
-    elif sub_delay_candidate and not sign_known:
+    elif within_60:
+        action = 'Phase at the crossover is inside the 60 deg corridor: no delay or polarity change.'
+    elif ambiguous_half_cycle:
         action = (
-            f'Delay sign ambiguous (|{abs(dt_ms):.2f} ms|). Test +{abs(dt_ms):.2f} ms on mono subwoofer; '
-            f'if summation worsens, try -{abs(dt_ms):.2f} ms on sub (or add +{abs(dt_ms):.2f} ms uniformly to fronts).'
+            'Phase at the crossover is outside the 60 deg corridor, but this fit cannot separate a polarity flip '
+            'from about half a cycle of delay. Do not change the sub from this result: take timed sweeps of the '
+            'sub and front mids and use `bass-trials`.'
         )
-    elif sub_delay_candidate:
-        action = f'Candidate mono subwoofer delay adjustment: {dt_ms:+.2f} ms (verify with polarity-flip re-measure).'
     else:
-        action = 'Phase corridor acceptable; no delay change needed.'
+        flip = pol_best == -1
+        delays = (dt_ms,) if sign_known else (abs(dt_ms), -abs(dt_ms))
+        if abs(dt_ms) < 0.25:
+            delays = (0.0,)
+        sub_trials = [{'sub_delay_change_ms': round(d, 2), 'flip_sub_polarity': flip} for d in delays]
+        action = 'Sub trials, one at a time, each re-measured before it is kept: ' + '; '.join(
+            f"{t['sub_delay_change_ms']:+.2f} ms with sub polarity {'flipped' if flip else 'unchanged'}"
+            for t in sub_trials) + '.'
 
     out = {
         'status': 'OK',
@@ -284,6 +302,8 @@ def polarity_flip_phase_audit(
         'within_60_deg_corridor': within_60,
         'front_delay_locked': is_front,
         'uncorrelated_sub_mode': bool(uncorrelated_sub_mode),
+        'ambiguous_half_cycle': bool(ambiguous_half_cycle),
+        'sub_trials': sub_trials,
         'action': action,
     }
     if not is_front and uncorrelated_sub_mode:
@@ -1444,21 +1464,51 @@ def uncorrelated_noise_bias_note(rear_vs_front_db=None):
 # ---------------------------------------------------------------------------
 # CLI entrypoint wired into pipeline.py `umik-audit`
 # ---------------------------------------------------------------------------
-def _find_trace(folder, candidates):
+_INVERTED = re.compile(r'\binv(?:erted)?\b')
+_LOUDER = re.compile(r'\blouder\b|\bvol(?:ume)?\s*up\b|\+\s*\d+\s*db\b')
+_MONO = re.compile(r'\b(?:mono|correlated)\b')
+
+
+def _qualifiers(name):
+    """What a capture name says beyond which speakers played. A loose name match
+    must agree on these, or an inverted or louder capture passes for the plain one."""
+    n = name.lower().replace('_', ' ')
+    return (bool(_INVERTED.search(n)), bool(_LOUDER.search(n)),
+            bool(_MONO.search(n.replace('uncorrelated', ''))), '+' in re.sub(r'\+\s*\d+\s*db', '', n))
+
+
+def _find_trace(folder, candidates, used=None):
     if not folder or not os.path.isdir(folder):
         return None
-    files = os.listdir(folder)
-    low = {fn.lower(): os.path.join(folder, fn) for fn in files if fn.lower().endswith('.txt')}
+    low = {fn.lower(): os.path.join(folder, fn) for fn in sorted(os.listdir(folder)) if fn.lower().endswith('.txt')}
+
+    def take(path):
+        if used is not None:
+            used.add(os.path.basename(path))
+        return path
+
     for cand in candidates:
-        cl = cand.lower()
-        if cl in low:
-            return low[cl]
+        if cand.lower() in low:
+            return take(low[cand.lower()])
     for cand in candidates:
         cl = cand.lower().replace('.txt', '')
         for fn_l, path in low.items():
-            if cl in fn_l:
-                return path
+            if re.search(r'(?<![a-z0-9])' + re.escape(cl) + r'(?![a-z0-9])', fn_l) and _qualifiers(fn_l) == _qualifiers(cl):
+                return take(path)
     return None
+
+
+def _pair_names(side):
+    """(normal, tweeter-inverted) spellings of one side's tweeter + mid capture."""
+    out = ([], [])
+    for s in ({'L': 'Left', 'R': 'Right'}[side], side):
+        for mid in ('Midbass', 'Mid'):
+            base = f'Front {s} Tweeter + {mid}'
+            out[0].extend([f'{base} Normal.txt', f'{base}.txt'])
+            out[1].extend([f'{base} (Tweeter Inverted).txt', f'{base} Tweeter Inverted.txt', f'{base} Inverted.txt'])
+        out[0].append(f'Front {s} (Tw + Mid) Normal.txt')
+        out[1].append(f'Front {s} (Tw + Mid) Tw Inverted.txt')
+    return out
 
 
 def _channel_eq_only_H(freqs, ch_info, fs=96000.0):
@@ -1535,6 +1585,83 @@ def _channel_complex_H(freqs, ch_info, lvl_db, fs=96000.0):
     return H
 
 
+def f_grid():
+    """The log grid every capture is interpolated to."""
+    return np.geomspace(20.0, 20000.0, 600)
+
+
+def _role_power(solos, ambient_db=None):
+    """Per-driver power with the noise floor removed, for power-share predictions."""
+    amb = 0.0 if ambient_db is None else _db_to_power(ambient_db)
+    return {k: np.maximum(_db_to_power(v) - amb, 1e-30) for k, v in solos.items() if v is not None}
+
+
+def _tune_mag2(grid, path, fs):
+    """({role: |H|^2 of EQ, trim and crossover}, {role: channel}) for one tune."""
+    xml = afpx.decode(path)
+    chs = afpx.channels(xml)
+    lvls = afpx.read_output_levels(xml)
+    roles = _resolve_channel_roles(chs)
+    chan = {r: chs[i] for r, i in roles.items() if i is not None and i < len(chs)}
+    mag = {r: np.abs(_channel_complex_H(grid, chs[roles[r]], lvls.get(roles[r], {}).get('db', 0.0), fs=fs)) ** 2
+           for r in chan}
+    return mag, chan
+
+
+def _non_eq_differences(chan_a, chan_b):
+    """Changes a power-share model cannot score: timing, polarity, all-pass, crossover."""
+    keys = ('hp_hz', 'lp_hz', 'hp_slope_db_oct', 'lp_slope_db_oct', 'delay_samples', 'polarity', 'phase_deg', 'all_passes')
+    diff = [f'{r}: {k}' for r in chan_a for k in keys if chan_a[r].get(k) != chan_b.get(r, {}).get(k)]
+    return diff + [f'{r}: missing' for r in set(chan_a) ^ set(chan_b)]
+
+
+def _retune_db(power, mag_from, mag_to, members):
+    """Predicted level change (dB) of the members' power sum between two tunes.
+    Drivers add as powers, so junction phase is not modelled."""
+    if any(m not in power or m not in mag_from or m not in mag_to for m in members):
+        return None
+    ratio = {m: np.clip(mag_to[m] / np.maximum(mag_from[m], 1e-20), 1e-3, 1e3) for m in members}
+    num = sum(power[m] * ratio[m] for m in members)
+    return 10.0 * np.log10(np.maximum(num, 1e-30) / np.maximum(sum(power[m] for m in members), 1e-30))
+
+
+_SOLO_NAMES = {
+    'fl_tw': ['Front Left Tweeter.txt', 'Front L Tweeter.txt'],
+    'fr_tw': ['Front Right Tweeter.txt', 'Front R Tweeter.txt'],
+    'fl_mid': ['Front Left Midbass.txt', 'Front L Mid.txt'],
+    'fr_mid': ['Front Right Midbass.txt', 'Front R Mid.txt'],
+}
+_ALL_ROLES = ('fl_tw', 'fr_tw', 'fl_mid', 'fr_mid', 'rl', 'rr', 'sub')
+_SIDES = (('L', ('fl_tw', 'fl_mid')), ('R', ('fr_tw', 'fr_mid')))
+
+
+def _half_names(side):
+    """Spellings of one side's whole front half (tweeter and mid together)."""
+    return _pair_names(side)[0] + [f"Front {'Left' if side == 'L' else 'Right'} Normal.txt", f'Front {side} Normal.txt']
+
+
+_MORE_SOLO_NAMES = {
+    'rl': ['Rear Left.txt', 'Rear L Mid.txt', 'Rear L.txt'],
+    'rr': ['Rear Right.txt', 'Rear R Mid.txt', 'Rear R.txt'],
+    'sub': ['Subwoofer.txt', 'Sub.txt'],
+}
+
+
+def _folder_power(folder, load):
+    """Level-checked driver powers from another session's folder. A driver whose
+    solo disagrees with its pair in shape is left out."""
+    got = {k: load(_find_trace(folder, n)) for k, n in {**_SOLO_NAMES, **_MORE_SOLO_NAMES}.items()}
+    amb = load(_find_trace(folder, ['Ambient.txt']))
+    for side, (tw, mid) in _SIDES:
+        norm, inv = (load(_find_trace(folder, n)) for n in _pair_names(side))
+        if norm is None or got[tw] is None or got[mid] is None:
+            continue
+        for key, res in zip((tw, mid), session_checks.solo_level_offsets(
+                f_grid(), got[tw], got[mid], norm, inv, ambient_db=amb)):
+            got[key] = None if res['status'] == 'UNEXPLAINED_MISMATCH' else got[key] + res['apply_db']
+    return _role_power(got, amb)
+
+
 def _load_default_target(grid, target_path=None):
     if target_path and os.path.isfile(target_path):
         tf, tdb = _load_rew_txt(target_path)
@@ -1546,13 +1673,139 @@ def _load_default_target(grid, target_path=None):
     return np.zeros_like(grid), None
 
 
+def _mono_ref_source(grid, ref_tune, tune, fs):
+    """How far a mono/uncorrelated difference measured on another tune can be trusted."""
+    base = 'transferred from an earlier mono/uncorrelated pair'
+    if not tune:
+        return base + '; ROUGH: give --afpx so the two tunes can be compared'
+    mag_a, chan_a = _tune_mag2(grid, ref_tune, fs)
+    mag_b, chan_b = _tune_mag2(grid, tune, fs)
+    changed = _non_eq_differences(chan_a, chan_b)
+    if all(k in m for m in (mag_a, mag_b) for k in ('rl', 'rr', 'fl_mid', 'fr_mid')):
+        # Differential rear fill vanishes on mono, so its level is part of the difference
+        b = (grid >= 400.0) & (grid <= 1500.0)
+
+        def rear_level(m):
+            return 10.0 * math.log10(float(np.mean((m['rl'] + m['rr'])[b]) / np.mean((m['fl_mid'] + m['fr_mid'])[b])))
+        step = rear_level(mag_b) - rear_level(mag_a)
+        if abs(step) >= 1.5:
+            changed.append(f'rear fill level: {step:+.1f} dB')
+    if changed:
+        return base + '; ROUGH, use for direction only, because the tune has changed since: ' + ', '.join(changed)
+    return base + '; tunes match in timing, all-pass, crossover and rear level'
+
+
+def _session_evidence(args, grid, target_db, fs, load, find, sys_sum, amb, solos, hold):
+    """Mono/uncorrelated tone scores, candidate tunes and L/R consensus across dates."""
+    out = {}
+    delta, source = None, None
+    mono_ref = getattr(args, 'mono_ref', None)
+    mono_path = getattr(args, 'mono_sum', None) or find(
+        ['System Sum Mono.txt', 'System Sum Correlated.txt', 'Correlated System Sum.txt'])
+    if mono_path and sys_sum is not None:
+        delta, source = session_checks.mono_delta(grid, load(mono_path), sys_sum), 'same session'
+    elif mono_ref:
+        delta = session_checks.mono_delta(grid, load(mono_ref[0]), load(mono_ref[1]))
+        source = _mono_ref_source(grid, mono_ref[2], getattr(args, 'afpx', None), fs)
+    if sys_sum is not None:
+        tone = {'mono_delta_source': source, 'current': session_checks.tone_scores(grid, sys_sum, target_db, delta)}
+        if delta is None:
+            tone['note'] = ('No mono capture: this scores uncorrelated noise only. Bass and lead vocals are mostly mono; '
+                            'add System Sum Mono.txt (correlated noise, same volume) or --mono-ref.')
+        else:
+            tone['mono_minus_uncorrelated_db'] = {
+                f'{hz:g}': round(float(np.interp(hz, grid, delta)), 1)
+                for hz in (40, 63, 80, 100, 125, 160, 250, 500, 1000, 2000, 4000)}
+            tone['note'] = ('Report both scores. A bass excess that appears only in the mono score is not a reason to cut '
+                            'by itself: a target measured with uncorrelated noise already contains it. Do not EQ a mono '
+                            'dip above 300 Hz without ear-position sweeps.')
+        out['tone_scores'] = tone
+
+    ref = getattr(args, 'afpx', None)
+    if not ref:
+        return out
+    mag_ref, chan_ref = _tune_mag2(grid, ref, fs)
+    power = _role_power(solos, amb)
+    borrowed = getattr(args, 'solos', None)
+    if borrowed and not hold and any(m in chan_ref and m not in power for m in _ALL_ROLES):
+        if not os.path.isdir(borrowed[0]):
+            raise ValueError(f'--solos folder not found: {borrowed[0]}')
+        mag_b, _chan = _tune_mag2(grid, borrowed[1], fs)
+        power = {m: p * mag_ref[m] / np.maximum(mag_b[m], 1e-20)
+                 for m, p in _folder_power(borrowed[0], load).items() if m in mag_ref and m in mag_b}
+        out['driver_shares'] = 'borrowed from the --solos session and moved to the --afpx tune (predicted)'
+
+    sessions, notes = [], []
+
+    def add(label, path, pair, own, mag_own):
+        halves = []
+        for (_side, members), arr in zip(_SIDES, pair):
+            if arr is None and all(m in own for m in members):
+                arr = 10.0 * np.log10(sum(own[m] for m in members))
+            change = _retune_db(own, mag_own, mag_ref, members)
+            if arr is None or change is None:
+                notes.append(f'{label}: skipped, left and right halves or their solos are missing')
+                return
+            halves.append(arr + change)
+        date = session_checks.capture_date(path) if path else None
+        if not date:
+            notes.append(f'{label}: no REW date in the file header, so it does not count as a separate date')
+        sessions.append({'date': date, 'left_db': halves[0], 'right_db': halves[1]})
+
+    if not hold:
+        half_paths = [find(_half_names(side)) for side, _m in _SIDES]
+        add('this session', half_paths[0] or find(_SOLO_NAMES['fl_mid']), [load(p) for p in half_paths], power, mag_ref)
+    for d, tune in getattr(args, 'lr_session', None) or []:
+        if not os.path.isdir(d):
+            raise ValueError(f'--lr-session folder not found: {d}')
+        mag_s, _chan = _tune_mag2(grid, tune, fs)
+        paths = [_find_trace(d, _half_names(side)) for side, _m in _SIDES]
+        pair = [load(p) for p in paths]
+        own = _folder_power(d, load)
+        if not all(m in own for _side, ms in _SIDES for m in ms):
+            # driver shares from the solos in use, moved to that session's tune
+            own = {m: power[m] * mag_s[m] / np.maximum(mag_ref[m], 1e-20)
+                   for _side, ms in _SIDES for m in ms if m in power and m in mag_s and m in mag_ref}
+        add(os.path.basename(os.path.normpath(d)), paths[0] or _find_trace(d, _SOLO_NAMES['fl_mid']), pair, own, mag_s)
+    lr = session_checks.lr_consensus(grid, sessions)
+    if notes:
+        lr['notes'] = notes
+    out['lr_consensus'] = lr
+
+    members = [m for m in _ALL_ROLES if m in chan_ref]
+    cands = {}
+    for path in getattr(args, 'candidate', None) or []:
+        mag_c, chan_c = _tune_mag2(grid, path, fs)
+        diff = _non_eq_differences(chan_ref, chan_c)
+        if diff:
+            cands[os.path.basename(path)] = {
+                'status': 'NOT_SCORED',
+                'reason': 'differs in timing, polarity, all-pass or crossover, which needs phase data',
+                'differences': diff}
+            continue
+        row = {'status': 'PREDICTED'}
+        change = None if hold else _retune_db(power, mag_ref, mag_c, members)
+        if change is None or sys_sum is None:
+            row['tone_note'] = ('Tone not scored: needs System Sum and consistent solos for every driver '
+                                '(this folder, or --solos from another session).')
+        else:
+            row['tone'] = session_checks.tone_scores(grid, sys_sum + change, target_db, delta)
+        side = [_retune_db(power, mag_ref, mag_c, m) for _s, m in _SIDES]
+        if not hold and all(x is not None for x in side):
+            row['lr_edit'] = session_checks.lr_edit_verdict(grid, sessions, side[0], side[1])
+        cands[os.path.basename(path)] = row
+    if cands:
+        out['candidates'] = cands
+    return out
+
+
 def command(args):
     """Run all available zero-loopback UMIK-1 audits on a capture folder and/or AFPX."""
     dsp_rate = float(getattr(args, 'dsp_rate', 96000.0) or 96000.0)
     fc_hz = float(getattr(args, 'fc_hz', 2000.0))
     tw_fs_hz = float(getattr(args, 'tweeter_fs_hz', 1205.0))
-    report = {'version': '1.48.3', 'dsp_rate_hz': dsp_rate, 'sections': {}}
-    grid = np.geomspace(20.0, 20000.0, 600)
+    report = {'version': '1.49.0', 'dsp_rate_hz': dsp_rate, 'sections': {}}
+    grid = f_grid()
     target_db, target_used = _load_default_target(grid, getattr(args, 'target', None))
     if target_used:
         report['target_file'] = target_used
@@ -1581,8 +1834,13 @@ def command(args):
         roles = _resolve_channel_roles([])
 
     folder = getattr(args, 'dir', None)
+    used = set()
+
+    def find(names):
+        return _find_trace(folder, names, used)
+
     if folder:
-        amb_path = _find_trace(folder, ['Ambient.txt'])
+        amb_path = find(['Ambient.txt'])
         if not amb_path:
             # Check sibling correlated System Sum folder commonly used in Golf7 library layout
             parent = os.path.dirname(os.path.normpath(folder))
@@ -1592,18 +1850,61 @@ def command(args):
                     amb_path = sp
                     break
         amb = load_interp(amb_path)
-        fl_tw = load_interp(_find_trace(folder, ['Front Left Tweeter.txt', 'Front L Tweeter.txt']))
-        fr_tw = load_interp(_find_trace(folder, ['Front Right Tweeter.txt', 'Front R Tweeter.txt']))
-        fl_mid = load_interp(_find_trace(folder, ['Front Left Midbass.txt', 'Front L Mid.txt']))
-        fr_mid = load_interp(_find_trace(folder, ['Front Right Midbass.txt', 'Front R Mid.txt']))
-        mids_mono = load_interp(_find_trace(folder, ['Front Midbass Mono.txt', 'Front Mids.txt']))
-        front = load_interp(_find_trace(folder, ['Front Stage.txt', 'Front Tweeters + Mids.txt']))
-        sys_sum = load_interp(_find_trace(folder, ['System Sum.txt']))
-        sys_up = load_interp(_find_trace(folder, ['System Sum Volume Up.txt', 'System Sum Vol Up.txt']))
-        road = load_interp(getattr(args, 'road_noise', None) or _find_trace(folder, ['Road Noise.txt']))
-        sub = load_interp(_find_trace(folder, ['Subwoofer.txt', 'Sub.txt']))
-        rl_tr = load_interp(_find_trace(folder, ['Rear Left.txt', 'Rear L Mid.txt', 'Rear L.txt']))
-        rr_tr = load_interp(_find_trace(folder, ['Rear Right.txt', 'Rear R Mid.txt', 'Rear R.txt']))
+        fl_tw = load_interp(find(['Front Left Tweeter.txt', 'Front L Tweeter.txt']))
+        fr_tw = load_interp(find(['Front Right Tweeter.txt', 'Front R Tweeter.txt']))
+        fl_mid = load_interp(find(['Front Left Midbass.txt', 'Front L Mid.txt']))
+        fr_mid = load_interp(find(['Front Right Midbass.txt', 'Front R Mid.txt']))
+        mids_mono = load_interp(find(['Front Midbass Mono.txt', 'Front Mids.txt']))
+        front = load_interp(find(['Front Stage.txt', 'Front Tweeters + Mids.txt']))
+        sys_sum = load_interp(find(['System Sum.txt']))
+        sys_up = load_interp(find(['System Sum Volume Up.txt', 'System Sum Vol Up.txt', 'System Sum Louder.txt']))
+        road = load_interp(getattr(args, 'road_noise', None) or find(['Road Noise.txt']))
+        sub = load_interp(find(['Subwoofer.txt', 'Sub.txt']))
+        rl_tr = load_interp(find(['Rear Left.txt', 'Rear L Mid.txt', 'Rear L.txt']))
+        rr_tr = load_interp(find(['Rear Right.txt', 'Rear R Mid.txt', 'Rear R.txt']))
+
+        # Pair captures: they carry the phase evidence and anchor the solo levels
+        fl_n, fl_i = (load_interp(find(n)) for n in _pair_names('L'))
+        fr_n, fr_i = (load_interp(find(n)) for n in _pair_names('R'))
+        sm_n = load_interp(find(['Front Midbass + Subwoofer Normal.txt', 'Front Mids + Sub Normal.txt']))
+        sm_i = load_interp(find(['Front Midbass + Subwoofer (Subwoofer Inverted).txt', 'Front Midbass + Subwoofer Subwoofer Inverted.txt', 'Front Mids + Sub (Sub Inverted).txt']))
+        # As captured: signal-to-noise gates and shape-only fits must not see a corrected level
+        raw = {'fl_tw': fl_tw, 'fr_tw': fr_tw, 'fl_mid': fl_mid, 'fr_mid': fr_mid, 'sub': sub}
+
+        # 0. Was the volume changed between the solos and the combined captures?
+        level = {}
+        solos = dict(raw)
+        for tw_k, mid_k, n_arr, i_arr in (('fl_tw', 'fl_mid', fl_n, fl_i), ('fr_tw', 'fr_mid', fr_n, fr_i)):
+            if n_arr is None or solos[tw_k] is None or solos[mid_k] is None:
+                continue
+            for key, res in zip((tw_k, mid_k), session_checks.solo_level_offsets(
+                    grid, solos[tw_k], solos[mid_k], n_arr, i_arr, ambient_db=amb)):
+                level[key] = res
+                solos[key] = solos[key] + res['apply_db']
+        if sm_n is not None and sub is not None and solos['fl_mid'] is not None and solos['fr_mid'] is not None:
+            both = 10.0 * np.log10(_db_to_power(solos['fl_mid']) + _db_to_power(solos['fr_mid']))
+            level['sub'] = session_checks.solo_level_offsets(grid, sub, both, sm_n, sm_i, ambient_db=amb)[0]
+            solos['sub'] = sub + level['sub']['apply_db']
+        shifted = sorted(k for k, r in level.items() if r['status'] == 'LEVEL_SHIFT')
+        odd = sorted(k for k, r in level.items() if r['status'] == 'UNEXPLAINED_MISMATCH')
+        solo_levels = {
+            'status': 'HOLD' if odd else ('CORRECTED' if shifted else ('OK' if level else 'NOT_CHECKED')),
+            'solos': level,
+            'corrected': shifted,
+            'advice': (
+                'Re-measure ' + ', '.join(odd) + ': the solo differs from its pair capture in shape, not just level. '
+                'Do not use L/R, phase or share results built on it.' if odd else
+                'Volume changed during the session. ' + ', '.join(shifted) + ' were shifted to match the pair captures '
+                'for this report only; the files are untouched.' if shifted else
+                'Solo and pair levels agree.' if level else
+                'No pair capture to check the solo levels against, so L/R results assume the volume never moved.'),
+        }
+        if front is not None and fl_n is not None and fr_n is not None:
+            fm = (grid >= 300.0) & (grid <= 5000.0)
+            halves = 10.0 * np.log10(sum(_db_to_power(v) for v in (fl_n, fr_n)))
+            solo_levels['front_stage_minus_pairs_db'] = round(float(np.median((front - halves)[fm])), 2)
+        report['sections']['solo_levels'] = solo_levels
+        fl_tw, fr_tw, fl_mid, fr_mid, sub = (solos[k] for k in ('fl_tw', 'fr_tw', 'fl_mid', 'fr_mid', 'sub'))
 
         # 1. Vol-Up Klippel strain classifier
         if sys_sum is not None and sys_up is not None:
@@ -1630,7 +1931,7 @@ def command(args):
         # 4. De-embedded acoustic-target asymmetric XO synthesis (FL & FR Mid)
         axo = {}
         if chs and amb is not None:
-            for side, role_key, mid_arr in (('FL', 'fl_mid', fl_mid), ('FR', 'fr_mid', fr_mid)):
+            for side, role_key, mid_arr in (('FL', 'fl_mid', raw['fl_mid']), ('FR', 'fr_mid', raw['fr_mid'])):
                 ci = roles[role_key]
                 if ci is not None and ci < len(chs) and mid_arr is not None:
                     h_cur = _channel_complex_H(grid, chs[ci], lvls.get(ci, {}).get('db', 0.0), fs=dsp_rate)
@@ -1652,21 +1953,15 @@ def command(args):
 
         pairs = {}
         dphi_mp_map = {}
-        fl_n = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass Normal.txt', 'Front L (Tw + Mid) Normal.txt', 'Front L Tweeter + Mid.txt']))
-        fl_i = load_interp(_find_trace(folder, ['Front Left Tweeter + Midbass (Tweeter Inverted).txt', 'Front Left Tweeter + Midbass Tweeter Inverted.txt', 'Front L (Tw + Mid) Tw Inverted.txt']))
         if fl_tw is not None and fl_mid is not None and fl_n is not None and fl_i is not None:
             dphi_fl = _side_delta_phi_mp('FL', 'fl_tw', 'fl_mid')
             dphi_mp_map['FL'] = dphi_fl
             pairs['FL'] = polarity_flip_phase_audit(grid, fl_tw, fl_mid, fl_n, fl_i, fc_hz=fc_hz, delta_phi_mp_rad=dphi_fl)
-        fr_n = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass Normal.txt', 'Front R (Tw + Mid) Normal.txt', 'Front R Tweeter + Mid.txt']))
-        fr_i = load_interp(_find_trace(folder, ['Front Right Tweeter + Midbass (Tweeter Inverted).txt', 'Front Right Tweeter + Midbass Tweeter Inverted.txt', 'Front R (Tw + Mid) Tw Inverted.txt']))
         if fr_tw is not None and fr_mid is not None and fr_n is not None and fr_i is not None:
             dphi_fr = _side_delta_phi_mp('FR', 'fr_tw', 'fr_mid')
             dphi_mp_map['FR'] = dphi_fr
             pairs['FR'] = polarity_flip_phase_audit(grid, fr_tw, fr_mid, fr_n, fr_i, fc_hz=fc_hz, delta_phi_mp_rad=dphi_fr)
 
-        sm_n = load_interp(_find_trace(folder, ['Front Midbass + Subwoofer Normal.txt', 'Front Mids + Sub Normal.txt']))
-        sm_i = load_interp(_find_trace(folder, ['Front Midbass + Subwoofer (Subwoofer Inverted).txt', 'Front Midbass + Subwoofer Subwoofer Inverted.txt', 'Front Mids + Sub (Sub Inverted).txt']))
         mids_for_sub = mids_mono if mids_mono is not None else (
             10.0 * np.log10(_db_to_power(fl_mid) + _db_to_power(fr_mid))
             if (fl_mid is not None and fr_mid is not None) else None
@@ -1727,15 +2022,20 @@ def command(args):
             rear_vs_front_db=rear_vs_front_db
         )
 
+        # Tone for uncorrelated noise and for mono programme, then candidate tunes and L/R evidence
+        report['sections'].update(_session_evidence(
+            args, grid, target_db, dsp_rate, load_interp, find, sys_sum, amb,
+            dict(solos, rl=rl_tr, rr=rr_tr), bool(odd)))
+
         # 9. Optional clean-slate psychoacoustic PEQ rehab proposals (PEQ-only de-embed)
         if getattr(args, 'rehab', False) and chs:
             rehab = {}
             rehab_specs = [
-                (roles['fl_tw'], fl_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
-                (roles['fr_tw'], fr_tw, 'tweeter', (fc_hz, 16000.0), 6, 1.5),
-                (roles['fl_mid'], fl_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
-                (roles['fr_mid'], fr_mid, 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
-                (roles['sub'], sub, 'sub', (28.0, 75.0), 5, 2.0),
+                (roles['fl_tw'], raw['fl_tw'], 'tweeter', (fc_hz, 16000.0), 6, 1.5),
+                (roles['fr_tw'], raw['fr_tw'], 'tweeter', (fc_hz, 16000.0), 6, 1.5),
+                (roles['fl_mid'], raw['fl_mid'], 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
+                (roles['fr_mid'], raw['fr_mid'], 'midbass/mid', (95.0, 0.90 * fc_hz), 7, 2.5),
+                (roles['sub'], raw['sub'], 'sub', (28.0, 75.0), 5, 2.0),
             ]
             rehab_by_ci = {}
             for ci, arr, role, pb, mb, mbst in rehab_specs:
@@ -1792,6 +2092,17 @@ def command(args):
                     )
                 if xo_screen:
                     report['sections']['rehab_xo_phase_screen'] = xo_screen
+
+        # Never drop a capture silently
+        unused = sorted(fn for fn in os.listdir(folder) if fn.lower().endswith('.txt') and fn not in used)
+        report['captures'] = {'used': sorted(used), 'not_used': unused}
+        notes = [f'{side} {what}: not run, no tweeter-inverted capture was recognised'
+                 for side, n_arr, i_arr, what in (('FL', fl_n, fl_i, 'phase check'), ('FR', fr_n, fr_i, 'phase check'))
+                 if n_arr is not None and i_arr is None]
+        if unused:
+            notes.append('Some captures were not recognised by name: check captures.not_used.')
+        if notes:
+            report['captures']['warnings'] = notes
 
     return report
 
