@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-[Download the skill](helix-rew-tuner.skill) (currently `1.49.0`).
+[Download the skill](helix-rew-tuner.skill) (currently `1.49.0`). Older versions and release notes are on the [releases page](https://github.com/CClintos/AI-DSP-Tuning-Skill/releases).
 
 ## How it helps
 
@@ -46,6 +46,20 @@ If you tune with the moving mic method (MMM), you can use your REW RTA measureme
 
 MMM shows the averaged frequency response. Timed sweeps are still needed for phase and delay analysis.
 
+## New in v1.49
+
+- **Safer subwoofer timing advice.** The skill recommends no change when the sub and midbass already line up at the crossover. When moving-mic captures cannot separate a delay from a polarity flip, it asks for timed sweeps instead of guessing.
+- **Catches a volume change mid-session.** Speaker-alone captures are checked against the combined captures. A changed playback level is corrected in the report, so it no longer looks like a left/right fault.
+- **No silent skips.** The report lists every capture it did not use, and more file names are recognised.
+- **Scores mono music too.** Bass and lead vocals are mostly mono, so candidate tunes can be compared on both uncorrelated noise and mono programme. The mono score needs one extra mono capture.
+- **Left/right edits must repeat.** A side-specific EQ change is only marked as supported when the same error shows up on at least two separate dates.
+
+## New in v1.48
+
+- **Tuning checks without a loopback.** `umik-audit` works from a set of USB-mic captures. It checks polarity, EQ health, left/right matching, rear fill, bass isolation and signs of strain at higher volume. It is read-only.
+- **Clean-slate EQ proposals.** `umik-audit --rehab` suggests a leaner EQ bank for channels that have collected too many filters.
+- **Helix delay fix.** Delay writes now handle the input-channel blocks found in real P SIX DSP MK2 files.
+
 ## New in v1.47
 
 - **Guarded crossover corner-frequency writes (`crossover_freq`).** Already-engaged, non-bypassed Helix `.afpx` crossovers can now update their corner frequency (`F`) through `pipeline.py apply` with explicit per-edit confirmation while keeping slope (`G`), type (`T`), `Q`, `FilBy`, and `<OC>` header indices (`HPi`/`LPi`) byte-identical and enforcing high-pass driver-`Fs` protection. Ordinary `filter_slot` writes, `roundtrip_lint`, and `write_preserving_crossovers` remain unchanged and fail closed.
@@ -86,7 +100,7 @@ You can also download [helix-rew-tuner.skill](helix-rew-tuner.skill) for Claude.
 - A target curve, if you have one. A default is included.
 - What you listen to, what you like about the sound and what you want to improve.
 
-For MMM, mention which files are left, right and both playing, whether they are separate repeat passes, and whether the tune or measurement settings changed between them. The assistant can then judge which captures can be compared.
+For MMM, mention which files are left, right and both playing, whether they are separate repeat passes, whether the noise was stereo or mono, and whether the tune or measurement settings changed between them. The assistant can then judge which captures can be compared.
 
 The more relevant detail you can share, the more context the AI has when interpreting measurements and comparing tuning options. You don't need to know everything to get started. The assistant can help identify useful missing information or plan a measurement session.
 
@@ -96,7 +110,7 @@ Helix and Audiotec Fischer `.afpx` files are supported. The format has been veri
 
 DSP PC-Tool 6 `.pct6` files without passwords and Alpine `.jssh` presets have beta support. For other DSPs, the assistant can analyse REW measurements and suggest settings for manual entry. See the [format references](helix-rew-tuner/references/) for details.
 
-The skill creates a separate output file, asks for confirmation of individual edits and does not write crossover changes. Keep your original tune and remeasure after applying changes.
+The skill creates a separate output file and asks for confirmation of individual edits. It can move the corner frequency of an existing Helix `.afpx` crossover when you confirm that edit, but never its type or slope. Keep your original tune and remeasure after applying changes.
 
 [How it works](docs/how-it-works.md) · [Changelog](CHANGELOG.md) · [Developer documentation](docs/development.md)
 
