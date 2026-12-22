@@ -761,6 +761,41 @@ For changes that should improve sound directly, use the correction paths and
 release criteria in `references/audible_tuning.md`: consistent baseline references,
 joint stereo, measured output limits, bass trials and actual-system voicing matches.
 
+**Zero-loopback sub phase-sign proof, frozen-anchor scoring & mono-checked voicing (v1.50.0):**
+- **Check the true acoustic sub crossover (`acoustic_fc_hz`), not just the electrical corner:**
+  cabin midbass gain often shifts equal magnitude (`Sub_Mono ≈ Mids_Mono`) 5–10 Hz below
+  the electrical LR24 corner (for example `72 Hz` on an `80 Hz` electrical split).
+  `umik-audit` now recognises correlated mono sub/midbass captures (`Subwoofer Mono`,
+  `Front Midbass Mono`, `Front Midbass + Sub Mono`, and `... Subwoofer Inverted`),
+  evaluates the `±60°` phase corridor at `acoustic_fc_hz`, and always emits
+  `sub_phase_check` even on 3-capture verification runs without fresh solos.
+- **Resolve sub phase sign without a loopback via one reversible phase step:** a single
+  magnitude-only Normal/Inverted pair cannot distinguish `+φ` from `-φ` (`cos` is even).
+  When a sub crossover phase pocket appears, apply ONE phase-only step (such as moving a
+  sub 1st-order all-pass `T=19`, which adds phase lead with `0 dB` direct magnitude
+  change, or one small delay step), re-capture just 3 correlated mono traces
+  (`Front Midbass + Sub Mono`, `Subwoofer Inverted`, `System Sum Mono`, plus optional
+  stereo `System Sum`) at locked volume, and run `umik-audit --phase-before <prior-dir>`.
+  `PASS_SIGN_CONFIRMED` proves the phase direction directly from zero-loopback captures;
+  `FAIL_WRONG_DIRECTION` means revert immediately. Never bundle EQ into that phase pass.
+- **Shared L+R sub feeds couple into stereo too:** never claim a sub all-pass or delay
+  move leaves stereo uncorrelated summation unchanged — each side's midbass shares its
+  channel feed with the summed sub, so fixing a crossover phase pocket lifts stereo at
+  `acoustic_fc_hz` as well as mono.
+- **Freeze the `300–3000 Hz` anchor when comparing candidates:** `umik-audit --candidate`
+  now holds the baseline tune's `300–3000 Hz` median offset fixed (`tone_anchor_mode:
+  frozen_baseline`) and reports `mono_shape_30_100_db` / `mono_shape_55_110_db`. Never
+  judge midrange cuts on a re-anchored median that makes surrounding bands look
+  artificially flatter.
+- **Verify sub-mode cuts on in-cabin decay, and check daily-road boosts against mono:**
+  a causal minimum-phase cut cancelling a real `<100 Hz` cabin mode reduces total
+  in-cabin group delay even though electrical-only PEQ GD deepens, but stop once the
+  measured peak is tamed across passes (avoid chasing single-pass variance). Always
+  screen Daily-Road boosts against `System Sum Mono` (`+2.5–4.0 dB` hotter than
+  uncorrelated stereo), and use RMS-matched 5-minute Stereo Uncorrelated and Correlated
+  Mono WAVs (exported from REW with **No smoothing**) to avoid mid-average looping and
+  mixed smoothing across passes.
+
 **Session evidence before an EQ decision (v1.49.0):** `umik-audit` now checks the
 captures as well as the tune. Read these parts of its report first:
 - `solo_levels`: each solo against its own tweeter + mid capture. `CORRECTED` means the

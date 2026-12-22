@@ -133,22 +133,39 @@ def _third(f, y_db):
     return _db((c[b] - c[a]) / np.maximum(b - a, 1))
 
 
-def tone_scores(freqs, system_db, target_db, delta_mono_db=None):
+def tone_scores(freqs, system_db, target_db, delta_mono_db=None, anchor_offset_db=None):
     """RMS target error per band for uncorrelated noise and, with a mono delta,
-    for mono programme. Each score is anchored at 300 Hz-3 kHz."""
+    for mono programme. When anchor_offset_db is supplied, that fixed 300 Hz-3 kHz
+    offset is held constant (preventing median re-anchoring from flattering cuts)."""
     f = np.asarray(freqs, dtype=float)
+    t_sm = np.asarray(tunelib.power_smooth_db(f, target_db, lens='resolution'))
 
-    def score(y):
-        e = np.asarray(tunelib.power_smooth_db(f, y, lens='resolution')) - np.asarray(
-            tunelib.power_smooth_db(f, target_db, lens='resolution'))
-        e = e - float(np.median(e[_band(f, ANCHOR_HZ)]))
+    def score(y, fixed_off=None, include_mono_shape=False):
+        e = np.asarray(tunelib.power_smooth_db(f, y, lens='resolution')) - t_sm
+        off = float(np.median(e[_band(f, ANCHOR_HZ)])) if fixed_off is None else float(fixed_off)
+        e = e - off
         rep = {k: round(_rms(e[_band(f, b)]), 2) for k, b in SCORE_BANDS.items()}
         rep['bass_mean_error_db'] = round(float(np.mean(e[_band(f, (30.0, 120.0))])), 2)
+        rep['anchor_offset_db'] = round(off, 3)
+        if include_mono_shape:
+            m30 = float(np.median(e[_band(f, (30.0, 100.0))]))
+            rep['mono_bass_median_30_100_db'] = round(m30, 2)
+            rep['mono_shape_30_100_db'] = round(_rms(e[_band(f, (30.0, 100.0))] - m30), 2)
+            rep['mono_shape_55_110_db'] = round(_rms(e[_band(f, (55.0, 110.0))] - m30), 2)
         return rep
 
-    out = {'uncorrelated_noise': score(np.asarray(system_db, dtype=float))}
-    out['mono_programme'] = (None if delta_mono_db is None else
-                             score(np.asarray(system_db, dtype=float) + np.asarray(delta_mono_db, dtype=float)))
+    uncorr = score(np.asarray(system_db, dtype=float), fixed_off=anchor_offset_db)
+    out = {'uncorrelated_noise': uncorr}
+    if delta_mono_db is None:
+        out['mono_programme'] = None
+    else:
+        # Hold the uncorrelated stereo anchor on mono programme so the real mono
+        # bass shift is preserved (delta_mono_db is already anchored at 300-3k Hz).
+        out['mono_programme'] = score(
+            np.asarray(system_db, dtype=float) + np.asarray(delta_mono_db, dtype=float),
+            fixed_off=uncorr['anchor_offset_db'],
+            include_mono_shape=True,
+        )
     return out
 
 

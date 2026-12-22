@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-loopback UMIK-1 MMM & psychoacoustic audit suite (v1.48.2).
+"""Zero-loopback UMIK-1 MMM & psychoacoustic audit suite (v1.50.0).
 
 Implements nine advisory modules for car-audio DSP tuning without requiring
 a loopback cable or acoustic timing reference:
@@ -163,6 +163,7 @@ def polarity_flip_phase_audit(
     fc_hz,
     delta_phi_mp_rad=None,
     uncorrelated_sub_mode=False,
+    detect_acoustic_fc=None,
 ):
     """Recover discrete polarity, residual delay magnitude & coherence from
     magnitude-only Normal vs Inverted MMM pairs (no loopback required)."""
@@ -171,7 +172,23 @@ def polarity_flip_phase_audit(
     pb = _db_to_power(p_b_db)
     pnorm = _db_to_power(p_norm_db)
     pinv = _db_to_power(p_inv_db)
-    fc = float(fc_hz)
+    fc_elec = float(fc_hz)
+    is_front = fc_elec >= 300.0
+    if detect_acoustic_fc is None:
+        detect_acoustic_fc = not is_front
+
+    # Detect true acoustic equal-magnitude crossover for sub/midbass so a
+    # phase pocket at e.g. 72 Hz is not masked by checking electrical 80 Hz.
+    fc = fc_elec
+    if detect_acoustic_fc:
+        search = (f >= max(25.0, 0.55 * fc_elec)) & (f <= 1.45 * fc_elec)
+        if np.any(search):
+            sa = _smooth_frac_oct(f, p_a_db, frac=1.0 / 6.0)
+            sb = _smooth_frac_oct(f, p_b_db, frac=1.0 / 6.0)
+            diff_s = np.abs(sa[search] - sb[search])
+            idx_min = int(np.argmin(diff_s))
+            if float(diff_s[idx_min]) <= 6.0:
+                fc = float(f[search][idx_min])
 
     band = (f >= 0.45 * fc) & (f <= 2.2 * fc)
     if not np.any(band):
@@ -287,7 +304,9 @@ def polarity_flip_phase_audit(
 
     out = {
         'status': 'OK',
-        'fc_hz': fc,
+        'fc_hz': round(fc, 1),
+        'electrical_fc_hz': round(fc_elec, 1),
+        'acoustic_fc_hz': round(fc, 1),
         'energy_err_rms_db': round(e_rms_db, 3),
         'rho_p90': round(rho_p90, 3),
         'polarity': pol_best,
@@ -309,8 +328,102 @@ def polarity_flip_phase_audit(
     if not is_front and uncorrelated_sub_mode:
         out['note'] = (
             'Stereo uncorrelated noise caps observable Front Mids + Sub coherence at cos(delta_phi_LR / 2); '
-            'gamma_hat absorbs that ceiling automatically.'
+            'gamma_hat absorbs that ceiling automatically. Prefer correlated mono captures for sub/midbass phase.'
         )
+    return out
+
+
+def sub_phase_step_verify(
+    freqs,
+    before_norm_db,
+    before_inv_db,
+    after_norm_db,
+    after_inv_db,
+    fc_hz=72.0,
+    before_sys_mono_db=None,
+    after_sys_mono_db=None,
+    before_sys_stereo_db=None,
+    after_sys_stereo_db=None,
+):
+    """Resolve zero-loopback sub-to-midbass phase sign by comparing Normal vs
+    Inverted captures before and after a single known phase-only step
+    (e.g. sub 1st-order all-pass frequency shift or small sub delay step).
+
+    A single magnitude-only flip pair cannot distinguish +phi from -phi because
+    cos(phi) is even. Taking one reversible phase step breaks the symmetry
+    directly from UMIK-1 MMM captures without a loopback or timing reference.
+    """
+    f = np.asarray(freqs, dtype=np.float64)
+    fc = float(fc_hz)
+    ni_before = _smooth_frac_oct(f, before_norm_db, frac=1.0 / 6.0) - _smooth_frac_oct(f, before_inv_db, frac=1.0 / 6.0)
+    ni_after = _smooth_frac_oct(f, after_norm_db, frac=1.0 / 6.0) - _smooth_frac_oct(f, after_inv_db, frac=1.0 / 6.0)
+    ni_after_12 = _smooth_frac_oct(f, after_norm_db, frac=1.0 / 12.0) - _smooth_frac_oct(f, after_inv_db, frac=1.0 / 12.0)
+
+    def at(arr, hz):
+        return float(np.interp(hz, f, arr))
+
+    xo_band = (f >= fc * 0.90) & (f <= fc * 1.10)
+    hi_band = (f >= max(fc * 1.10, 80.0)) & (f <= max(fc * 1.35, 95.0))
+    b_fc, a_fc = at(ni_before, fc), at(ni_after, fc)
+    swing_fc = a_fc - b_fc
+    b_band = float(np.mean(ni_before[xo_band])) if np.any(xo_band) else b_fc
+    a_band = float(np.mean(ni_after[xo_band])) if np.any(xo_band) else a_fc
+    swing_band = a_band - b_band
+
+    if swing_fc >= 1.0 and a_fc >= 0.8 and swing_band >= 0.8:
+        verdict = 'PASS_SIGN_CONFIRMED'
+        advice = (
+            'Phase step moved crossover Normal-minus-Inverted decisively positive: '
+            'phase direction is confirmed without loopback. Keep the phase step.'
+        )
+    elif swing_fc <= -1.0 or a_fc <= -1.5:
+        verdict = 'FAIL_WRONG_DIRECTION'
+        advice = (
+            'Phase step degraded crossover summation (wrong direction): '
+            'revert to the previous all-pass/delay setting.'
+        )
+    else:
+        verdict = 'INCONCLUSIVE'
+        advice = (
+            'Crossover Normal-minus-Inverted change is small or ambiguous: '
+            'repeat the Normal/Inverted pair once before keeping or reverting.'
+        )
+
+    out = {
+        'status': verdict,
+        'fc_hz': round(fc, 1),
+        'norm_minus_inv_before_fc_db': round(b_fc, 2),
+        'norm_minus_inv_after_fc_db': round(a_fc, 2),
+        'norm_minus_inv_after_fc_1_12_db': round(at(ni_after_12, fc), 2),
+        'swing_at_fc_db': round(swing_fc, 2),
+        'xo_band_mean_before_db': round(b_band, 2),
+        'xo_band_mean_after_db': round(a_band, 2),
+        'xo_band_swing_db': round(swing_band, 2),
+        'upper_band_mean_after_db': round(float(np.mean(ni_after[hi_band])), 2) if np.any(hi_band) else None,
+        'profile_norm_minus_inv_after_db': {
+            f'{hz:g}': round(at(ni_after, hz), 2) for hz in (63, 68, 72, 76, 80, 85, 90, 95, 100)
+        },
+        'advice': advice,
+    }
+
+    anc = (f >= 300.0) & (f <= 3000.0)
+    if before_sys_stereo_db is not None and after_sys_stereo_db is not None:
+        bs = _smooth_frac_oct(f, before_sys_stereo_db, frac=1.0 / 6.0)
+        as_ = _smooth_frac_oct(f, after_sys_stereo_db, frac=1.0 / 6.0)
+        vol_shift = float(np.median((as_ - bs)[anc])) if np.any(anc) else 0.0
+        out['stereo_gain_at_fc_db'] = round(at(as_ - bs, fc) - vol_shift, 2)
+        out['stereo_level_shift_db'] = round(vol_shift, 3)
+        out['stereo_coupling_note'] = (
+            'Shared L+R subwoofer feeds couple partially with FL/FR midbasses in stereo too; '
+            'never assume a sub phase move leaves stereo summation unchanged.'
+        )
+    if before_sys_mono_db is not None and after_sys_mono_db is not None:
+        bm = _smooth_frac_oct(f, before_sys_mono_db, frac=1.0 / 6.0)
+        am = _smooth_frac_oct(f, after_sys_mono_db, frac=1.0 / 6.0)
+        hf = (f >= 3000.0) & (f <= 12000.0)
+        m_shift = float(np.median((am - bm)[hf])) if np.any(hf) else 0.0
+        out['mono_gain_at_fc_db'] = round(at(am - bm, fc) - m_shift, 2)
+        out['mono_level_shift_db'] = round(m_shift, 3)
     return out
 
 
@@ -1447,12 +1560,13 @@ def uncorrelated_noise_bias_note(rear_vs_front_db=None):
     """Quantify systematic biases of uncorrelated stereo pink noise (r = 0)
     relative to correlated mono bass and typical stereo music (r = 0.3..0.85)."""
     note = {
-        'mono_bass_rise_below_120hz_db': [2.5, 3.0],
+        'mono_bass_rise_below_120hz_db': [2.5, 4.0],
         'rear_fill_drop_stereo_music_db': [-1.6, -8.2],
         'guidance': [
-            'Real mono-mixed bass (<120 Hz) sums ~2.5-3.0 dB hotter than uncorrelated stereo pink noise (set physical sub knob by ear with engine idling, and trim narrow ~90 Hz midbass crests).',
+            'Real correlated mono bass (<120 Hz) sums ~2.5-4.0 dB hotter than uncorrelated stereo pink noise in car cabins; always check daily-road sub/midbass boosts against System Sum Mono (cap sub lift near +0.75-1.0 dB around 38-40 Hz when Memory 1 already hits a warm target, and omit 95 Hz lift if 85-100 Hz already sits hot).',
             'Differential rear fill (L-R) drops 1.6-8.2 dB on typical stereo music (r=0.3-0.85) and drops out completely on dead-centre mono vocals (r->1).',
-            'Verify phantom-centre lock with correlated mono pink noise by ear; add 3-4 correlated mono bass captures (<120 Hz) before changing sub-to-midbass crossover corners.',
+            'Verify phantom-centre lock with correlated mono pink noise by ear; use level-matched 5-minute Stereo Uncorrelated and Correlated Mono WAVs to capture <120 Hz handoff and prove sub phase sign via a reversible phase-only step.',
+            'Shared L+R subwoofer feeds partially correlate with FL and FR midbasses in stereo uncorrelated noise too, so a sub all-pass or delay step changes stereo summation around the acoustic crossover as well as mono.',
         ],
     }
     if rear_vs_front_db is not None:
@@ -1509,6 +1623,50 @@ def _pair_names(side):
         out[0].append(f'Front {s} (Tw + Mid) Normal.txt')
         out[1].append(f'Front {s} (Tw + Mid) Tw Inverted.txt')
     return out
+
+
+def _sub_mids_pair_names(mono=False):
+    """(normal, sub-inverted) spellings of Front Midbass + Subwoofer captures."""
+    if mono:
+        norm = [
+            'Front Midbass + Subwoofer Mono Normal.txt',
+            'Front Midbass + Subwoofer Mono.txt',
+            'Front Midbass + Sub Mono Normal.txt',
+            'Front Midbass + Sub Mono.txt',
+            'Front Mids + Sub Mono Normal.txt',
+            'Front Mids + Sub Mono.txt',
+        ]
+        inv = [
+            'Front Midbass + Subwoofer Mono (Subwoofer Inverted).txt',
+            'Front Midbass + Subwoofer Mono Subwoofer Inverted.txt',
+            'Front Midbass + Subwoofer Mono (Sub Inverted).txt',
+            'Front Midbass + Subwoofer Mono Sub Inverted.txt',
+            'Front Midbass + Subwoofer Mono Inverted.txt',
+            'Front Midbass + Sub Mono (Subwoofer Inverted).txt',
+            'Front Midbass + Sub Mono Subwoofer Inverted.txt',
+            'Front Midbass + Sub Mono (Sub Inverted).txt',
+            'Front Midbass + Sub Mono Sub Inverted.txt',
+            'Front Midbass + Sub Mono Inverted.txt',
+            'Front Mids + Sub Mono (Sub Inverted).txt',
+            'Front Mids + Sub Mono Sub Inverted.txt',
+            'Front Mids + Sub Mono Inverted.txt',
+        ]
+        return norm, inv
+    norm = [
+        'Front Midbass + Subwoofer Normal.txt',
+        'Front Midbass + Sub Normal.txt',
+        'Front Mids + Sub Normal.txt',
+    ]
+    inv = [
+        'Front Midbass + Subwoofer (Subwoofer Inverted).txt',
+        'Front Midbass + Subwoofer Subwoofer Inverted.txt',
+        'Front Midbass + Subwoofer (Sub Inverted).txt',
+        'Front Midbass + Sub (Sub Inverted).txt',
+        'Front Midbass + Sub Sub Inverted.txt',
+        'Front Mids + Sub (Sub Inverted).txt',
+        'Front Mids + Sub Sub Inverted.txt',
+    ]
+    return norm, inv
 
 
 def _channel_eq_only_H(freqs, ch_info, fs=96000.0):
@@ -1707,8 +1865,11 @@ def _session_evidence(args, grid, target_db, fs, load, find, sys_sum, amb, solos
     elif mono_ref:
         delta = session_checks.mono_delta(grid, load(mono_ref[0]), load(mono_ref[1]))
         source = _mono_ref_source(grid, mono_ref[2], getattr(args, 'afpx', None), fs)
+    base_anchor = None
     if sys_sum is not None:
-        tone = {'mono_delta_source': source, 'current': session_checks.tone_scores(grid, sys_sum, target_db, delta)}
+        cur_tone = session_checks.tone_scores(grid, sys_sum, target_db, delta)
+        base_anchor = cur_tone['uncorrelated_noise']['anchor_offset_db']
+        tone = {'mono_delta_source': source, 'current': cur_tone}
         if delta is None:
             tone['note'] = ('No mono capture: this scores uncorrelated noise only. Bass and lead vocals are mostly mono; '
                             'add System Sum Mono.txt (correlated noise, same volume) or --mono-ref.')
@@ -1789,7 +1950,10 @@ def _session_evidence(args, grid, target_db, fs, load, find, sys_sum, amb, solos
             row['tone_note'] = ('Tone not scored: needs System Sum and consistent solos for every driver '
                                 '(this folder, or --solos from another session).')
         else:
-            row['tone'] = session_checks.tone_scores(grid, sys_sum + change, target_db, delta)
+            row['tone'] = session_checks.tone_scores(
+                grid, sys_sum + change, target_db, delta, anchor_offset_db=base_anchor
+            )
+            row['tone_anchor_mode'] = 'frozen_baseline'
         side = [_retune_db(power, mag_ref, mag_c, m) for _s, m in _SIDES]
         if not hold and all(x is not None for x in side):
             row['lr_edit'] = session_checks.lr_edit_verdict(grid, sessions, side[0], side[1])
@@ -1804,7 +1968,7 @@ def command(args):
     dsp_rate = float(getattr(args, 'dsp_rate', 96000.0) or 96000.0)
     fc_hz = float(getattr(args, 'fc_hz', 2000.0))
     tw_fs_hz = float(getattr(args, 'tweeter_fs_hz', 1205.0))
-    report = {'version': '1.49.0', 'dsp_rate_hz': dsp_rate, 'sections': {}}
+    report = {'version': '1.50.0', 'dsp_rate_hz': dsp_rate, 'sections': {}}
     grid = f_grid()
     target_db, target_used = _load_default_target(grid, getattr(args, 'target', None))
     if target_used:
@@ -1854,20 +2018,25 @@ def command(args):
         fr_tw = load_interp(find(['Front Right Tweeter.txt', 'Front R Tweeter.txt']))
         fl_mid = load_interp(find(['Front Left Midbass.txt', 'Front L Mid.txt']))
         fr_mid = load_interp(find(['Front Right Midbass.txt', 'Front R Mid.txt']))
-        mids_mono = load_interp(find(['Front Midbass Mono.txt', 'Front Mids.txt']))
+        mids_mono = load_interp(find(['Front Midbass Mono.txt', 'Front Mids Mono.txt', 'Front Mids.txt']))
         front = load_interp(find(['Front Stage.txt', 'Front Tweeters + Mids.txt']))
         sys_sum = load_interp(find(['System Sum.txt']))
         sys_up = load_interp(find(['System Sum Volume Up.txt', 'System Sum Vol Up.txt', 'System Sum Louder.txt']))
         road = load_interp(getattr(args, 'road_noise', None) or find(['Road Noise.txt']))
         sub = load_interp(find(['Subwoofer.txt', 'Sub.txt']))
+        sub_mono = load_interp(find(['Subwoofer Mono.txt', 'Sub Mono.txt']))
         rl_tr = load_interp(find(['Rear Left.txt', 'Rear L Mid.txt', 'Rear L.txt']))
         rr_tr = load_interp(find(['Rear Right.txt', 'Rear R Mid.txt', 'Rear R.txt']))
 
-        # Pair captures: they carry the phase evidence and anchor the solo levels
+        # Pair captures: they carry the phase evidence and anchor the solo levels.
+        # Recognise both correlated mono and stereo uncorrelated sub+midbass pairs.
         fl_n, fl_i = (load_interp(find(n)) for n in _pair_names('L'))
         fr_n, fr_i = (load_interp(find(n)) for n in _pair_names('R'))
-        sm_n = load_interp(find(['Front Midbass + Subwoofer Normal.txt', 'Front Mids + Sub Normal.txt']))
-        sm_i = load_interp(find(['Front Midbass + Subwoofer (Subwoofer Inverted).txt', 'Front Midbass + Subwoofer Subwoofer Inverted.txt', 'Front Mids + Sub (Sub Inverted).txt']))
+        sm_n_mono, sm_i_mono = (load_interp(find(n)) for n in _sub_mids_pair_names(mono=True))
+        sm_n_st, sm_i_st = (load_interp(find(n)) for n in _sub_mids_pair_names(mono=False))
+        sm_n = sm_n_mono if sm_n_mono is not None else sm_n_st
+        sm_i = sm_i_mono if sm_i_mono is not None else sm_i_st
+        sub_pair_is_mono = sm_n_mono is not None
         # As captured: signal-to-noise gates and shape-only fits must not see a corrected level
         raw = {'fl_tw': fl_tw, 'fr_tw': fr_tw, 'fl_mid': fl_mid, 'fr_mid': fr_mid, 'sub': sub}
 
@@ -1881,10 +2050,17 @@ def command(args):
                     grid, solos[tw_k], solos[mid_k], n_arr, i_arr, ambient_db=amb)):
                 level[key] = res
                 solos[key] = solos[key] + res['apply_db']
-        if sm_n is not None and sub is not None and solos['fl_mid'] is not None and solos['fr_mid'] is not None:
+        if sm_n_st is not None and sub is not None and solos['fl_mid'] is not None and solos['fr_mid'] is not None:
             both = 10.0 * np.log10(_db_to_power(solos['fl_mid']) + _db_to_power(solos['fr_mid']))
-            level['sub'] = session_checks.solo_level_offsets(grid, sub, both, sm_n, sm_i, ambient_db=amb)[0]
+            level['sub'] = session_checks.solo_level_offsets(grid, sub, both, sm_n_st, sm_i_st, ambient_db=amb)[0]
             solos['sub'] = sub + level['sub']['apply_db']
+        elif sm_n_mono is not None and sub_mono is not None and mids_mono is not None:
+            res_sub_m, res_mids_m = session_checks.solo_level_offsets(
+                grid, sub_mono, mids_mono, sm_n_mono, sm_i_mono, ambient_db=amb)
+            level['sub_mono'] = res_sub_m
+            level['mids_mono'] = res_mids_m
+            sub_mono = sub_mono + res_sub_m['apply_db']
+            mids_mono = mids_mono + res_mids_m['apply_db']
         shifted = sorted(k for k, r in level.items() if r['status'] == 'LEVEL_SHIFT')
         odd = sorted(k for k, r in level.items() if r['status'] == 'UNEXPLAINED_MISMATCH')
         solo_levels = {
@@ -1962,20 +2138,73 @@ def command(args):
             dphi_mp_map['FR'] = dphi_fr
             pairs['FR'] = polarity_flip_phase_audit(grid, fr_tw, fr_mid, fr_n, fr_i, fc_hz=fc_hz, delta_phi_mp_rad=dphi_fr)
 
+        sub_for_phase = sub_mono if (sub_pair_is_mono and sub_mono is not None) else (sub if sub is not None else sub_mono)
         mids_for_sub = mids_mono if mids_mono is not None else (
             10.0 * np.log10(_db_to_power(fl_mid) + _db_to_power(fr_mid))
             if (fl_mid is not None and fr_mid is not None) else None
         )
-        uncorr_sub = mids_mono is None
-        if sub is not None and mids_for_sub is not None and sm_n is not None and sm_i is not None:
+        uncorr_sub = (not sub_pair_is_mono) and (mids_mono is None)
+        cur_sub_lp_est = 80.0
+        if chs and roles['sub'] is not None and chs[roles['sub']].get('lp_hz'):
+            cur_sub_lp_est = float(chs[roles['sub']]['lp_hz'])
+        if sub_for_phase is not None and mids_for_sub is not None and sm_n is not None and sm_i is not None:
             pairs['Sub_Mids'] = polarity_flip_phase_audit(
-                grid, sub, mids_for_sub, sm_n, sm_i, fc_hz=80.0, uncorrelated_sub_mode=uncorr_sub
+                grid, sub_for_phase, mids_for_sub, sm_n, sm_i,
+                fc_hz=cur_sub_lp_est, uncorrelated_sub_mode=uncorr_sub, detect_acoustic_fc=True,
             )
         if pairs:
             report['sections']['polarity_flip_phase'] = pairs
 
+        # Direct Normal-vs-Inverted sub handoff check (works even on 3-capture
+        # verification runs that omit fresh solos).
+        if sm_n is not None and sm_i is not None:
+            ni_sub = _smooth_frac_oct(grid, sm_n, frac=1.0 / 6.0) - _smooth_frac_oct(grid, sm_i, frac=1.0 / 6.0)
+            xo_hz = float(pairs['Sub_Mids']['acoustic_fc_hz']) if 'Sub_Mids' in pairs and pairs['Sub_Mids'].get('acoustic_fc_hz') else min(cur_sub_lp_est, 72.0)
+            b_lo = (grid >= 66.0) & (grid <= 78.0)
+            b_hi = (grid >= 80.0) & (grid <= 95.0)
+            report['sections']['sub_phase_check'] = {
+                'mode': 'correlated_mono' if sub_pair_is_mono else 'stereo_uncorrelated',
+                'eval_fc_hz': round(xo_hz, 1),
+                'norm_minus_inv_at_fc_db': round(float(np.interp(xo_hz, grid, ni_sub)), 2),
+                'mean_66_78_hz_db': round(float(np.mean(ni_sub[b_lo])), 2),
+                'mean_80_95_hz_db': round(float(np.mean(ni_sub[b_hi])), 2),
+                'crossover_band_positive': bool(np.min(ni_sub[b_lo]) > 0.0),
+                'profile_db': {f'{hz:g}': round(float(np.interp(hz, grid, ni_sub)), 2) for hz in (63, 68, 72, 76, 80, 85, 90, 95, 100)},
+            }
+
+            # Optional two-capture phase-step sign verification (--phase-before DIR)
+            before_dir = getattr(args, 'phase_before', None)
+            if before_dir:
+                if not os.path.isdir(before_dir):
+                    raise ValueError(f'--phase-before folder not found: {before_dir}')
+                bn_m, bi_m = (load_interp(_find_trace(before_dir, n)) for n in _sub_mids_pair_names(mono=True))
+                bn_s, bi_s = (load_interp(_find_trace(before_dir, n)) for n in _sub_mids_pair_names(mono=False))
+                b_norm = bn_m if bn_m is not None else bn_s
+                b_inv = bi_m if bi_m is not None else bi_s
+                if b_norm is not None and b_inv is not None:
+                    b_sub = load_interp(_find_trace(before_dir, ['Subwoofer Mono.txt', 'Sub Mono.txt', 'Subwoofer.txt', 'Sub.txt']))
+                    b_mids = load_interp(_find_trace(before_dir, ['Front Midbass Mono.txt', 'Front Mids Mono.txt', 'Front Mids.txt']))
+                    step_fc = xo_hz
+                    if b_sub is not None and b_mids is not None:
+                        sa_b = _smooth_frac_oct(grid, b_sub, frac=1.0 / 6.0)
+                        sb_b = _smooth_frac_oct(grid, b_mids, frac=1.0 / 6.0)
+                        srch = (grid >= 45.0) & (grid <= 115.0)
+                        if np.any(srch):
+                            idx_m = int(np.argmin(np.abs(sa_b[srch] - sb_b[srch])))
+                            if float(np.abs(sa_b[srch] - sb_b[srch])[idx_m]) <= 6.0:
+                                step_fc = float(grid[srch][idx_m])
+                    b_sys_m = load_interp(_find_trace(before_dir, ['System Sum Mono.txt', 'System Sum Correlated.txt', 'Correlated System Sum.txt']))
+                    a_sys_m = load_interp(getattr(args, 'mono_sum', None) or _find_trace(folder, ['System Sum Mono.txt', 'System Sum Correlated.txt', 'Correlated System Sum.txt']))
+                    b_sys_s = load_interp(_find_trace(before_dir, ['System Sum.txt']))
+                    report['sections']['sub_phase_step_verify'] = sub_phase_step_verify(
+                        grid, b_norm, b_inv, sm_n, sm_i, fc_hz=step_fc,
+                        before_sys_mono_db=b_sys_m, after_sys_mono_db=a_sys_m,
+                        before_sys_stereo_db=b_sys_s, after_sys_stereo_db=sys_sum,
+                    )
+
         # 6. Up-front bass node-avoidance & data-driven offset-XO optimizer
-        if front is not None and sub is not None and mids_for_sub is not None:
+        sub_for_upfront = sub if sub is not None else sub_mono
+        if front is not None and sub_for_upfront is not None and mids_for_sub is not None:
             cur_sub_lp = 80.0
             cur_mid_hp = 80.0
             if chs and roles['sub'] is not None and chs[roles['sub']].get('lp_hz'):
@@ -1983,7 +2212,7 @@ def command(args):
             if chs and roles['fl_mid'] is not None and chs[roles['fl_mid']].get('hp_hz'):
                 cur_mid_hp = float(chs[roles['fl_mid']]['hp_hz'])
             report['sections']['upfront_bass'] = upfront_bass_audit(
-                grid, sub, mids_for_sub, front, target_db, norm_db=sm_n, inv_db=sm_i,
+                grid, sub_for_upfront, mids_for_sub, front, target_db, norm_db=sm_n, inv_db=sm_i,
                 cur_sub_lp_hz=cur_sub_lp, cur_mid_hp_hz=cur_mid_hp,
             )
 

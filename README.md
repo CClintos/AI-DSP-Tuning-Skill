@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-[Download the skill](helix-rew-tuner.skill) (currently `1.49.0`). Older versions and release notes are on the [releases page](https://github.com/CClintos/AI-DSP-Tuning-Skill/releases).
+[Download the skill](helix-rew-tuner.skill) (currently `1.50.0`). Older versions and release notes are on the [releases page](https://github.com/CClintos/AI-DSP-Tuning-Skill/releases).
 
 ## How it helps
 
@@ -45,6 +45,13 @@ A car DSP tune is a judgment problem built on top of strict maths. Neither a sta
 If you tune with the moving mic method (MMM), you can use your REW RTA measurements to analyse and optimise EQ. Repeated captures help the skill find changes that hold up across measurements. Left, right and combined captures can help it investigate midbass summation.
 
 MMM shows the averaged frequency response. Timed sweeps are still needed for phase and delay analysis.
+
+## New in v1.50
+
+- **Zero-loopback sub phase-sign proof (`--phase-before`).** When a sub-to-midbass phase pocket shows up without timed sweeps, taking one reversible phase-only step (such as moving a sub 1st-order all-pass) and comparing 3 quick correlated mono captures before vs after proves the phase direction directly — and accounts for shared L+R sub coupling into stereo too.
+- **Acoustic sub crossover detection & full mono capture support.** `umik-audit` now picks up correlated mono sub/midbass captures (`Subwoofer Mono`, `Front Midbass + Sub Mono`, and inverted pairs), checks the phase corridor at the *true acoustic crossover* (`Sub ≈ Mids`) rather than just the electrical corner, and reports crossover phase even on 3-capture check passes without fresh solos.
+- **Frozen-anchor candidate scoring & mono smoothness.** Candidate tunes are scored against the baseline's fixed `300–3000 Hz` anchor (blocking the median re-anchor illusion) alongside correlated mono bass shape RMS (`30–100` and `55–110 Hz`).
+- **Mono-checked daily-driving voicing.** Updated `references/by_ear_voicing.md` and `core_workflow.md` to check road-noise bass lifts against real correlated mono bass (`+2.5–4.0 dB` hotter than uncorrelated pink noise), avoid blind `6.2 kHz` treble cuts when treble already reads low, and separate stationary engine idle from highway tyre noise.
 
 ## New in v1.49
 

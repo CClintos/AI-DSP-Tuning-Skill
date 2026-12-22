@@ -299,7 +299,7 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], "1.49.0")
+            self.assertEqual(data["version"], "1.50.0")
             self.assertIn("uncorrelated_noise_bias", data["sections"])
             for key in ("vol_up_strain", "road_noise_voicing", "duplex_lr", "polarity_flip_phase", "upfront_bass", "stage_height"):
                 self.assertIn(key, data["sections"], proc.stdout + proc.stderr)
@@ -442,7 +442,7 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
 
     def test_uncorrelated_noise_bias_note(self):
         note = zl.uncorrelated_noise_bias_note(rear_vs_front_db=-11.66)
-        self.assertEqual(note["mono_bass_rise_below_120hz_db"], [2.5, 3.0])
+        self.assertEqual(note["mono_bass_rise_below_120hz_db"], [2.5, 4.0])
         self.assertAlmostEqual(note["estimated_music_rear_vs_front_db"][0], -19.9, places=1)
         self.assertAlmostEqual(note["estimated_music_rear_vs_front_db"][1], -13.2, places=1)
 

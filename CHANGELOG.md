@@ -2,6 +2,14 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.50.0
+
+- Recognised correlated mono subwoofer and sub+midbass pair captures (`Subwoofer Mono`, `Front Midbass Mono`, `Front Midbass + Sub Mono`, `... Subwoofer Inverted`) in `umik-audit`, preferring correlated mono pairs for `Sub_Mids` polarity-flip analysis (`uncorrelated_sub_mode=False`), checking mono solo levels without mixing stereo/mono excitations, and always reporting `sub_phase_check` even on 3-capture verification passes without fresh solos.
+- Added true acoustic sub-to-midbass crossover detection (`acoustic_fc_hz` alongside `electrical_fc_hz`) to `zero_loopback.polarity_flip_phase_audit` so phase pockets below the electrical corner (e.g. `72 Hz` on an `80 Hz` LR24 split) are not masked by evaluating at `80 Hz`.
+- Added `zero_loopback.sub_phase_step_verify` and `pipeline.py umik-audit --phase-before DIR` to resolve zero-loopback sub phase sign unambiguously from two Normal/Inverted capture pairs separated by one reversible phase-only step (e.g. sub 1st-order all-pass frequency shift), including measured stereo-coupling gain at `fc_hz` from shared L+R sub feeds.
+- Added frozen-baseline anchor scoring (`anchor_offset_db`) and mono bass smoothness metrics (`mono_shape_30_100_db`, `mono_shape_55_110_db`) to `session_checks.tone_scores`, and froze the baseline `300–3000 Hz` median anchor in `umik-audit --candidate` so midrange cuts cannot cheat via median re-anchoring.
+- Updated `uncorrelated_noise_bias_note`, `references/core_workflow.md`, and `references/by_ear_voicing.md` with verified real-cabin correlated mono bass overshoot (`+2.5–4.0 dB`), mono-checked Daily-Road sub/midbass limits (`+0.75–1.0 dB @ 38–40 Hz`, omit `95 Hz` when `90 Hz` is already warm), retracted blind `6200 Hz` road treble cut advice in favour of measured verification / gentle `-0.5 dB @ 3.5 kHz`, engine-idle vs highway noise guidance, and causal sub-mode cut in-cabin decay notes.
+
 ## 1.49.0
 
 - Fixed unsafe subwoofer advice in `umik-audit`. It could suggest a delay near half a cycle while the crossover phase was already acceptable, and it left out the polarity flip its own fit relied on. Rebuilt from timed sweeps, the case that exposed this lost 4 to 15 dB at 63-90 Hz with the suggested +6.62 ms. The command now recommends no change inside the 60 degree corridor, asks for timed sweeps when delay and polarity cannot be separated, and always states both together. A plainly reversed sub is no longer reported as acceptable.

@@ -4050,6 +4050,8 @@ def build_parser():
                     help='tune to score against --afpx: noise tone, mono tone and L/R evidence (repeatable)')
     ua.add_argument('--lr-session', nargs=2, action='append', metavar=('DIR', 'AFPX'),
                     help='captures from another date and the tune loaded then, as L/R evidence (repeatable)')
+    ua.add_argument('--phase-before', metavar='DIR',
+                    help='folder with earlier sub+midbass Normal/Inverted captures before a single phase-only step')
     ua.add_argument('--rehab', action='store_true', help='propose clean-slate health-checked PEQ banks')
     ua.add_argument('--out', help='optional JSON output path')
     rear = sub.add_parser('rear-fill', help='screen differential rear fill')

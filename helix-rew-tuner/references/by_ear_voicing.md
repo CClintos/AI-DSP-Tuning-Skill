@@ -101,24 +101,34 @@ Use `pipeline.py rear-fill` when isolated front and rear captures exist.
 ### 6. Daily-driving road-noise & fatigue preset (30–45 min drive)
 Highway road noise in a compact hatchback masks `30–250 Hz` heavily while
 leaving `2–8 kHz` exposed above a much quieter noise floor.
-- **Linked low shelf (not sub knob alone):** start with `+1.5 to +2.0 dB` at
-  `90–110 Hz` (`Q ~0.65`) applied **identically to both sub and front
-  midbass** (keeping the acoustic crossover anchored on the dash). Step up to
-  `+2.5–3.5 dB` only if your specific tires/roads still sound thin.
-- **Fatigue shelf (scooped-target check):** leave treble flat on the first drive.
-  If 30–45 minutes at highway volume still feels forward or tiring (after
-  checking overall SPL and amp headroom), add `-1.0 to -1.5 dB` high shelf at
-  `2.5–3.5 kHz` (`Q ~0.65`) — **unless** your house curve already scoops
-  `2.5–3.5 kHz` by `>= 5 dB` below `400 Hz` (such as ResoNix 2026). On an
-  already-scooped curve, extra attenuation at `2.5–3.5 kHz` can veil vocals in
-  `600–2500 Hz` tyre noise while leaving a `6 kHz` sibilance crest untouched;
-  prefer trimming any measured `5.5–6.5 kHz` crest (`e.g. 6200 Hz, Q2.0, -1.0 dB`)
-  or bypassing the `3.5 kHz` cut if highway vocals sound recessed.
-- **Uncorrelated RTA vs real mono bass:** uncorrelated stereo pink noise (`r=0`)
-  under-reports mono-mixed bass (`<120 Hz`) by `~2.5–3.0 dB` and drives
-  differential rear fill `1.6–8.2 dB` hotter than typical stereo music
-  (`r=0.3–0.85`). Expect to dial a physical subwoofer knob back `2–3 dB` by ear
-  on bass-heavy recordings with the engine idling.
+- **Check road bass boosts against correlated mono (`System Sum Mono`), not just
+  uncorrelated stereo:** uncorrelated stereo pink noise (`r=0`) under-reports
+  mono-mixed bass (`<120 Hz`) by `~2.5–4.0 dB` in real cabins (`+3.5–4.3 dB`
+  measured in compact hatchbacks) and drives differential rear fill `1.6–8.2 dB`
+  hotter than typical stereo music (`r=0.3–0.85`). Stacking `+2.0 dB @ 38 Hz`
+  plus `+1.25 dB @ 95 Hz` onto a Memory 1 preset that already tracks a warm
+  target (such as ResoNix 2026) pushes real mono sub bass to `+7.0–7.5 dB` over
+  target and bloats `90 Hz` midbass.
+  - **When Memory 1 already sits on a warm target (especially with a physical
+    subwoofer remote knob):** start with a modest **`+0.75 to +1.0 dB` broad
+    bell around `38–40 Hz` (`Q 0.8`)** on the sub, and **leave `95 Hz` midbass
+    lift OFF** whenever `85–100 Hz` already measures `+1.0 dB` stereo / `+3.0+ dB`
+    mono. Use linked sub + front midbass low shelves (`+1.5 to +2.0 dB` at
+    `90–110 Hz`, `Q ~0.65`) only when the parked baseline itself runs lean in
+    upper bass on correlated mono.
+  - **Engine idle ≠ highway road noise:** stationary engine idle typically sits
+    `12–21 dB` below playback across `25–250 Hz` and misses `60–300 Hz`
+    tyre/pavement roar; never use an idle capture alone to justify bass boosts.
+- **Fatigue shelf (verify against measured treble — never cut `6.2 kHz` blindly):**
+  leave treble flat on the first drive. If 30–45 minutes at highway volume still
+  feels forward or tiring (after checking overall SPL and amp headroom), check
+  your actual measured `2–10 kHz` curve before choosing a cut:
+  - Start with a gentle **`-0.5 dB` broad bell at `3.5 kHz` (`Q 0.8`)** (or
+    `-0.5 to -1.0 dB` high shelf at `2.5–3.5 kHz`, `Q ~0.65`) only if measured
+    `3–4 kHz` is neutral/positive and highway listening actually fatigues.
+  - Do **not** blindly substitute a `6.2 kHz` cut on scooped targets — if
+    `5–8 kHz` already reads below target, cutting `6.2 kHz` degrades tone across
+    passes. Only trim `5.5–6.5 kHz` if a real measured sibilance crest exists.
 - **Highway ambience:** optionally raise rear fill `+1.0 to +1.5 dB` so road
   noise does not erase stage depth.
 
