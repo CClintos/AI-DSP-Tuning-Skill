@@ -8,8 +8,8 @@ twice the amplifier power there.
 
 Per group the ceiling is the smallest of
   - the amplifier power the channel can actually reach: amp power scaled by
-    the tune's digital margin (output trim + the EQ cascade's peak inside the
-    passband, read from the .afpx when given) -- a channel trimmed -6 dB never
+    the tune's digital margin (output trim + the highest point of EQ, shelves
+    and crossovers together inside the passband, read from the .afpx when given) -- a channel trimmed -6 dB never
     sees more than a quarter of its amplifier,
   - the driver's rated power, and
   - an excursion ceiling (SPL at 1 m where the cone reaches Xmax) when given,
@@ -40,10 +40,17 @@ def _range(v):
     raise ValueError('sensitivity_db_1w must be a number or [low, high]')
 
 
-def channel_margins(afpx_path, fs=96000.0):
+def _graphic_bells(ch):
+    """Un-bypassed graphic-EQ bands: whether they play is not proven."""
+    return [(b['F'], b['Q'], b['G']) for b in ch.get('graphic_bands') or [] if not b['bypassed']]
+
+
+def channel_margins(afpx_path, fs=96000.0, notes=None):
     """{channel: dB the channel's output can reach at 0 dBFS input}: output
-    trim plus the PEQ cascade's peak inside the channel's passband. Routing
-    matrix gains are not included (the report says so)."""
+    trim plus the highest point of PEQ, shelves and crossovers together inside
+    the channel's passband; cuts count, bypassed filters do not. Routing
+    matrix gains are not included (the report says so). What could not be
+    modelled is appended to `notes`."""
     import afpx
     import tunelib
     xml = afpx.decode(afpx_path)
@@ -56,22 +63,50 @@ def channel_margins(afpx_path, fs=96000.0):
         lo = ch.get('hp_hz') or 20.0
         hi = ch.get('lp_hz') or 20000.0
         f = np.geomspace(max(10.0, lo), min(20000.0, hi), 400)
-        bands = [(float(F), float(Q), float(G)) for F, Q, G in (ch.get('peqs') or [])]
-        peak = float(np.max(tunelib.cascade_db(f, bands, fs=fs))) if bands else 0.0
-        out[i] = round(levels[i]['db'] + max(peak, 0.0), 2)
+        curve = np.zeros_like(f)
+        for s in ch['slots']:
+            if s['bypassed'] or not s['G']:
+                continue
+            if s['type_code'] == '17':
+                curve += tunelib.cascade_db(f, [(s['F'], s['Q'], s['G'])], fs=fs)
+            elif s['type_code'] in ('3', '4'):
+                shelf = tunelib.low_shelf_db if s['type_code'] == '3' else tunelib.high_shelf_db
+                curve += shelf(f, s['F'], s['Q'], s['G'], fs=fs)
+        for kind, idx in (('hp', '31'), ('lp', '30')):
+            hz = ch.get(kind + '_hz')
+            if not hz:
+                continue
+            if ch[kind + '_char_idx'] == idx and ch[kind + '_slope_db_oct'] == 24 and hz < fs / 2:
+                H = tunelib.crossover_H(f, kind, 'LR', 24, hz, fs)
+                curve += 20 * np.log10(np.maximum(np.abs(H), 1e-12))
+            elif notes is not None:
+                notes.append('ch%d %s crossover type is not one this tool can model: its loss is not '
+                             'counted, so the real margin may be lower' % (i, kind.upper()))
+        peak = float(np.max(curve))
+        graphic = _graphic_bells(ch)
+        if graphic:
+            # not proven to play: use whichever answer promises less power
+            peak = min(peak, float(np.max(curve + tunelib.cascade_db(f, graphic, fs=fs))))
+            if notes is not None:
+                notes.append('ch%d stores %d graphic-EQ bands that may or may not play: the lower margin '
+                             'is used. Check the EQ page in PC-Tool' % (i, len(graphic)))
+        out[i] = round(levels[i]['db'] + peak, 2)
     return out
 
 
 def group_ceiling(g, margin_db):
-    """(low, high) clean peak SPL at the seat, the limiting factor, power used (W)."""
+    """(low, high) clean peak SPL at the seat, the limiting factor, power used (W).
+    margin_db: one number, or one per distance; the power returned is then the lowest."""
     lo_s, hi_s = _range(g['sensitivity_db_1w'])
     amp_w = float(g['amp_w'])
-    used_w = min(float(g['rated_w']), amp_w * 10 ** (min(margin_db, 0.0) / 10.0))
-    limit = 'rated power' if used_w >= float(g['rated_w']) - 1e-9 else 'amplifier at the tune\'s digital margin'
     dists = [float(d) for d in g['distances_m']]
+    each = list(margin_db) if isinstance(margin_db, (list, tuple)) else [margin_db] * len(dists)
+    watts = [min(float(g['rated_w']), amp_w * 10 ** (min(m, 0.0) / 10.0)) for m in each]
+    used_w = min(watts)
+    limit = 'rated power' if used_w >= float(g['rated_w']) - 1e-9 else 'amplifier at the tune\'s digital margin'
     res = []
     for s in (lo_s, hi_s):
-        per = [s + 10 * math.log10(used_w) - 20 * math.log10(d) for d in dists]
+        per = [s + 10 * math.log10(w) - 20 * math.log10(d) for w, d in zip(watts, dists)]
         tot = 10 * math.log10(sum(10 ** (x / 10.0) for x in per))
         tot += float(g.get('cabin_gain_db', 0.0)) - float(g.get('box_loss_db', 0.0))
         res.append(tot)
@@ -100,14 +135,28 @@ def peak_budget(spec, margins=None, listening_db=85.0, crest_db=DEFAULT_CREST_DB
         for key in ('name', 'sensitivity_db_1w', 'rated_w', 'amp_w', 'distances_m'):
             if key not in g:
                 raise ValueError('group %r needs %r' % (g.get('name'), key))
+        each = None
         if 'digital_margin_db' in g:
             margin, source = float(g['digital_margin_db']), 'drivers file'
-        elif margins and g.get('channels'):
-            margin = max(margins.get(int(c), 0.0) for c in g['channels'])
-            source = 'tune (trim + EQ peak)'
+        elif margins is not None and g.get('channels'):
+            missing = [c for c in g['channels'] if int(c) not in margins]
+            if missing:
+                raise ValueError('group %r lists channel(s) %s, which have no output level in this tune '
+                                 '(channels with one: %s). Fix "channels" in the drivers file'
+                                 % (g['name'], missing, sorted(margins)))
+            silent = [c for c in g['channels'] if not math.isfinite(margins[int(c)])]
+            if silent:
+                raise ValueError('group %r: channel(s) %s are turned right down in this tune, so they '
+                                 'cannot play. Turn them up in PC-Tool, or take them out of the group'
+                                 % (g['name'], silent))
+            each = [margins[int(c)] for c in g['channels']]
+            margin, source = min(each), 'tune (trim + EQ, shelf and crossover peak)'
         else:
-            margin, source = 0.0, 'assumed 0 dB (no tune given)'
-        lo, hi, lim, used = group_ceiling(g, margin)
+            margin = 0.0
+            source = 'assumed 0 dB (%s)' % ('no tune given' if margins is None else 'no channels listed')
+        # one channel per driver: each driver gets its own margin; otherwise the lowest
+        lo, hi, lim, used = group_ceiling(
+            g, each if each and len(each) == len(g['distances_m']) else margin)
         # A group that plays only part of the spectrum meets band peaks, which
         # sit below the broadband peak (e.g. -6 dB for a tweeter band).
         g_need = need + float(g.get('band_peak_offset_db', 0.0))
@@ -123,6 +172,8 @@ def peak_budget(spec, margins=None, listening_db=85.0, crest_db=DEFAULT_CREST_DB
                      'verdict': ('ok' if lo >= g_need + step_db else
                                  'ok at the listening level, short after the EMMA step'
                                  if lo >= g_need else 'short at the listening level')})
+        if each and len(set(each)) > 1:
+            rows[-1]['digital_margin_by_channel_db'] = each
         if 'excursion' in g:
             rows[-1]['excursion'] = excursion_advice(g['excursion'])
             d = 1/np.asarray(g['distances_m'],float)
@@ -215,6 +266,8 @@ def transient_screen(ch,bells,gain_db,fs):
                 return unknown('ambiguous crossover sections or unsupported filter family')
             sections.add(kind)
             continue
+        if code=='1' and slot['G'] and not slot['bypassed']:
+            return unknown('graphic-EQ bands hold gain: check in PC-Tool whether they play')
         if code not in ('1','3','4','17','19','20'):
             return unknown('unmodelled filter type')
         if slot['bypassed'] and code!='1':
@@ -303,7 +356,11 @@ def routing_model(path, xml, fs):
         result = {}
         for i,(route,base) in fixed.items():
             bells = (banks or {}).get(i,channels[i]['peqs'])
-            peak = float(np.max(base+tunelib.cascade_db(f,bells,fs)))
+            total = base+tunelib.cascade_db(f,bells,fs)
+            peak = float(np.max(total))
+            graphic = _graphic_bells(channels[i])
+            if graphic:  # not proven to play: keep the higher, safer peak
+                peak = max(peak,float(np.max(total+tunelib.cascade_db(f,graphic,fs))))
             if not math.isfinite(peak):
                 raise ValueError('invalid routing or EQ transfer')
             transient = screen(i,tuple(map(tuple,bells)))

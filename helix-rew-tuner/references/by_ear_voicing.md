@@ -23,7 +23,9 @@ psychoacoustics into safe, reversible voicing moves you can verify by ear.
      for low-volume ISO 226 compensation.
    - On **non-ACO** processors (for example P SIX DSP MK2 on PC-Tool 4.80b),
      there is no VCP or DLC: copy the exact same broad filter onto both L and R
-     output channels (`ch0/1`, `ch2/3`, `ch6/7`) and keep two stored presets.
+     output channels (the sub and front midbass output channels from your
+     channel map for bass, the tweeter and midbass pairs for the top) and keep
+     two stored presets.
      When Slot 0 (`dF=25`) is already occupied by a PEQ, use
      `pipeline.py voice-variants --allow-peq-shelf-fallback` to place one
      shared broad PEQ approximation in a free middle slot across sub and
@@ -54,8 +56,9 @@ Scan natural vocal, piano, and guitar tracks at moderate level (`~75–80 dB`).
   while driving the unaffected ear into a coloration peak. Only audition a
   broad `+0.5 to +1.0 dB` (`Q <= 1.2`) lift if multiple dry vocal tracks sound
   hollow at both ears, and undo it immediately if focus blurs or honk appears.
-- **Glare / shout / 2-way directivity flare:** in a 2-way crossed near
-  `2.6 kHz`, the beaming door woofer hands off to a wide-radiating A-pillar
+- **Glare / shout / 2-way directivity flare:** in a 2-way front stage with
+  a high mid-to-tweeter crossover, the beaming door woofer hands off to a
+  wide-radiating A-pillar
   tweeter right inside the ear canal's `2–5 kHz` sensitivity peak. Try
   `-1.0 to -2.0 dB` broad bell at `2.8–3.5 kHz` (`Q 0.8–1.2`).
 - **Veiled / low stage:** try `+0.5 to +1.0 dB` at `3.2–4.0 kHz` (`Q 0.8–1.0`).
@@ -73,7 +76,9 @@ Scan natural vocal, piano, and guitar tracks at moderate level (`~75–80 dB`).
 - **Kick hollow or bass pulling to the boot:** toggle sub polarity (`0°` vs
   `180°`) first; only then sweep relative sub delay in `0.5–1.0 ms` steps over
   a `~6 ms` half-cycle until the kick's chest hit locks onto its `2–4 kHz`
-  beater click on the dash.
+  beater click on the dash. Judge the whole `40–120 Hz` range, not one note: a
+  louder crossover note alone can pick a wrong setting. If you have captures,
+  use `mmm-align` or `bass-optimize` instead.
 - **Bass sits up front when quiet, retreats when loud:** lower sub gain
   `1.0–2.0 dB` to restore the intended acoustic crossover, check `24 dB/oct LR`
   sub low-pass (`70–80 Hz`), and silence boot/parcel-shelf rattles.
@@ -95,27 +100,23 @@ Use `pipeline.py rear-fill` when isolated front and rear captures exist.
   coloration; delays above `~30 ms` risk echo/slapback on fast transients.
   Always shift Rear L and Rear R **equally** to preserve their L/R offset.
 - **Bandwidth:** keep rear fill band-limited (`HP 250–300 Hz`, `LP <= 3.5–5 kHz`
-  or stricter `2.6 kHz` LR24 + gentle `1 kHz` shelf on low-mounted rear doors)
+  or a lower, steeper low-pass plus a gentle `1 kHz` shelf on low-mounted
+  rear doors)
   so vocals and cymbals never pull behind your shoulder.
 
 ### 6. Daily-driving road-noise & fatigue preset (30–45 min drive)
 Highway road noise in a compact hatchback masks `30–250 Hz` heavily while
 leaving `2–8 kHz` exposed above a much quieter noise floor.
 - **Check road bass boosts against correlated mono (`System Sum Mono`), not just
-  uncorrelated stereo:** uncorrelated stereo pink noise (`r=0`) under-reports
-  mono-mixed bass (`<120 Hz`) by `~2.5–4.0 dB` in real cabins (`+3.5–4.3 dB`
-  measured in compact hatchbacks) and drives differential rear fill `1.6–8.2 dB`
-  hotter than typical stereo music (`r=0.3–0.85`). Stacking `+2.0 dB @ 38 Hz`
-  plus `+1.25 dB @ 95 Hz` onto a Memory 1 preset that already tracks a warm
-  target (such as ResoNix 2026) pushes real mono sub bass to `+7.0–7.5 dB` over
-  target and bloats `90 Hz` midbass.
-  - **When Memory 1 already sits on a warm target (especially with a physical
-    subwoofer remote knob):** start with a modest **`+0.75 to +1.0 dB` broad
-    bell around `38–40 Hz` (`Q 0.8`)** on the sub, and **leave `95 Hz` midbass
-    lift OFF** whenever `85–100 Hz` already measures `+1.0 dB` stereo / `+3.0+ dB`
-    mono. Use linked sub + front midbass low shelves (`+1.5 to +2.0 dB` at
-    `90–110 Hz`, `Q ~0.65`) only when the parked baseline itself runs lean in
-    upper bass on correlated mono.
+  uncorrelated stereo:** uncorrelated stereo pink noise under-reports mono-mixed
+  bass (`<120 Hz`), typically by about `3 dB`, and drives differential rear fill
+  hotter than typical stereo music does. Measure your own car's difference.
+  - **Baseline already warm in mono bass (at or above target, especially with a
+    physical subwoofer remote knob):** start with a modest `+0.75 to +1.0 dB`
+    broad bell around `38–40 Hz` (`Q 0.8`) on the sub only, and leave the upper
+    bass alone. Stacked lifts bloat the midbass.
+  - **Baseline lean in upper bass on correlated mono:** use linked sub + front
+    midbass low shelves (`+1.5 to +2.0 dB` at `90–110 Hz`, `Q ~0.65`).
   - **Engine idle ≠ highway road noise:** stationary engine idle typically sits
     `12–21 dB` below playback across `25–250 Hz` and misses `60–300 Hz`
     tyre/pavement roar; never use an idle capture alone to justify bass boosts.
@@ -151,8 +152,9 @@ leaving `2–8 kHz` exposed above a much quieter noise floor.
 ## Folklore to skip
 
 - **"Minimum-phase IIR crossover ringing fatigues your ears; switch to
-  linear-phase FIR."** Above 500 Hz, LR4 crossover group delay (~`0.2 ms` at
-  `2.6 kHz`) sits well below listening thresholds, while linear-phase FIR
+  linear-phase FIR."** Above 500 Hz, LR4 crossover group delay (a
+  fraction of a millisecond at a mid-to-tweeter crossover) sits well below
+  listening thresholds, while linear-phase FIR
   introduces pre-ringing outside short backward masking (~`5–20 ms`) plus high
   latency. L/R phase symmetry matters; FIR does not.
 - **"Boost above 16 kHz for air."** Most adult thresholds climb steeply past

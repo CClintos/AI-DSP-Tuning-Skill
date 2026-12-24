@@ -40,8 +40,9 @@ guidance:
 
 **Ready when:** every output is identified, protection and routing are
 confirmed, the system plays cleanly, and the saved file matches what is being
-measured. The skill never writes crossovers: initial crossover setup, and any
-crossover or polarity change it later recommends, are manual PC-Tool steps.
+measured. Initial crossover setup, and any later polarity, slope or type change, are
+manual PC-Tool steps. The skill changes a crossover only through a confirmed
+`crossover_freq` edit; it never disables or re-types one.
 [Audiotec Fischer's setup guide](https://www.audiotec-fischer.de/media/pdf/d3/47/70/ATF_Sound_Tuning_Magazine-DSP_Setup_Guide_Vol1_web.pdf)
 covers routing and preparation; your equipment's manuals set its limits and
 gain procedure.
@@ -93,9 +94,24 @@ order. The usual set:
 
 | Set | Names `capture-plan` uses | Purpose |
 |---|---|---|
-| **Minimum start** | `System Sum`, `Ambient moving` (generator off) | System tone, and the noise floor every finding is checked against |
+| **Minimum start** | `System Sum` (pink periodic, the same noise from both sides), `Ambient moving` (generator off) | System tone, and the noise floor every finding is checked against |
 | Add for L/R balance | `Front L`, `Front R`, `Front Both` (sub off) | Compare the sides and find cancellation between them |
 | Add for bass | `Sub`, `Midbass Both`, `Sub Midbass Both`, and one with a known temporary midbass delay | Bass level against cancellation, and the sub/midbass alignment `mmm-align` predicts |
+
+Also take each driver alone: `Front L Tweeter`, `Front L Mid`, the same for `R`,
+and `Subwoofer`. Use the same noise and volume as `System Sum`. The plan above
+does not list them. They show which driver a fault belongs to, and without them
+the skill cannot check that a later retune landed.
+
+Make the noise file with `pipeline.py test-signal --kind pink-periodic --wav-out
+pink.wav`, or use REW's. The filters stay on for every capture.
+
+To save a capture, stop the RTA when its averages are done, save the current
+trace so it joins REW's measurement list, and rename it to the exact name above.
+Then either save the whole session as `.mdat`, or export each measurement as text
+with no smoothing. With REW's API on, `rew_api.py capture-run --plan plan.json
+--out-dir <folder>` prompts for each capture and saves it under its name (write
+the plan first with `capture-plan --out plan.json`).
 
 Park with the engine, fan and HVAC off, doors and windows closed. Mute
 rear-fill channels for a front-stage tune and note it. Move the mic slowly
@@ -104,8 +120,10 @@ headrest) for the whole capture; reset averaging for each capture and never
 touch the volume within a set. Undo any temporary delay the plan asks for
 before anything else.
 
-One run of each is the normal path; a repeat helps resolve small changes. A
-system capture alone cannot justify a driver's own EQ or a timing change. The
+One run of each is the normal path; a repeat helps resolve small changes. Name
+a repeat `System Sum 2`, in the same folder and sitting. Name a capture of a
+different setting differently (`System Sum v2`, for example), so the two are
+never averaged. A system capture alone cannot justify a driver's own EQ or a timing change. The
 [MMM checklist](methodology.md#mmm-first-tuning-the-short-path-for-tone-bass-level-and-lr-balance)
 has the details.
 
@@ -159,11 +177,17 @@ edit is confirmed by you first and verified after writing; apply any
 recommended polarity or crossover change yourself in PC-Tool, save, and
 re-measure before the next prediction.
 
-After each written change, capture the same set again with the new tune loaded:
-`pipeline.py verify` checks each change landed as predicted. Once the system
+After each written change, load the new file, check its name in PC-Tool, and
+capture again with the same names in a new folder. For EQ on one channel,
+`pipeline.py verify` checks each band against the prediction. If several channels
+changed, or any level did, use `umik-audit --retune-from` instead
+([how](polarity_flip_audit.md#did-the-whole-retune-land)). Save the intake
+answers again for the new file with `pipeline.py session save`. Once the system
 sum sits on the target, `pipeline.py finish` lists what still decides the
 sound: the last broad peaks, whether each instrument images in one place, stage
 height and the hidden sub ([finishing touches](methodology.md#finishing-touches-after-the-curve)).
+For the bass decay it needs an impulse: pass the saved `.mdat`, or export the
+impulse response from REW as a WAV. A text export of a sweep holds none.
 
 Then listen. The EMMA listening sheet (`assets/emma_listening_sheet.html`, open
 it in any browser, phone included) follows the 280-point scoresheet: score your

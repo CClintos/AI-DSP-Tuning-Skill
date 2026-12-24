@@ -78,7 +78,7 @@ before correcting, and prefer doing less.**
 - [Refine the tune you have](#refine-the-tune-you-have-before-adding-to-it)
   - [Two lenses, 16 kHz and a cut-depth ceiling](#two-lenses-16-khz-and-a-cut-depth-ceiling)
 - [Matched-loudness blind A/B](#judge-by-ear-only-at-matched-loudness-blind)
-- [Crossover what-ifs](#crossover-what-ifs-modelled-never-written)
+- [Crossover what-ifs](#crossover-what-ifs-model-it-before-you-move-it)
 - [Bass is a level decision first](#bass-is-a-level-decision-before-it-is-an-eq-decision)
 - [Stopping is a valid outcome](#stopping-is-a-valid-and-often-correct-outcome)
 - [Psychoacoustic guardrails and by-ear voicing](#psychoacoustic-guardrails-and-by-ear-voicing)
@@ -961,7 +961,7 @@ IR exports (they carry the shared time base) and pass `--direct-sound`. Below
 Below about 200 Hz a car has three sources, not two: the sub and both door
 drivers. A pairwise fix leaves the third to chance, and a setting that sums
 at one mic spot can cancel a hand's width away. `pipeline.py bass-optimize`
-(1.31) takes timed sweeps of the sub, the left midbass and the right midbass
+takes timed sweeps of the sub, the left midbass and the right midbass
 alone at several FIXED mic positions (`capture-plan --goal bass3` lists five
 positions, fifteen sweeps, one timing reference) and searches, in ladder
 order, the sub's polarity, the sub's delay against the others, and one
@@ -1003,7 +1003,7 @@ boost a skirt: that undoes the crossover and spends the driver's excursion
 where the neighbour is already playing at full level. Crossovers themselves
 are still never written.
 
-`pipeline.py acoustic-xo` (1.30) does this from one solo capture. It builds
+`pipeline.py acoustic-xo` does this from one solo capture. It builds
 the driver's own target (the house curve inside the passband, the crossover's
 ideal slope outside it), anchors the level inside the passband, and judges the
 skirt from 1 to 18 dB down that slope. Verdicts per section: `on_slope`;
@@ -2058,10 +2058,10 @@ setups are not compared by accident.
   alone, re-capture, and keep it only if `verify` confirms it.
 - *One dip does not end the search.* The fitter tries the largest
   audibility-weighted deviation first. On an MMM capture, a dip whose boost
-  fails the gate now blocks its region and the fit moves on to the peaks; it
-  used to stop there, so a dip outranking a real peak left the peak uncut. On
-  synthetic one-run cars this gave every car a correction and helped seats
-  the fit never saw, with none worse.
+  fails the gate blocks its region and the fit moves on to the peaks. With
+  `--cancel-check` or phase it then looks at the dips that are left once more:
+  a broad dip often shows only after the peaks around it are cut.
+  `--cancel-check` keeps that second look away from cancellations.
 - *No stacked boosts.* Any fit (sweep or MMM) could put two or three boosts
   on one dip (+7 dB into a narrow notch from one sweep). The whole cascade
   now stays within the +3 dB boost limit, and the extra boosts are listed in
@@ -2072,6 +2072,8 @@ setups are not compared by accident.
   the power sum of the halves alone, the dip is destructive summation; with
   `--cancel-check` a boost into it is BLOCKed (a dip both halves already have
   is not, and may be filled). The three captures must share one playback level.
+  A set only speaks for the range both halves play: a sub and midbass set clears
+  nothing above the bass, so add LEFT RIGHT BOTH before any boost higher up.
 - *Repeatability.* Two or more runs give bass, midrange and treble summaries
   plus a frequency profile in `capture.repeatability`. Pass that whole object
   to `predicted_vs_measured(..., repeatability=profile)` after re-capture:
@@ -2085,7 +2087,7 @@ setups are not compared by accident.
   is not cut to copy the other side's dip. `unresolved_regions` need diagnosis
   and listening, not forced matching. A proposed trim is still a listening
   decision; broad response differences can resemble a level offset.
-- *Image matching (1.32).* `lr-match --mode image` asks a different question:
+- *Image matching.* `lr-match --mode image` asks a different question:
   not which side is off the target, but where the left/right balance changes
   from band to band, which is what smears an image. Each side is judged
   against its OWN trend (a rolling median over three octaves inside the band),
@@ -2115,14 +2117,20 @@ setups are not compared by accident.
   `--objective level` remains available but must pass the tonal guards too.
   More output alone does not prove better sound or correct phase.
 
-**After every write: `verify`.** `pipeline.py verify --report <refine or
-propose JSON> --before <the captures it came from> --after <re-captures>
---dsp-rate 96000` judges each changed filter against the repeatability of
+**After every write: check it landed.** Several channels at once, or any level
+trim: use `umik-audit --retune-from`
+([how](polarity_flip_audit.md#did-the-whole-retune-land)). `verify` takes
+a trim out before it judges the EQ, so it cannot check the trim. EQ on one channel: `pipeline.py
+verify --report <refine or propose JSON> --before <the captures it came from>
+--after <re-captures> --dsp-rate <confirmed rate>` judges each changed filter against the repeatability of
 both the before and after runs in its own region, reports the target error
 before and after, and says per band: keep (confirmed), rethink (the change did
 not show up), re-capture (partly landed), or settle by blind A/B
-(inconclusive). `--bands F,Q,G ... --old-bands ...` when only some of a
-report's edits were written.
+(inconclusive). `--report` assumes every band in that report was written
+unchanged. If you wrote only some, or changed one, give the bands themselves with
+`--bands F,Q,G ... --old-bands ...`. If every band reads as not shown, first check
+that the new tune was loaded. `trace_changed: true` only says the two captures
+differ. It does not prove the new tune was playing.
 
 **Voicing last, by ear.** Once the corrections are verified, `pipeline.py
 voice-variants --afpx tuned.afpx --out-dir v --bass-channels <sub+midbass>
@@ -2135,7 +2143,7 @@ and keep only a repeatable preference; then record the voiced target for the
 next session. A variant that measures further from the curve but is preferred
 blind is a voicing choice, and the right one.
 
-**Order.** Check the tilt and voicing (§Voicing,) → set the bass LEVEL
+**Order.** Check the tilt and voicing (§Voicing) → set the bass LEVEL
 (`bass_balance`; a trim or sub amp gain, not bells) → choose the sub/midbass
 setting with `mmm-compare --objective balanced --repeat <baseline-repeat>`
 over the handover band, using the chosen target and unchanged reference →
@@ -2203,14 +2211,20 @@ audit turns those into checks per capture and across the set:
   for that FFT (87.5% at 64k): 32 averages is under 7 s. Under about 20 s the
   pass has not covered the head area evenly.
 - **Movement noise.** Input RMS minus the 22 Hz-22 kHz and >22 kHz parts is the
-  energy below 22 Hz. In an MMM capture it is mic handling, cable and air
-  movement, and its tail fills the lowest bass bands. As loud as the signal
-  is a problem; then the bass of that capture is not evidence.
+  energy below 22 Hz. In an MMM capture it is mostly mic handling, cable and air
+  movement, and its tail can fill the lowest bass bands. The audit works out how
+  much reaches the bass from a capture without the sub (`Ambient moving` is
+  best) and says from what frequency the bass is usable. With none in the set
+  it says so and does not guess.
 - **Mic headroom.** Input RMS plus pink noise's ~12 dB crest against the
   mic's clip point (forum-reported for the UMIK-1: about 115 dB SPL at 18 dB
   gain, 121 dB at 12 dB). A sub at 108 dB SPL RMS clips the mic's peaks.
-- **Infrasound.** A sub capture with as much energy below 22 Hz as in band is
-  reproducing infrasound: check for a subsonic high-pass.
+- **Infrasound.** The sub is blamed only when its capture has at least 6 dB more
+  energy below 22 Hz than every capture without the sub. Then check for a
+  subsonic high-pass. Otherwise it is mic movement, or the set cannot tell.
+- **Input volume.** At anything but 1.000 the file does not say whether REW
+  corrected for it. Captures at the same volume still compare. Check against an
+  SPL meter before relying on absolute SPL.
 - **Playback level in a triple.** The "both" capture sits near the power sum
   of its halves in dB A (dB C too, unless movement noise dominates it).
   Otherwise the volume moved and the triple is not a cancellation map.
@@ -2222,6 +2236,9 @@ audit turns those into checks per capture and across the set:
   system noise in the chain.
 - **Order and sittings** from the capture times (a gap over 20 minutes starts
   a new sitting).
+
+It takes files or a whole `.mdat`, not a folder. `next` runs the same audit, takes
+a folder, and is the normal way in.
 
 The report ends with a table of what each file can feed (tone EQ above a
 measured noise limit, bass decisions, comparisons, the cancel check, absolute
@@ -2244,8 +2261,19 @@ the report names the path to confirm with the user.
 `pipeline.py next --captures <everything> [--afpx <tune>] [--dsp-rate
 <confirmed rate>]` is the whole first step for a session that is handed
 captures and no instructions. It runs the audit above and lists every command
-the captures can feed, with arguments that run as printed. Since 1.33 it
-lists these by itself:
+the captures can feed, with arguments that run as printed. A file that is not a
+REW export, or a curve with no REW header, is skipped and named in `info`, and
+`unused` gives a reason for each capture no command reads.
+
+It lists these by itself:
+
+- **Repeats.** `System Sum` and `System Sum 2` (or `System Sum run 2`) are averaged
+  as repeats when they share a folder and a sitting. A name with `v2`,
+  `preset 2`, `stage 2`, `tune 2`, `before` or `after` is a different setting,
+  and so is a mono, louder or inverted capture. Those are never averaged.
+- **Volume and summation.** `emma-volume` when `System Sum` and `System Sum
+  Louder` are from the same folder and sitting. `coherence` for each left, right,
+  both set, and for the sub, the midbasses, and the two together.
 
 - **Left/right, in both modes.** For each consistent left, right, both set:
   `lr-match` in target mode, and in image mode with the pair together and the
@@ -2285,7 +2313,11 @@ lists these by itself:
   more than the report's judging margin (`margin_db`: 0.5 dB, or twice the
   measured repeatability when that is larger). Inside the margin the routes
   tie, `route` is `peq_alone` and the shelf is optional: a broad bell near
-  the top of the band has done the shelf's job. Nothing in `then_peq` is
+  the top of the band has done the shelf's job. When the whole range above
+  the crossover is high, `route` is `level_trim_first`, or `peq_alone` when
+  separate treble peaks fit better, or when a trim under 3 dB would gain little. With `level_trim_first`, the
+  bands that act on the tweeters wait in `needs_trial`: trim both tweeters,
+  re-capture, then run `propose` again. Nothing in `then_peq` is
   written; it shows what a second capture session is expected to buy. Once
   the shelf alone is written and re-captured, `verify --report <that report>
   --written shelf` checks it landed. A shelf is judged where it acts (every
@@ -2327,7 +2359,7 @@ default 300-6000 Hz band takes in the stopband above 3 kHz: target mode put
 the trim on the LEFT (-1.15 dB) and a cut at 1437 Hz, in the roll-off. The
 level notes say the right is 1.0 dB A louder, and inside the shared passband
 (150-1399 Hz) both modes trim the right. The band also sets the trend image
-mode judges against. Run out to 2000 Hz by hand (1.32), image mode kept a
+mode judges against. Run out to 2000 Hz by hand, image mode kept a
 third cut, left 809 Hz Q 8, as confirmed by 1.4 dB. With the band ending at
 1700 Hz the confirming captures show that peak by 0.9 dB, and at 1399 Hz by
 0.3 dB, under the 1.0 dB a narrow cut needs: the pair's level falls about
@@ -2340,8 +2372,8 @@ takes its mismatch from 3.09 to 3.02 dB.
 What the shelf route came to on the same capture. As `next` prints it (five
 bands, the midranges as the cancel check), the PEQ alone is predicted to
 reach 1.53 dB and the shelf then the PEQ 1.40 dB: 0.13 dB apart, a tie, so
-the shelf is reported as optional. With eight bands allowed (the 1.32
-figures) it was 1.39 against 1.01 dB, still inside the margin. The route
+the shelf is reported as optional. With eight bands
+allowed it was 1.39 against 1.01 dB, still inside the margin. The route
 goes to the shelf where the band budget is short: two bands, two peaks and a
 top end 6 dB hot gave 1.29 dB for the PEQ alone and 0.30 dB with the shelf
 first.
@@ -2446,8 +2478,8 @@ section showing no attenuation where the stated filter is already 3-12 dB
 down is `not_applied`. Pass `--floor`: movement noise in an XO capture's
 stopband otherwise reads as a shallower slope. The report records the
 PC-Tool characteristic index beside the measured family, which is how the
-unverified HPi/LPi codes get confirmed. It never writes a crossover; a
-section that differs is set by hand in PC-Tool.
+unverified HPi/LPi codes get confirmed. `xo-check` writes nothing. A
+slope or type that differs is set by hand in PC-Tool.
 
 ### Voicing for the listening level and the road
 
@@ -2706,8 +2738,8 @@ that ERB smoothing reported as flat (0.6 dB rms over 25–300 Hz against
 1.0 dB at 1/6 octave), so no correction could ever score. The *resolution
 lens* (`tunelib.resolution_smooth`) averages over the finer of one ERB and
 1/6 octave: 1/6 octave below ~3 kHz, ERB above, where ERB is already finer.
-Both commands now fit and judge on it by default (`--lens erb` restores the
-pre-1.27 judge).
+Both commands now fit and judge on it by default (`--lens erb` judges on ERB
+alone).
 
 **Two lenses must agree.** A finer lens sees more, including more
 position-specific structure, so it may find a fix but not buy it with
@@ -2722,7 +2754,7 @@ mic averages out). When MMM and sweeps disagree below 120 Hz, separate
 disagreement at 56 Hz was level (sweeps read the whole 40–63 Hz region
 2.5 dB lower), and bass level is a channel-level decision, not EQ.
 
-**What is written is judged as a set (1.28).** The fit pairs cuts with
+**What is written is judged as a set.** The fit pairs cuts with
 boosts, and a boost without evidence is then parked for a trial, so what is
 left was never judged on its own. `propose` first re-sizes each kept cut
 to what the fitting lens prefers without the parked boost (never deeper,
@@ -2738,7 +2770,7 @@ there averages a peak with the dip beside it, so cutting the peak always
 "costs timbre" while it evens out the notes. That exemption is a judgment,
 not a measurement: confirm it by ear.
 
-**A clear peak must not be lost in a large error (1.28).** The parsimony gate
+**A clear peak must not be lost in a large error.** The parsimony gate
 asks each band for 6% of the whole-band score. On a real capture that was far
 from target everywhere, a +7 dB peak at 622 Hz was worth 4.5% and was
 rejected, and a rejected cut ended the fit. On moving-mic captures a cut now
@@ -2747,7 +2779,7 @@ itself by 1 dB (`tunelib.local_cut_gain`), and a rejected cut blocks its
 region instead of ending the search. Fixed-sweep fitting keeps the old gate:
 a single mic spot's peaks may belong to the spot.
 
-**The judge shows both views (1.29).** The fitters work at 1/6 octave, but
+**The judge shows both views.** The fitters work at 1/6 octave, but
 `judging.scorecard` (the verdict in `propose`, `refine` and `verify`) reads at
 ERB. One bass note 6 dB hot and then fixed scores 0.49 dB of gain there, just
 under the 0.5 dB margin: a `tie`, whose standing advice was "keep the
@@ -2757,13 +2789,13 @@ that view improved, `tie_action` says so and sends the decision to the blind
 A/B instead of a revert. The verdict itself is unchanged. `verify` reports
 `target_error_db` in both views.
 
-**Two full-system runs by default (1.29).** `capture-plan` lists
+**Two full-system runs by default.** `capture-plan` lists
 `System Sum 2` in the tone plan. One run caps every filter at Q 4 and gives
 no repeatability; on the real capture one run proposed 636 Hz Q4 -5.25 where
 two proposed 633 Hz Q6 -7, and a 56/71 Hz peak-and-dip pair was only fixable
 with two. `next` already fits both runs jointly when it finds them.
 
-**Guided capture (1.30).** `rew_api.py capture-run --plan plan.json --out-dir
+**Guided capture.** `rew_api.py capture-run --plan plan.json --out-dir
 captures` walks the plan in REW: it names the capture, waits for Enter,
 watches the RTA's running sample count for the drop an averaging reset makes,
 times the pass and saves it under the plan's name, with a `capture_id` so
@@ -2772,7 +2804,7 @@ the levels and the reset stay with the person. A pass whose count only grew
 (the average still holds the previous setup) is refused, as is an average
 identical to the last one saved.
 
-**Near-identical bands are merged (1.29).** The fitters cap one band at
+**Near-identical bands are merged.** The fitters cap one band at
 +3 dB and then put a second band on the same spot for the rest (seen as
 70.6 Hz Q3.95 +1.75 and Q3.93 +1.5). `propose` now replaces such a pair with
 one band when the response is the same within 0.25 dB and the total stays
@@ -2852,7 +2884,13 @@ group that falls short gets no boost: cut the other groups instead. It is a
 prediction from specs that assumes DSP full scale drives each amplifier to
 its rating; routing-matrix gains are not included, and a measured
 `emma-volume` step outranks it. A group playing only part of the spectrum
-meets band peaks below the broadband peak: set `band_peak_offset_db`.
+meets band peaks below the broadband peak: set `band_peak_offset_db`. List one
+distance per channel, so each driver uses its own margin.
+
+A group can carry an `excursion` object with `sd_cm2`, `xmax_mm`, `fs_hz`,
+`hpf_hz`, `slope_db_oct`, `family` (LR or BW) and `dsp_rate_hz`. It gives
+displacement bounds only. An unknown filter section leaves transient safety
+unresolved, and the 4x peak estimate is a stress test.
 
 ## Judge by ear only at matched loudness, blind
 
@@ -2880,13 +2918,12 @@ choice the same way. Both are cheap to remove:
 4. `pipeline.py ab-result --key ab1/.ab_key.json --choices ...` reveals which
    was which, gives the chance probability, and appends to `ab1/ab_log.json`.
 
-**The match is a loudness figure, not a power sum (1.30).** Until 1.29 the
-predicted change was an audibility-weighted power sum. A power sum is
+**The match is a loudness figure, not a power sum.** A power sum is
 dominated by wherever the level is highest (in a car, the bass), while
 loudness adds compressed contributions across the ear's bands, of which the
 bass fills few. Checked against ISO 532-1 (Zwicker stationary loudness,
 diffuse field; pink programme through the default target at 80 dB) on nine
-typical changes, the old figure was off by 0.76 dB rms and 1.56 dB at worst:
+typical changes, a power-sum figure was off by 0.76 dB rms and 1.56 dB at worst:
 a +4 dB bass shelf read +1.85 dB louder where ISO 532-1 gives +0.29, a broad
 -6 dB cut at 137 Hz read -2.34 dB where it gives -1.13, and +2 dB of presence
 at 2.2 kHz read +0.27 where it gives +0.58. A blind A/B matched with it
@@ -2894,7 +2931,7 @@ played bass-cut candidates about 1 dB too loud and bass-up variants too
 quiet. `loudness.equal_loudness_change_db` (ISO 226 loudness level per ERB
 band, summed in sones) was within 0.11 dB of ISO 532-1 on all nine and moves
 0.1 dB or less between 70 and 90 dB. `propose`, `refine`, `voice-variants`
-and `voice-match` now report it; `propose` keeps the old figure as
+and `voice-match` now report it; `propose` keeps the power-sum figure as
 `prediction.level_change_energy_db`. It is a model checked against a
 standard, not a listening test: `voice-match` on real captures and the A/B
 itself still have the last word.
@@ -2904,18 +2941,32 @@ candidate that measures better but is not preferred blind is not kept on the
 strength of the measurement; one that is preferred blind but measures worse
 at the other positions is a voicing question, not a correction.
 
-## Crossover what-ifs: modelled, never written
+## Crossover what-ifs: model it before you move it
 
-This skill never writes a crossover, but a poorly placed corner or slope is one
+`probe` never writes a crossover (only a confirmed `crossover_freq` plan edit moves
+a Helix corner, never a slope or type), but a poorly placed corner or slope is one
 of the most audible faults in an active system, and saying nothing about it
 leaves the biggest lever unused. The exports were measured through the
 current crossover, so a candidate is modelled like any other change:
-multiply by H_new / H_old. `probe` takes it as a change on a driver:
+multiply by H_new / H_old.
+
+`probe --spec probe.json` reads timed sweeps of each driver, exported with
+phase. File paths are read from the folder the spec is in. List the junction at
+the old and the new corner, so both are judged, and move both sides of the
+crossover in one variant. The frequencies here only show the layout:
 
 ```json
-{"crossover": [{"kind": "hp",
-                "from": {"family": "LR", "slope_db_oct": 24, "hz": 3500},
-                "to":   {"family": "LR", "slope_db_oct": 24, "hz": 2800}}]}
+{"dsp_sample_rate_hz": 96000,
+ "drivers": {"mid": "FL Mid Sweep.txt", "tw": "FL Tweeter Sweep.txt"},
+ "junctions": [{"lower": "mid", "upper": "tw", "crossover_hz": 2500},
+               {"lower": "mid", "upper": "tw", "crossover_hz": 2000}],
+ "variants": [{"name": "both at 2000", "changes": {
+   "tw":  {"crossover": [{"kind": "hp",
+           "from": {"family": "LR", "slope_db_oct": 24, "hz": 2500},
+           "to":   {"family": "LR", "slope_db_oct": 24, "hz": 2000}}]},
+   "mid": {"crossover": [{"kind": "lp",
+           "from": {"family": "LR", "slope_db_oct": 24, "hz": 2500},
+           "to":   {"family": "LR", "slope_db_oct": 24, "hz": 2000}}]}}}]}
 ```
 
 `from` must be what PC-Tool shows for that channel — read it from the UI, not
@@ -2929,8 +2980,11 @@ for left/right balance and `positions` for 2-3 head positions — a better
 handover on one side only moves the image (`tradeoff`), and one that helps at
 one spot only is not an improvement. Lowering a high-pass raises that
 driver's excursion; check it (`hpf_excursion_risk`) before the user tries it at
-volume. A candidate the user likes is set by hand in PC-Tool, then re-measured
-and compared blind like any other change.
+volume, and ask for the driver's data-sheet Fs first. A corner the user likes can
+be written as a confirmed `crossover_freq` edit in its own file
+([rules](tune_plan_schema.md#crossover-corner-frequency)). A new slope or type is
+set by hand in PC-Tool. Either way, re-measure and compare blind like any other
+change.
 
 Two cheap ways to generate candidates worth probing:
 
@@ -2980,7 +3034,7 @@ the woofers also own, `pairs` for left/right, and `positions`: a change that
 improves the bass handover but moves the vocal image or helps at one head
 position only is not the improvement it looks like.
 
-**The top end: a shelf before a trim (1.32).** When 3-16 kHz sits above
+**The top end: a shelf before a trim.** When 3-16 kHz sits above
 target the cheap answers are a tweeter level trim, or a bell on each peak.
 `propose` tests one high-shelf cut on the full-system response (corners
 2.5-10 kHz, Q 0.7, never a boost, never deeper than 1 dB past the
@@ -2995,7 +3049,7 @@ or `not_needed`. On the 2026-07-14 capture the excess was 6-12 kHz while
 PEQ fit reached 1.01 dB instead of 1.39 where the cancel check let a boost in,
 and 1.93 instead of 1.97 with cuts only. `--shelf-first` shows that fit as a
 preview: its bands were fitted on a predicted response, the report is marked
-`preview_only` and `verify` refuses it. Since 1.33 the command attaches that
+`preview_only` and `verify` refuses it. The command attaches that
 preview itself and rules between the two routes (§From captures to a tune):
 only where the shelf route wins by more than the judging margin is the
 advice to write the shelf alone (tweeter channels, end shelf slot),
@@ -3052,7 +3106,9 @@ highway masking. Five guardrails close that gap:
   Raising the subwoofer knob alone against highway road noise pushes the
   acoustic crossover upward and drags bass rearward. Apply driving low shelves
   (`~+1.5 to +2.0 dB @ 90–110 Hz, Q ~0.65`) identically across **both** sub and
-  front midbass channels (using the single-PEQ fallback when Slot 0 is occupied).
+  front midbass channels (using the single-PEQ fallback when Slot 0 is occupied),
+  but only when the parked baseline is lean in mono upper bass; a warm one takes
+  a small lift on the sub alone (`by_ear_voicing.md` step 6).
   Leave treble flat first; only add a gentle `-1.0 dB @ 3–4 kHz` shelf if a real
   drive exposes `2–5 kHz` fatigue.
 - **Cross-date validation discipline:**

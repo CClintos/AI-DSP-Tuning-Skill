@@ -67,7 +67,7 @@ driver. Example with illustrative capture numbers and bands in Hz:
   union of hold reasons in across_sums. Empty trial flags never override
   the excess delay guard, mixed capture status or missing release evidence.
 
-## Applying the findings in 1.42
+## Applying the findings
 
 Pass the original version 1 manifest containing just the midbass section
 via `--midbass-spec review.json` to propose, refine, stereo-refine, mmm-align,
@@ -118,11 +118,11 @@ cannot prove independence. Never combine unrelated sessions.
   local loss, and stability at listening level. Re-measure the combined
   system and compare level-matched before retaining an edit.
 
-## Comparing hearing-weighted candidates in 1.43
+## Comparing hearing-weighted candidates
 
-Use the same common-eq command. Cuts remain the default. The 1.42 search
+Use the same common-eq command. Cuts remain the default. The broad search
 runs first. See search.hearing_search.seed and moves for changes made by
-1.43. The second pass revisits each selected bell once, in order, with
+the hearing-weighted second pass. That pass revisits each selected bell once, in order, with
 the other bells in place. Frequency moves up to 1/12 octave either way.
 The objective is the worst fit capture's reduction in a blend of ERB
 (50%), finer resolution (25%) and unsmoothed (25%) target RMS. These
@@ -144,11 +144,11 @@ explore narrower positive bells up to Q8 within that ceiling. Changes
 above 1.5 dB or Q5 require a trusted phase band and an ALLOW verdict
 without low-confidence flags on each fitting sweep. A missing objection
 cannot rule out cancellation. The extended trial always has empty
-plan_edits. For RTA use the separate 1.44 checks below.
+plan_edits. For RTA use the separate MMM checks below.
 The operator must check that paths are common and linear, verify clean
 headroom, and test independent repeats at matched listening level.
 
-## MMM-only common EQ in 1.44
+## MMM-only common EQ
 
 Measure the complete system with its current DSP active. Use periodic pink noise,
 octave RTA, power averaging (Forever), fixed input and generator gain, no SPL

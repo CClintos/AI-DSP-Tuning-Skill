@@ -456,7 +456,8 @@ def command(args):
         s = 0 if e['side'] == 'left' else 1
         e['channel'] = selected[s]
         e['slot_index'] = entries[s][e['index']][0]
-    result.update(fit_band_hz=list(band),source_afpx=args.afpx, channels=selected, junction_guards=guards,
+    result.update(fit_band_hz=list(band),source_afpx=args.afpx,
+                  source_afpx_sha256=pipeline._sha256_file(args.afpx), channels=selected, junction_guards=guards,
                   apply_recommendation=('keep_current' if result['unchanged'] else
                     'hold_for_review' if pan_hold or any(g['status'] != 'assessed' for g in guards) else 'review_edits'),
                   notes=['Missing Both or timed junctions holds any change. A driver pair is not the full system.',

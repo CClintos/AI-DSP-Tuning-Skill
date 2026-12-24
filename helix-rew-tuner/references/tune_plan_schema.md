@@ -27,7 +27,7 @@ trim requests are refused during validation before a file is staged. Delay
 equality is numeric (`"00"` and `0` are the same sample count), and a relative
 `0.0` dB trim is always a no-op regardless of how the stored linear level is
 spelled in XML.
-Crossover slope/type/bypass edits and polarity edits are not part of version 1 and are always refused. Corner-frequency updates on already-engaged Helix `.afpx` crossovers use the dedicated `crossover_freq` edit kind below.
+Crossover slope/type/bypass edits and polarity edits are not part of version 1 and are always refused. Corner-frequency updates on already-engaged Helix `.afpx` crossovers use the dedicated `crossover_freq` edit kind below. A corner move also turns the phase at that junction, and the predicted sum is magnitude-only: treat it as a phase change, put it in its own file and re-measure the junction.
 
 ### Crossover corner frequency
 
@@ -42,7 +42,10 @@ Crossover slope/type/bypass edits and polarity edits are not part of version 1 a
 }
 ```
 
-Targets an **already-engaged, non-bypassed** crossover slot (`T` in `9`, `15`, `16`; `G != 0`; `FilBy != "1"`) and updates **only** `F`. Slope (`G`), type (`T`), `Q`, `FilBy`, and `<OC>` header attributes (`HPi`/`LPi`/`hpBy`/`lpBy`) stay byte-identical. High-pass corners enforce driver protection: with `driver_fs_hz`, `F >= 1.1 * Fs` for slopes `-24 dB/oct` or steeper (else `F >= Fs`); without `driver_fs_hz`, lowering by more than one octave or lowering a tweeter HPF (`>= 1500 Hz`) below `1200 Hz` is refused. Requires `confirmations[edit.id] = true`. Treated as EQ-domain (may share a plan with `filter_slot` PEQ edits, never with `delay_samples` or `phase_rotation`).
+Targets an **already-engaged, non-bypassed** crossover slot (`T` in `9`, `15`, `16`; `G != 0`; `FilBy != "1"`) and updates **only** `F`. Slope (`G`), type (`T`), `Q`, `FilBy`, and `<OC>` header attributes (`HPi`/`LPi`/`hpBy`/`lpBy`) stay byte-identical. `hpBy`/`lpBy` on the `<OC>` header must not be `"1"`. High-pass corners enforce driver protection. With `driver_fs_hz`, lowering a corner needs `F >= 1.1 * Fs`. A tweeter needs `1.5 * Fs` at -18 dB/oct and `2 * Fs` at -12 dB/oct, and lowering one at -6 dB/oct is refused with or without `driver_fs_hz`. When raising a corner, the floor is `1.1 * Fs` at -24 dB/oct or steeper and `Fs` for shallower slopes. Without `driver_fs_hz`, lowering by more than one octave is refused, and so is taking a tweeter high-pass below 1200 Hz, even in small steps. A plan is also refused if the low-pass ends up less than half an octave above the high-pass, or a subwoofer low-pass is raised above 200 Hz. Requires `confirmations[edit.id] = true`. The manifest's `warnings` give the estimated phase turn.
+
+- **Ask for the driver's data-sheet Fs before lowering any high-pass**, and pass it as `driver_fs_hz`. Without it, apply warns that driver protection is not confirmed, even when it accepts the plan. The floors above are hard limits, not targets. `umik-audit` calls a tweeter high-pass safe from `1.8 * Fs` up: treat anything lower as a low-volume trial (apply warns there too), and check the slope first (`hp_slope_db_oct` in `afpx.py channels <tune> --json`).
+- Move the matching corner of the neighbour driver in the same plan when the crossover itself is moving. Apply refuses a corner edit beside a `delay_samples` or `phase_rotation` edit. It accepts PEQ beside one, but do not mix them: crossover alone, re-measure, then EQ.
 
 ## Edit objects
 
@@ -156,6 +159,41 @@ Immediately before exclusive output creation, apply also re-hashes the current
 source path and refuses if it changed during validation/application; this final
 check is a mutation guard and never becomes the apply input. Exclusive creation
 also refuses an output path that appears after validation instead of replacing it.
+Copy each `plan_edits` entry unchanged, including `expect` (the slot's T, F, Q
+and G when the edit was worked out). For an edit built by hand, add `expect`
+from `afpx.py inspect`. If apply says the slot now holds something else, run the
+proposal again on the current file. Do not delete `expect` to get past it.
+
+A `filter_slot` edit is refused when the channel's EQ is bypassed (`EqBy="1"`),
+or when the slot holds a filter type the tool does not know, because that may be
+a crossover: change it in PC-Tool.
+A T=1 slot with gain is a graphic-EQ band, not a free slot: overwriting or
+clearing it needs `type_code` and `"replace_graphic_band": true`. A PEQ in a
+free slot needs `type_code` `"17"`.
+
+Apply refuses EQ plus output level raised above +6 dBFS, a boost that breaks the
+recorded guards, and a delay over 2880 samples. It also refuses boosts that add
+up to more than +6 dB well below the channel's high-pass, and warns above +3 dB
+there, because they work against the driver's protection. Read every entry in the
+manifest's `warnings` to the user before they load the file. The common ones:
+
+- **A channel peaks above 0 dBFS.** Trim that channel, or check the input level
+  leaves room for it. `review.peaks` gives `net_peak_dbfs` for each edited
+  channel. It leaves out input level and routing, so a low figure does not prove
+  that nothing clips.
+- **Stored graphic-EQ bands.** `net_peak_with_graphic_eq_dbfs` is the peak if
+  they also play. The file cannot show whether they do: check the channel's EQ
+  page in PC-Tool.
+- **Sub outputs that were the same are now different.** Twin subs need the same
+  change on both, unless you mean to treat them differently.
+- **An active filter was replaced** by a PEQ, shelf or all-pass, or a delay is
+  long. Check it was meant.
+
+`review.guards: none recorded for this tune file` means the guards were not
+checked. They are stored beside one tune file, for example
+`car.afpx.tuner_session.json`. After each apply, and after renaming or
+copying a tune, save them again for the new file: `pipeline.py session save --tune <new file> --answers <the same answers>`.
+
 Apply prints a JSON manifest with source/output hashes, normalized edits, each
 matching writer verification, `roundtrip_lint`, and
 `"predicted_not_measured": true`. Loading the output into the DSP and

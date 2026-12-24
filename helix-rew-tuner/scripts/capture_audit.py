@@ -46,18 +46,90 @@ ROLE_SEARCH_HZ = {'tweeter': (1500.0, 20000.0), 'mid': (150.0, 8000.0),
 FLOOR_GUARD_OCT = 2.0          # a stopband this far past the passband edge is floor
 NOISE_LF_HZ = 100.0            # below this, stopband energy is handling/air, not leakage
 NOISE_LF_MOVING_HZ = 300.0     # ... and below this when the capture shows movement noise
+MOVEMENT_BANDS_HZ = (25.0, 31.5, 40.0, 50.0, 63.0)
+MOVEMENT_ERROR_DB = 1.0        # movement noise adding more than this spoils a bass band
+MOVEMENT_REF_WITHIN_DB = 10.0  # a capture with much less movement says nothing about this one
+INFRASOUND_OVER_SET_DB = 6.0   # below-22 Hz energy a sub adds over the captures without it
 HF_RISE_DB = 15.0              # a low-passed solo rising this much from 10 to 17-21 kHz
 HF_SET_EXCESS_DB = 10.0        # ... or this far above the set's other low-passed solos up there
 
 
 # ------------------------------------------------------------------ helpers
+_JOIN = re.compile(r'\+|&|\band\b|\bplus\b|\bwith\b')
+_DRIVER_NAMES = (('sub', r'\bsub ?woofers?\b|\bsub ?bass\b|\bsubs?\b'),
+                 ('midbass', r'\bmid ?bass(?:es)?\b|\bmid ?woofers?\b|\bwoofers?\b|\bmb\b'),
+                 ('tweeter', r'\btweeters?\b|\btweet\b|\btw\b'),
+                 ('mid', r'\bmid ?ranges?\b|\bmids?\b|\bmr\b'))
+# Also words for a place or a kind of driver ("Low Mid L", "Door Mid"): alone in their
+# part of a joined name ("Lows + Highs") they name a driver of their own.
+_LOOSE_NAMES = (('midbass', r'\b(?:doors?|lows?)\b'), ('tweeter', r'\b(?:highs?|hi)\b'),
+                ('rear', r'\brears?\b'), ('full', r'\b(?:system|sum|full|stage|all|front)\b'))
+
+
+def _drivers_named(low):
+    """Every driver group a (lower-case) name says is playing: "Sub Midbass
+    Both" and "Front L Tweeter + Mid" are two drivers in one capture."""
+    found, parts = set(), _JOIN.split(low)
+    for i, part in enumerate(parts):
+        here, rest = set(), part
+        for driver, words in _DRIVER_NAMES:
+            rest, n = re.subn(words, ' ', rest)
+            if n:
+                here.add(driver)
+        if not here and len(parts) > 1 and not (       # "Front L + R Mids" is one pair of mids
+                i + 1 < len(parts) and re.match(r'\s*(?:l|r|left|right)\b', parts[i + 1])):
+            here = {next((d for d, words in _LOOSE_NAMES if re.search(words, part)), None)} - {None}
+        found |= here
+    if found - {'full'} and re.search(r'\bsystem sum\b', low):
+        found.add('full')                              # "System Sum Sub Inverted" is not the sub alone
+    return found
+
+
+_THING = (r'(?:sub ?woofers?|subs?|rears?|front|mid ?bass(?:es)?|mid ?ranges?|mids?|woofers?|tweeters?|tw|'
+          r'left|right|engine|fan|air ?con|ac|p?eq|xo)(?: (?:l|r|left|right))?')
+_MUTED = re.compile(r'\b(%s(?:\s*(?:\+|&|\band\b)\s*%s)*) (?:off|muted?)\b|\b(?:no|without|w o) (%s)\b'
+                    % (_THING, _THING, _THING))
+# low/high about the playback or a filter, not a driver
+_LEVEL_WORDS = re.compile(r'\b(?:low|high|hi)(?:er)? (?:volume|vol|level|gain|pass)\b|'
+                          r'\b(?:volume|vol|level|gain) (?:low|high|hi)\b')
+# where the mic was, not which speaker played; capture-plan's "Ear LR" is speaker L, ear R
+_PLACE = re.compile(r'\b(left|right|l|r) (?:hand )?(ear)\b|\b(left|right|l|r|driver|drivers|passenger) '
+                    r'(?:side )?(seat)\b')
+_EAR_PLAN = re.compile(r'\bear ([lr])([lr])\b')
+_TEST_NOISE = re.compile(r'\b(?:pink|white)(?: periodic| random)? noise\b|\bperiodic noise\b')
+
+
 def role_from_name(name):
     """{'driver', 'side', 'stage', 'ambient'} guessed from a capture name
     ("LF Mid RAW", "Front Left Tweeter", "Both Mids", "System Sum"). A guess
-    for grouping and search ranges -- the user's labels win."""
-    low = ' %s ' % re.sub(r'[_\-./]+', ' ', (name or '').lower())
+    for grouping and search ranges -- the user's labels win.
+    'drivers' is every driver named and 'combined' says there is more than
+    one: such a capture is no driver's solo. 'inverted' is a polarity test.
+    'muted' is what the name says was switched off ("Front L (sub off)").
+    'position' is an ear or a seat the mic was at ("left ear"), never a side."""
+    low = ' %s ' % re.sub(r'[_\-./]+', ' ', (name or '').lower().replace('midbass/mid', 'midbass'))
+    long = {'l': 'left', 'r': 'right'}
+    position = None
+    ear = _EAR_PLAN.search(low)
+    place = _PLACE.search(low)
+    if ear:
+        position = long[ear.group(2)] + ' ear'
+        low = low.replace(ear.group(0), ear.group(1))
+    elif place:
+        where = place.group(1) or place.group(3)
+        position = '%s %s' % (long.get(where, where), place.group(2) or place.group(4))
+        low = _PLACE.sub(' ', low)
+    muted = []
+
+    def mute(m):
+        muted.append(m.group(1) or m.group(2))
+        return ' '
+    low = _LEVEL_WORDS.sub(' ', _TEST_NOISE.sub(' ', _MUTED.sub(mute, low)))
+    if re.search(r'\bsystem\b', low):
+        low = re.sub(r'\b(?:low|high|hi)\b', ' ', low)
     has = lambda *words: any(re.search(r'\b%s\b' % w, low) for w in words)
-    ambient = has('ambient', 'noise', 'silence', 'floor', 'background', 'off')
+    ambient = has('ambient', 'silence', 'background', 'noise floor',
+                  '(?:system|system sum|generator|gen|music|source|everything|all|amps?|power|noise) off')
     if has('sub', 'subwoofer', 'subs'):
         driver = 'sub'
     elif has('midbass', 'mid bass', 'midbasses', 'woofer', 'woofers', 'mb', 'door', 'low', 'lows'):
@@ -82,7 +154,21 @@ def role_from_name(name):
     else:
         side = None
     stage = next((s.upper() for s in ('raw', 'xo', 'eq') if has(s)), None)
-    return {'driver': driver, 'side': side, 'stage': stage, 'ambient': bool(ambient)}
+    off = ' '.join(muted)
+    if stage is None and re.search(r'\bxo\b', off):
+        stage = 'RAW'
+    elif stage in (None, 'EQ') and re.search(r'\bp?eq\b', off):
+        stage = 'XO'
+    # "noise" or "off" beside a driver, a side or "sum" describes a capture that is playing
+    playing = side in ('left', 'right') or driver not in (None, 'full') or has('sum', 'stage', 'both')
+    if has('noise', 'floor', 'off') and not playing:
+        ambient = True
+    if re.fullmatch(r'(?:(?:engine|fan|ac|air ?con) ?)+', off) and not re.search(r'[a-z]', low):
+        ambient = True                                 # "Engine off" and nothing else
+    drivers = _drivers_named(low)
+    return {'driver': driver, 'side': side, 'stage': stage, 'ambient': bool(ambient),
+            'drivers': sorted(drivers), 'combined': len(drivers) > 1,
+            'inverted': has(r'(?<!non )(?<!not )(?:inverted|invert|inv|flipped|reversed)'), 'muted': muted, 'position': position}
 
 
 def band_levels(freqs, db, centres, half_oct=1.0 / 6.0):
@@ -180,7 +266,13 @@ def load_capture(path, label=None, band=None):
     # A RAW capture plays the driver with its crossover bypassed: full range,
     # so its name says nothing about where it stops.
     if band is None and role['driver'] and role['driver'] not in ('full', 'rear')             and not role['ambient'] and role['stage'] != 'RAW':
-        band = passband(f, s, role['driver'])
+        if role['combined']:                          # from the lowest edge to the highest of its drivers
+            edges = [] if set(role['drivers']) & {'full', 'rear'} else [
+                passband(f, s, d) for d in role['drivers']]
+            if edges and all(edges):
+                band = (min(e[0] for e in edges), max(e[1] for e in edges))
+        else:
+            band = passband(f, s, role['driver'])
     return {'path': path, 'name': name, 'freqs': f, 'db': s, 'header': hdr, 'rew': rew,
             'role': role, 'passband': band}
 
@@ -198,6 +290,9 @@ def expand(paths):
     out = []
     for p in paths:
         base, sel = mdat.split_spec(p)
+        if os.path.isdir(p):
+            raise ValueError('%s is a folder: give the capture files, or run `pipeline.py next --captures %s`, '
+                             'which finds them and runs this audit too' % (p, p))
         if sel is None and base.lower().endswith('.mdat'):
             out.extend('%s::#%d' % (base, m['index']) for m in mdat.load(base))
         else:
@@ -342,12 +437,13 @@ def check_capture(cap, overlap=None, min_length_s=MIN_CAPTURE_S):
         if role['driver'] == 'sub' and not role['ambient'] and below >= inband - 3.0:
             flags.append(_flag('warn', 'infrasound',
                                'as much energy below 22 Hz (%.1f dB) as in band (%.1f dB) on a sub '
-                               'capture: the sub is reproducing infrasound -- check for a subsonic '
-                               'high-pass; it frees headroom and cuts excursion' % (below, inband)))
+                               'capture: mic movement or the sub itself, one file cannot tell. Run '
+                               'capture-audit on it with a moving capture made with the generator off'
+                               % (below, inband)))
         elif below >= inband - 6.0:
             flags.append(_flag('problem', 'handling_noise',
                                '%.1f dB below 22 Hz against %.1f dB in band: mic movement, handling or '
-                               'air noise as loud as the signal. Its tail fills the bass: keep the '
+                               'air noise as loud as the signal. Its tail can fill the bass: keep the '
                                'cable still, move the mic slowly, close vents and windows' % (below, inband)))
         elif below >= inband - 15.0:
             flags.append(_flag('warn', 'handling_noise',
@@ -366,9 +462,9 @@ def check_capture(cap, overlap=None, min_length_s=MIN_CAPTURE_S):
     vol = src.get('input_volume')
     if vol is not None and abs(vol - 1.0) > 1e-3:
         flags.append(_flag('info', 'input_volume',
-                           'input volume %.3f: a UMIK cal file assumes 100%%, so absolute SPL reads '
-                           '%.1f dB low (relative comparisons at the same volume are fine)'
-                           % (vol, -20 * math.log10(vol))))
+                           'input volume %.3f: the file does not say whether REW corrected for it. '
+                           'Check against an SPL meter before relying on absolute SPL (comparisons '
+                           'at the same volume are fine)' % vol))
     above = lv.get('above_22k_db')
     if above is not None and above > 45.0:
         flags.append(_flag('warn', 'ultrasonic',
@@ -418,6 +514,98 @@ def check_capture(cap, overlap=None, min_length_s=MIN_CAPTURE_S):
     return flags, length, assumptions
 
 
+def _without_sub(cap):
+    """True when the name says the sub was not playing."""
+    role = cap['role']
+    if role['driver'] == 'sub':
+        return False
+    return role['ambient'] or role['driver'] in ('tweeter', 'mid', 'midbass', 'rear') or (
+        role['driver'] == 'full' and not re.search(r'\b(system|sum|full|all)\b',
+                                                   re.sub(r'[_\-./]+', ' ', cap['name']), re.I))
+
+
+def _below_22(cap):
+    return (cap['rew']['levels'] or {}).get('below_22_db')
+
+
+def movement_error(cap, caps):
+    """{band Hz: dB the mic-movement noise adds} for one capture, or None when
+    the set cannot say. The share of the below-22 Hz energy that reaches each
+    bass band is read from this set's own captures without the sub, moved about
+    as much and made at the same RTA resolution; the worst of them counts.
+    Movement noise falls with frequency, so a rise is a driver starting to play."""
+    below = _below_22(cap)
+    if below is None:
+        return None
+    rta = settings(cap)['rta']
+    shares = []
+    for ref in caps:
+        lvl = _below_22(ref)
+        if (ref is cap or not _without_sub(ref) or lvl is None or settings(ref)['rta'] != rta
+                or lvl < below - MOVEMENT_REF_WITHIN_DB):
+            continue
+        share = band_levels(ref['freqs'], ref['db'], MOVEMENT_BANDS_HZ) - lvl
+        if np.all(np.isfinite(share)):
+            shares.append(np.minimum.accumulate(share))
+    if not shares:
+        return None
+    noise = below + np.max(shares, axis=0)
+    out = {}
+    for hz, level, n in zip(MOVEMENT_BANDS_HZ, band_levels(cap['freqs'], cap['db'], MOVEMENT_BANDS_HZ), noise):
+        if cap['passband'] and hz < cap['passband'][0]:
+            continue
+        if not np.isfinite(level):
+            return None
+        out[hz] = -10.0 * math.log10(1.0 - 10.0 ** ((n - level) / 10.0)) if n < level - 0.01 else math.inf
+    return out or None
+
+
+def _movement_flags(cap, row, caps):
+    """Settle the below-22 Hz flags of a capture with bass in it from the rest of the set."""
+    flag = next((fl for fl in row['flags'] if fl['code'] in ('infrasound', 'handling_noise')), None)
+    if flag is None or cap['role']['ambient'] or cap['role']['driver'] not in ('sub', 'full', 'midbass'):
+        return
+    below, inband = _below_22(cap), cap['rew']['levels']['unw_22_22k_db']
+    if flag['code'] == 'infrasound':
+        # a plain "Ambient" may be a still mic, which says nothing about movement
+        others = [_below_22(c) for c in caps if c is not cap and _without_sub(c) and _below_22(c) is not None
+                  and (not c['role']['ambient'] or re.search(r'moving', c['name'], re.I))]
+        if others and below >= max(others) + INFRASOUND_OVER_SET_DB:
+            flag['text'] = ('%.1f dB below 22 Hz against %.1f dB in band, and %.0f dB more than any capture '
+                            'without the sub: the sub is reproducing infrasound -- check for a subsonic '
+                            'high-pass; it frees headroom and cuts excursion'
+                            % (below, inband, below - max(others)))
+            return
+        flag['code'] = 'handling_noise'
+        flag['text'] = ('%.1f dB below 22 Hz against %.1f dB in band: %s' % (
+            below, inband, 'captures without the sub read about the same, so this is mic movement, not the sub'
+            if others else 'mic movement or the sub itself, this set cannot tell'))
+    error = movement_error(cap, caps)
+    if error is None:
+        flag['text'] += ('. How much reaches the bass was not checked: add a capture with the generator off '
+                         'and the same mic movement (Ambient moving)')
+        return
+    good = None
+    for hz in reversed(list(error)):
+        if error[hz] > MOVEMENT_ERROR_DB:
+            break
+        good = hz
+    row['movement_error_db'] = {'%g' % hz: None if math.isinf(e) else round(e, 1) for hz, e in error.items()}
+    row['bass_usable_from_hz'] = good
+    start = '%.1f dB below 22 Hz against %.1f dB in band: mic movement' % (below, inband)
+    if good is None:
+        flag['text'] = start + (' reaches the bass and adds more than %g dB there. Keep the cable still, move '
+                                'the mic slowly, close vents and windows, and capture again' % MOVEMENT_ERROR_DB)
+    elif good == min(error):
+        flag['level'] = 'info'
+        flag['text'] = start + (', but it adds %.1f dB at most to the bass bands from %g Hz up: the bass is usable'
+                                % (max(error.values()), good))
+    else:
+        flag['level'] = 'warn'
+        flag['text'] = start + (' adds more than %g dB below %g Hz: use the bass from %g Hz up'
+                                % (MOVEMENT_ERROR_DB, good, good))
+
+
 def _sittings(caps):
     dated = [(c['rew'].get('date'), i) for i, c in enumerate(caps)]
     if any(d is None for d, _ in dated):
@@ -439,7 +627,7 @@ _SIDE_WORDS = {'left', 'right', 'both', 'l', 'r', 'lf', 'rf', 'fl', 'fr', 'lh', 
 
 
 def _name_tokens(name):
-    return {t for t in re.split(r'[^a-z0-9]+', (name or '').lower()) if t} - _SIDE_WORDS
+    return {t for t in re.split(r'[^a-z0-9]+', (name or '').lower()) if t} - _SIDE_WORDS - {'off'}
 
 
 def find_triples(caps):
@@ -452,10 +640,13 @@ def find_triples(caps):
     groups = {}
     for i, x in enumerate(caps):
         r = x['role']
-        if r['ambient'] or r['side'] not in ('left', 'right', 'both'):
+        if (r['position'] or '').endswith('ear'):
+            continue                       # two ears of one speaker are not two sides
+        if r['ambient'] or r['inverted'] or r['side'] not in ('left', 'right', 'both'):
             continue
-        groups.setdefault((r['driver'], r['stage']), {'left': [], 'right': [], 'both': []})[r['side']].append(i)
-    for (_driver, _stage), g in groups.items():
+        what = tuple(r['drivers']) if r['combined'] else r['driver']
+        groups.setdefault((what, r['stage'], r['position']), {'left': [], 'right': [], 'both': []})[r['side']].append(i)
+    for _key, g in groups.items():
         if len(g['left']) != 1 or len(g['right']) != 1 or not g['both']:
             continue
         a, b = g['left'][0], g['right'][0]
@@ -516,6 +707,8 @@ def audit(paths, labels=None, bands=None, overlap=None, triples=None, min_length
                      'settings': settings(cap), 'levels': cap['rew']['levels'],
                      'capture_length_s': None if length is None else round(length, 1),
                      'length_assumptions': assumptions, 'flags': flags})
+    for cap, row in zip(caps, rows):
+        _movement_flags(cap, row, caps)
     tops = [c['hf_top_db'] for c in caps if c.get('hf_top_db') is not None]
     if len(tops) >= 3:
         ref = float(np.median(tops))
@@ -666,7 +859,8 @@ def _twin_floors(freqs, caps):
         for b in caps[i + 1:]:
             ra, rb = a['role'], b['role']
             if not (a['passband'] and b['passband'] and ra['driver'] and ra['driver'] == rb['driver']
-                    and {ra['side'], rb['side']} == {'left', 'right'} and ra['stage'] == rb['stage']):
+                    and ra['drivers'] == rb['drivers']
+                    and ra['position'] == rb['position'] and {ra['side'], rb['side']} == {'left', 'right'} and ra['stage'] == rb['stage']):
                 continue
             fa = stopband_floor(freqs, [a])['floor_db']
             fb = stopband_floor(freqs, [b])['floor_db']
@@ -701,14 +895,21 @@ def _usable(cap, row, profile, triples):
     problems = [f['code'] for f in row['flags'] if f['level'] == 'problem']
     use = {}
     limit = row.get('noise_limited_below_hz')
+    bass_from = row.get('bass_usable_from_hz')
+    # settled by the set: movement noise only spoils the bands under bass_from
+    partial = bass_from is not None and codes['handling_noise']['level'] == 'warn'
+    if partial:
+        limit = max(limit or 0, bass_from)
     if not problems:
         use['tone_eq'] = True if not limit else 'above %d Hz (noise-limited below)' % limit
     elif set(problems) == {'handling_noise'}:
         use['tone_eq'] = 'above %d Hz only: movement noise below' % max(limit or 0, 100)
     else:
         use['tone_eq'] = 'no: %s' % ', '.join(problems)
-    bass_block = [c for c in ('handling_noise', 'mic_clip_risk', 'infrasound') if c in codes]
-    use['bass_decisions'] = True if not bass_block else 'no: %s' % ', '.join(bass_block)
+    bass_block = [c for c in ('handling_noise', 'mic_clip_risk', 'infrasound') if c in codes
+                  and not (c == 'handling_noise' and bass_from is not None)]
+    use['bass_decisions'] = ('above %g Hz (movement noise below)' % bass_from if partial else True) \
+        if not bass_block else 'no: %s' % ', '.join(bass_block)
     mixed = [k for k in ('rta', 'export_smoothing', 'mic_serial', 'fft_length') if k in profile['differs']]
     use['comparisons'] = True if not mixed else 'only within matching settings: %s differ' % ', '.join(mixed)
     in_triple = [t for t in triples if cap['name'] in t['files']]
@@ -717,7 +918,7 @@ def _usable(cap, row, profile, triples):
             'no: the triple\'s level or smoothing does not match'
     vol = cap['rew']['source'].get('input_volume')
     use['absolute_spl'] = True if vol is None or abs(vol - 1.0) < 1e-3 else \
-        'offset: input volume %.3f (cal assumes 1.000)' % vol
+        'not checked: input volume %.3f, compare with an SPL meter' % vol
     return use
 
 

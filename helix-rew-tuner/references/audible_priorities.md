@@ -99,7 +99,7 @@ Use controlled_listening and stereo_replay separately from raw trial totals.
 Keep development and held-out recordings separate. A missing vote is unknown.
 
 
-## 1.40 decisions
+## Ranking and hold decisions
 
 - For existing-bank MMM refinement compare the anchored search, a centred
   perceptual search and a centred fine-resolution search. Rank eligible

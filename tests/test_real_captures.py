@@ -97,7 +97,10 @@ class RealAudit(unittest.TestCase):
         set_codes = {f["code"] for f in self.report["set"]["flags"]}
         self.assertIn("mixed_export_smoothing", set_codes)
         self.assertIn("twin_floor_mismatch", set_codes)
-        self.assertIn("infrasound", self.codes("Subwoofer"))
+        # both midranges alone read 74.1 dB below 22 Hz, the sub 70.9: mic movement
+        self.assertNotIn("infrasound", self.codes("Subwoofer"))
+        self.assertIn("handling_noise", self.codes("Subwoofer"))
+        self.assertEqual(self.by["System Sum"]["usable_for"]["bass_decisions"], "no: handling_noise")
         for name in self.by:
             with self.subTest(name=name):
                 self.assertIn("short_capture", self.codes(name))        # 25-32 averages: ~5-7 s

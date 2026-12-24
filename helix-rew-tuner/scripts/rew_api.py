@@ -338,6 +338,8 @@ def run_capture_plan(reader, captures, out_dir, seconds=25.0, ask=input, say=pri
             results.append({'name': name, 'status': 'exists', 'file': path})
             continue
         say('[%d/%d] %s -- %s' % (i, total, name, cap.get('what', '')))
+        if cap.get('noise'):
+            say('      noise: ' + cap['noise'])
         if cap.get('how'):
             say('      ' + cap['how'])
         row = None

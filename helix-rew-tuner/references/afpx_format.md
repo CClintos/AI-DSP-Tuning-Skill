@@ -296,3 +296,16 @@ dict/sorted-tuple), not byte-wise. `afpx.roundtrip_lint` and
 2. Validate every PEQ with `tunelib.validate_peq_band(F, Q, G)`.
 3. Re-encode, decode back, and run `afpx.roundtrip_lint(old, new, expect_changed=N)`.
 4. Confirm delays + crossovers unchanged and only the intended slots differ.
+
+## Bypass flags and graphic-EQ bands
+
+- `.afpx` files store a section bypass on the `<OC>` header: `hpBy`, `lpBy` and
+  `EqBy`. `FilBy` is the `.pct6` form. `hpBy="1"` or `lpBy="1"` with the slope
+  OFF (`G="0"`) is normal. With a slope set, that crossover is not filtering.
+- `semantic_xover_key` also covers `hpBy`, `lpBy`, `EqBy`, `HPi` and `LPi`.
+- A T=1 slot is free only when its gain is 0. With gain it is listed in
+  `graphic_bands`. The file does not prove it plays: check the EQ page in
+  PC-Tool before changing EQ on that channel.
+- `roundtrip_lint` fails on any change to level, polarity, header, inputs,
+  routing or master volume. Name confirmed ones with `allow_trim={channel: dB}`
+  and `allow_polarity={channel}`.

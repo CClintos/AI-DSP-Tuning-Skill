@@ -275,11 +275,13 @@ def cross_spectrum(freqs, pa, pb, pab, pab1, tau1_ms, min_sin=0.25):
     return _clip_c(re0 + 1j * im, pa, pb), valid
 
 
-def cross_spectrum_flip(freqs, pp, pm, pp1, pm1, tau1_ms, min_sin=0.25):
+def cross_spectrum_flip(freqs, pp, pm, pp1, pm1, tau1_ms=None, min_sin=0.25, step_rad=None):
     """The same from A+B, A-B (B inverted) and both again with B delayed by
     tau1: no solos, and the flip cancels each path's own bias.
+    step_rad replaces the delay with any known phase step per frequency: how far
+    A's phase was advanced against B's (an all-pass change, a Phase control step).
     Returns (C, P_A + P_B, valid)."""
-    w1 = 2 * np.pi * freqs * tau1_ms / 1e3
+    w1 = 2 * np.pi * freqs * tau1_ms / 1e3 if step_rad is None else np.asarray(step_rad, dtype=float)
     re0 = (pp - pm) / 4.0
     re1 = (pp1 - pm1) / 4.0
     papb = (pp + pm + pp1 + pm1) / 4.0
@@ -784,8 +786,8 @@ def acoustic_xo_cmd(args):
                 row['after_cuts_max_db'] = round(float(np.max(after)), 1)
             else:
                 row['advice'] = ('the skirt sits up to %+.1f dB above the ideal slope near %.0f Hz but no '
-                                 'cut cleared the fitting gates: leave it, or steepen this section in '
-                                 'PC-Tool (this tool never writes crossovers)'
+                                 'cut cleared the fitting gates: leave it, or steepen this section by '
+                                 'hand in PC-Tool and re-capture'
                                  % (excess[worst], freqs[seen][worst]))
             cuts += [{'section': kind, 'f_hz': round(F, 1), 'q': round(Q, 2), 'gain_db': round(G, 2)}
                      for F, Q, G in found]
@@ -793,8 +795,9 @@ def acoustic_xo_cmd(args):
             row['verdict'] = 'falls_faster'
             row['advice'] = ('the driver falls faster than the slope it was given (median %+.1f dB): never '
                              'boost a skirt. If the sum dips at this junction, check alignment first '
-                             '(mmm-align); if it still dips, move THIS corner about %.2f octave %s in '
-                             'PC-Tool and re-capture (this tool never writes crossovers)'
+                             '(mmm-align); if it still dips, move THIS corner about %.2f octave %s, by '
+                             'hand in PC-Tool or with a confirmed crossover_freq edit in a file of its '
+                             'own, and re-capture'
                              % (np.median(excess), abs(row.get('corner_error_oct', 0.0)),
                                 'down' if kind == 'hp' else 'up'))
         else:
@@ -816,7 +819,7 @@ def acoustic_xo_cmd(args):
             'skirt_judged_to_db': -SKIRT_DEPTH_DB,
             'sections': rows,
             'proposal': {'cuts': cuts,
-                         'rule': 'cuts only: a skirt is never boosted and a crossover is never written'},
+                         'rule': 'cuts only: a skirt is never boosted and no crossover is changed here'},
             'target_file': out_target,
             'notes': notes,
             'next_step': ('apply accepted cuts to this channel through plan/apply, re-capture the solo and '

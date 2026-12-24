@@ -123,7 +123,7 @@ captured point changes that byte at all. Not understood; left out of both
 
 ### Crossover fields are inspection-only
 
-The repository-wide rule is unconditional: **never write or change a
+For Alpine presets the rule is unconditional: **never write or change a
 crossover, even when requested.** Alpine HPF/LPF frequency, filter-type, and
 slope getters remain available for channel inspection and role inference, but
 their setters have been removed. `set_channel_byte()` rejects offsets 256–263,
@@ -324,3 +324,14 @@ if you ever hand-build a block, build it through the setters, not from zeros.
 Same rule as `.afpx`/`.pct6` — a real preset may carry identifying/personal
 data. Use the synthetic schema in `alpine_jssh.py`'s `_make_synthetic_preset`
 for tests, never a real user's preset.
+
+## All-pass bands and `write_peq_bands`
+
+- It stops, and writes nothing, if a band it would use is an all-pass or has an
+  unknown filter mode. Check an unknown mode in the Alpine software first.
+- To keep the all-pass, set filters on free bands with `set_band_frequency_hz`,
+  `set_band_gain_db` and `set_band_q`. Pass `replace_allpass=True` only after the
+  user agrees to lose it, and add byte offset +7 of that band to
+  `verify_write`'s expected offsets.
+- Later all-pass bands are left alone and listed in `all_pass_bands_kept`. Tell
+  the user. `channels()` counts an all-pass as in use, even at 0 dB.

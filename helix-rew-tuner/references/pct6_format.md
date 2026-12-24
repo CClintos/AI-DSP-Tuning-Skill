@@ -203,3 +203,8 @@ assert pct6.decode_bytes('roundtrip_check.pct6') == orig
 
 Byte-identical `.pct6` *files* isn't required (the zlib compressor doesn't
 guarantee that) — decoded-content equality is the real safety check.
+
+## Before handing over a `.pct6`
+
+`pct6.write_preserving_crossovers` checks crossovers only. Do not hand the file
+over until `afpx.roundtrip_lint` passes on the re-decoded file.

@@ -4,6 +4,8 @@
 # Each signal is periodic in one FFT length (65536 samples at 48 kHz by
 # default) with a known spectrum, preceded by silence:
 #   pink-periodic    every bin, pink weighting: a known-excitation RTA source.
+#   pink-stereo-uncorrelated  the same pink level with unrelated phases left and
+#                    right: the stereo noise umik-audit expects in System Sum.
 #   multitone-empty  pink tones with every Nth bin left EMPTY: the empty bins
 #                    measure noise plus intermodulation at the real playback
 #                    level during every capture. The lead-in silence measures
@@ -37,7 +39,7 @@ import numpy as np
 import frames
 import measure
 
-KINDS = ('pink-periodic', 'multitone-empty', 'lr-interleaved')
+KINDS = ('pink-periodic', 'pink-stereo-uncorrelated', 'multitone-empty', 'lr-interleaved')
 GEN_VERSION = 1
 SPEED_OF_SOUND = 343.0
 
@@ -46,7 +48,7 @@ def _plan(kind, rate, fft, lo, hi, empty_every):
     k = np.arange(1, fft // 2)
     f = k * rate / fft
     band = (f >= lo) & (f <= hi)
-    if kind in ('pink-periodic', 'quadrature', 'anti-phase'):
+    if kind in ('pink-periodic', 'pink-stereo-uncorrelated', 'quadrature', 'anti-phase'):
         left = right = band
     elif kind == 'multitone-empty':
         left = right = band & (k % empty_every != 0)
@@ -71,6 +73,15 @@ def source_spectra(spec):
         out.append(X)
     if kind == 'anti-phase':
         return out[0], -out[0]
+    if kind == 'pink-stereo-uncorrelated':
+        # Every four neighbouring bins take the four quarter turns in random
+        # order, so left times right cancels even in a bass band of few bins.
+        groups = len(k) // 4 + 1
+        turn = np.argsort(rng.random((groups, 4)), axis=1).ravel()[:len(k)] * np.pi / 2
+        turn = turn + np.repeat(rng.uniform(0, 2 * np.pi, groups), 4)[:len(k)]
+        X = out[0].copy()
+        X[k] *= np.exp(1j * turn)
+        return out[0], X
     if kind == 'quadrature':
         return out[0], -1j*out[0]
     if kind == 'lr-interleaved':
@@ -142,12 +153,27 @@ def make_cmd(args):
                           'Use audible-study vocal_load with a fixed mic and the actual pattern start.'
                           if args.kind=='vocal-load' else
                           'Use audible-study quadrature, matched periodic pink and independent L/R paths.'])
+    if args.kind == 'pink-stereo-uncorrelated':
+        return {'wav': args.wav_out, 'spec': args.wav_out + '.json', 'signal': spec,
+                'play': ['play it in stereo from the car\'s USB source, on repeat, and capture with REW\'s RTA '
+                         'at FFT length %d' % args.fft,
+                         'use it for the captures capture-plan marks stereo uncorrelated, such as the '
+                         'System Sum umik-audit reads',
+                         'do not use it for cancel-check, coherence or mmm-align: those need the same '
+                         'noise on both sides (--kind pink-periodic)',
+                         'both kinds play at the same level per side for the same --level-dbfs, so leave '
+                         'the volume alone when you change between them']}
     return {'wav': args.wav_out, 'spec': args.wav_out + '.json', 'signal': spec,
-            'play': ['copy the WAV to the car\'s USB source and play it at your normal level '
-                     '(check peaks stay clean: %.1f dBFS)' % spec['peak_dbfs'],
-                     'record the mic for the whole file, starting before it plays, while moving '
-                     'the mic around the head as for any MMM capture',
-                     'then: pipeline.py signal-analyze --wav <recording> --spec %s.json' % args.wav_out]}
+            'play': ['copy the WAV to the car\'s USB source and play it on repeat at your normal level '
+                     '(check peaks stay clean: %.1f dBFS)' % spec['peak_dbfs']] +
+                    (['capture with REW\'s RTA at FFT length %d while moving the mic around the head. That is '
+                      'all the capture list needs' % args.fft,
+                      'optional, instead of REW: record the mic for the whole file, starting before it plays, then '
+                      'pipeline.py signal-analyze --wav <recording> --spec %s.json' % args.wav_out]
+                     if args.kind == 'pink-periodic' else
+                     ['record the mic for the whole file, starting before it plays, while moving '
+                      'the mic around the head as for any MMM capture',
+                      'then: pipeline.py signal-analyze --wav <recording> --spec %s.json' % args.wav_out])}
 
 
 # ------------------------------------------------------------------ analysis
@@ -353,6 +379,9 @@ def analyze_cmd(args):
         raise ValueError('%s is not a signal description written by signals.py' % args.spec)
     if spec['kind']=='anti-phase':
         raise ValueError('use rear-fill for differential measurements')
+    if spec['kind'] == 'pink-stereo-uncorrelated':
+        raise ValueError('this signal is for REW\'s RTA: signal-analyze cannot tell its two sides apart. '
+                         'Use --kind lr-interleaved to read left and right from one capture')
     if spec['kind'] in ('quadrature','vocal-load'):
         raise ValueError('use audible-study for quadrature or vocal_load')
     x, rate = frames.read_wav(args.wav)

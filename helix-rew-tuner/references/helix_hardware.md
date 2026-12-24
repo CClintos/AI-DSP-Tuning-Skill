@@ -146,10 +146,10 @@ channel's angle.
 ## Driver excursion safety (optional — only with driver specs)
 
 If the user provides a driver's resonant frequency (Fs), check any high-pass corner
-against it with `tunelib.hpf_excursion_risk`: an HPF set at or below roughly 1.1×
-Fs, especially at a steep slope (≥24 dB/oct), doesn't meaningfully restrain
-mechanical excursion right at resonance — the electrical slope cuts drive but the
-suspension is still least controlled there. This is advisory only (no Xmax/thermal
+against it with `tunelib.hpf_excursion_risk`: an HPF below roughly 1.1× Fs doesn't
+meaningfully restrain excursion at resonance, at any slope. A shallower slope
+leaves more drive at resonance, so a tweeter needs a higher corner: about 1.5× Fs
+at 18 dB/oct and 2× Fs at 12 dB/oct. Don't rely on 6 dB/oct to protect a tweeter. This is advisory only (no Xmax/thermal
 data needed) and should **never fire from an invented or assumed Fs** — only when
 the user actually supplies one.
 

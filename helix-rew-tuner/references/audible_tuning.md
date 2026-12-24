@@ -56,8 +56,9 @@ sustained output stability.
 
 For `crossovers`, first make bounded variants in `probe` with all affected
 junctions and local head positions. Manually load each candidate crossover in
-PC-Tool and capture the actual full-system response; this skill never writes
-crossovers. Provide a matching `quality-check` report with measured compression
+PC-Tool and capture the actual full-system response. The skill changes a
+crossover only through a confirmed `crossover_freq` edit, never by disabling or
+re-typing one. Provide a matching `quality-check` report with measured compression
 or distortion evidence. The candidate is held when any probe position trades
 off/rejects, measured clean-output evidence is missing or holds it, the measured
 tone gain is below 0.25 dB, or a supplied multitone/warm-output trial with
@@ -133,6 +134,8 @@ Channels and rate are placeholders. Each selected channel needs its own
 left/right solo measurement through that exact bank; do not use a whole
 half-system capture to justify editing one driver. Each side needs at least
 two independent full MMM passes at identical playback level and mic coverage.
+A left/right-only cut from one date is a trial: say so, or confirm the same
+error on a second date first.
 Known same-source IDs and duplicate traces are rejected; unknown provenance
 requires operator confirmation. Repeats are pooled in power without separate
 left/right normalization. Fixed-position phase data remains separate.
@@ -301,7 +304,7 @@ by a shared channel must also be checked with `probe`.
 Keep a context JSON beside the A/B logs, for example:
 
 ```json
-{"listener":"Clinton","baseline_sha256":"replace with 64 lowercase hex characters","level_db":80,"environment":"parked"}
+{"listener":"driver","baseline_sha256":"replace with 64 lowercase hex characters","level_db":80,"environment":"parked"}
 ```
 
 The hash identifies the unchanged baseline tune; `level_db` is the listening

@@ -73,7 +73,8 @@ class SubAdviceTests(unittest.TestCase):
     def test_half_cycle_error_asks_for_sweeps(self):
         r = self.run_case(1, 6.25)
         self.assertFalse(r["within_60_deg_corridor"])
-        self.assertEqual(r["sub_trials"], [])
+        # The inverted capture already shows the flip is louder, so that trial comes first
+        self.assertEqual(r["sub_trials"], [{"sub_delay_change_ms": 0.0, "flip_sub_polarity": True}])
         self.assertIn("timed sweeps", r["action"])
 
     def test_trials_always_state_polarity(self):

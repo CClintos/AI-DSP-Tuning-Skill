@@ -36,7 +36,7 @@ def preview(f, channels, devs, sess, live, fs, edits, old_db, reference, max_edi
             if len(matching)!=1:
                 break
             s = matching[0]
-            if s['bypassed'] or s['type_code'] not in ('1',code):
+            if s['bypassed'] or s['type_code'] not in ('1',code) or (s['type_code']=='1' and not s['free']):
                 break
             slots[str(c)] = s['slot_index']
             states.add(None if s['free'] else (s['F'],s['Q'],s['G']))

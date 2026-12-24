@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-[Download the skill](helix-rew-tuner.skill) (currently `1.50.0`). Older versions and release notes are on the [releases page](https://github.com/CClintos/AI-DSP-Tuning-Skill/releases).
+[Download the skill](helix-rew-tuner.skill) (currently `1.51.0`). Older versions and release notes are on the [releases page](https://github.com/CClintos/AI-DSP-Tuning-Skill/releases).
 
 ## How it helps
 
@@ -45,6 +45,16 @@ A car DSP tune is a judgment problem built on top of strict maths. Neither a sta
 If you tune with the moving mic method (MMM), you can use your REW RTA measurements to analyse and optimise EQ. Repeated captures help the skill find changes that hold up across measurements. Left, right and combined captures can help it investigate midbass summation.
 
 MMM shows the averaged frequency response. Timed sweeps are still needed for phase and delay analysis.
+
+## New in v1.51
+
+- **Safer file writes.** The skill now sees crossovers and EQ that are bypassed in PC-Tool, and graphic-EQ bands it used to call empty slots. Tweeter high-passes cannot be walked down in small steps, and every write shows what was there before.
+- **Works from your car's own settings.** `umik-audit` reads the crossover from your tune instead of assuming one. If it does not know your sample rate or tweeter resonance, it says so and leaves that check out.
+- **Clearer sub timing.** A phase step that helps but is not enough is no longer called the wrong direction. Give it the tune from before the step and it works out how early or late the sub is.
+- **Fewer false alarms.** It scores your present crossover and EQ first, and tells you to keep them when nothing better is found. A better but quieter tune is no longer scored down for being quiet. Good bass captures are no longer blocked because the microphone moved.
+- **Did the retune land?** `umik-audit --retune-from` compares a new session with what your last set of changes should have done. It needs `System Sum` and each driver on its own from before the change, with the sub saved as `Subwoofer`.
+- **Better cuts.** Real peaks are cut to the depth they need, even when a boost nearby was set aside, and sessions played at different volumes can be used together. When the tweeters are simply too loud, it asks for a level trim before any treble EQ.
+- **`next` uses what you captured.** It lists more of the checks your captures can run, and names any capture it did not use.
 
 ## New in v1.50
 

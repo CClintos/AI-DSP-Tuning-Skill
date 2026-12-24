@@ -461,11 +461,13 @@ def command(args):
     if np.any(tunelib.cascade_db(f,selected,fs=fs)>cap+1e-6):
         held.append('full_bank_limit')
     edits = [dict(id='shared-%d-%d'%(i,c),kind='filter_slot',channel=c,slot=free[i],
-                  F=b[0],Q=b[1],G=b[2],type_code='17') for c,free in slots.items()
+                  F=b[0],Q=b[1],G=b[2],type_code='17',
+                  expect=pipeline.slot_state(channels[c]['slots'][free[i]])) for c,free in slots.items()
              for i,b in enumerate(selected)]
     return dict(filters=selected,search=result,midbass=review,notes=notes,
                 band_hz=list(args.band),windows=bands.tolist(),target=args.target,dsp_rate_hz=fs,
                 sums=args.sums, verification_sums=args.verify_sums, afpx=args.afpx,
+                afpx_sha256=pipeline._sha256_file(args.afpx) if args.afpx else None,
                 fit_q_max=q_max,
                 plan_edits=[] if held else edits, trial_slots=edits,
                 status='keep_current' if not selected else ('hold_for_review' if held else 'review_edits'),

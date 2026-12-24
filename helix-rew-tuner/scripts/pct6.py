@@ -64,6 +64,7 @@
 #                                                  # crossover-checked against source;
 #                                                  # out.pct6 must not already exist
 #   python pct6.py selftest                        # synthetic round-trip check
+import re
 import sys
 import zlib
 from pathlib import Path
@@ -71,6 +72,19 @@ from pathlib import Path
 import afpx
 
 XOR_KEY = b'ATFV6'
+# PC-Tool versions whose real saves have been decoded and round-tripped here.
+TESTED_VERSIONS = ('6.01.08', '6.03.04')
+
+
+def version_note(xml_bytes):
+    """A caution when the file comes from a PC-Tool version not tested here, or None."""
+    m = re.search(rb'<ATF\b[^>]*?\bV="([^"]*)"', xml_bytes)
+    version = m.group(1).decode('latin-1') if m else None
+    if version is None or version in TESTED_VERSIONS:
+        return None
+    return ('saved by PC-Tool %s; this tool is only tested on %s. Compare the decoded channels and filters '
+            'with PC-Tool before trusting them, and try one harmless edit before a real one'
+            % (version, ' and '.join(TESTED_VERSIONS)))
 
 
 def _xor_repeat(data, key):
@@ -102,6 +116,9 @@ def decode_bytes(path):
         raise ValueError('decoded content does not look like tune XML -- this file may be '
                          'password-protected, or the key/container has changed on this '
                          'PC-Tool version. Do not trust this output.')
+    note = version_note(xml_bytes)
+    if note:
+        print('warning: ' + note, file=sys.stderr)
     return xml_bytes
 
 

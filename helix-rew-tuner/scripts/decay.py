@@ -34,6 +34,7 @@
 #   python decay.py fdw ir.txt --out direct.txt     # direct-sound FR (8 cycles)
 import argparse
 import os
+import re
 import sys
 import wave
 
@@ -67,6 +68,17 @@ def load_ir_wav(path):
     return x, fs
 
 
+def _is_frequency_response(lines, t, v):
+    """A text export whose first column is Hz, not time: its header says so, or
+    the steps grow (a log axis), or no value changes sign (an SPL column)."""
+    if any(re.search(r'(?i)freq\w*\s*\(\s*hz|(frequency step|start frequency)\s*:', line)
+           for line in lines if line.strip() and not re.match(r'\s*[-+.\d]', line)):
+        return True
+    step = np.diff(t)
+    n = max(1, len(step) // 10)
+    return bool(np.median(step[-n:]) > 2.0 * np.median(step[:n]) or np.all(v > 0) or np.all(v < 0))
+
+
 def load_ir_text(path):
     """REW 'export impulse response as text': time(s or ms) + amplitude columns."""
     t, v = [], []
@@ -87,6 +99,10 @@ def load_ir_text(path):
     t = np.array(t)
     v = np.array(v)
     dt = np.median(np.diff(t))
+    if _is_frequency_response(lines, t, v):
+        raise ValueError('%s is a frequency-response export: it holds no impulse response. Use the '
+                         'sweep in the saved REW session (session.mdat::Name), or export its impulse '
+                         'response from REW as a WAV file' % path)
     # REW writes seconds or milliseconds depending on version/settings.
     fs = 1.0 / dt
     if fs < 1000:               # implausible as a sample rate -> axis was in ms

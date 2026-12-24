@@ -695,7 +695,7 @@ def validate_band(freq_hz, q, gain_db):
 
 
 def write_peq_bands(obj, channel_index, bands, snap=True, clear_remaining=True,
-                    quantize_freq=True):
+                    quantize_freq=True, replace_allpass=False):
     """Write a full computed filter set (the shape tunelib.fit_peq returns:
     a list of (F, Q, G)) into a channel, validating every band against
     ALPINE's limits first and reporting exactly what was written.
@@ -710,8 +710,14 @@ def write_peq_bands(obj, channel_index, bands, snap=True, clear_remaining=True,
     a previous, longer filter set can't leave stale bands active behind the
     new one (the same reason afpx's writers care about untouched slots).
 
+    A band that is already an all-pass is a phase filter, not a spare slot. If
+    one sits where a band would be written, nothing is written and this raises.
+    replace_allpass=True turns those bands into normal PEQ bands instead: only
+    use it when the user has agreed to lose the all-pass. All-pass bands after
+    the ones supplied are never touched; 'all_pass_bands_kept' lists them.
+
     Returns {'written': [(F, Q_actual, G), ...], 'worst_q_snap_ratio': float,
-    'snapped_count': int} -- report worst_q_snap_ratio to the user rather than
+    'snapped_count': int, 'all_pass_bands_kept': [band, ...]} -- report worst_q_snap_ratio to the user rather than
     claiming the requested Q was applied exactly."""
     if len(bands) > N_PEQ_BANDS:
         raise ValueError('%d bands requested but this format has only %d per channel.'
@@ -724,22 +730,48 @@ def write_peq_bands(obj, channel_index, bands, snap=True, clear_remaining=True,
         f_target = quantize_band_freq_hz(F) if quantize_freq else int(round(F))
         validate_band(f_target, q_target, G)
         prepared.append((f_target, Q, q_target, G))
+    targets = range(1, len(prepared) + 1)
+    unknown = [i for i in targets if _band_mode(obj, channel_index, i) not in (0, 3)]
+    if clear_remaining:                          # clearing would change these too
+        unknown += [i for i in range(len(prepared) + 1, N_PEQ_BANDS + 1)
+                    if _band_mode(obj, channel_index, i) not in (0, 3)
+                    and abs(get_band_gain_db(obj, channel_index, i)) >= 0.05]
+    if unknown:
+        raise ValueError('CH%d band %s has an unknown filter mode. Nothing was written. '
+                         'Check that band in the Alpine software first.'
+                         % (channel_index + 1, ', '.join(map(str, unknown))))
+    blocked = [i for i in targets if get_band_is_allpass(obj, channel_index, i)]
+    if blocked and not replace_allpass:
+        raise ValueError('CH%d band %s is an all-pass (phase) filter. Nothing was written. '
+                         'To keep it, set the new filters one at a time on free bands. To '
+                         'remove it, get the user\'s OK, then pass replace_allpass=True.'
+                         % (channel_index + 1, ', '.join(map(str, blocked))))
 
     written, worst_ratio, snapped = [], 1.0, 0
     for i, (F, Q_req, Q_use, G) in enumerate(prepared, start=1):
         set_band_frequency_hz(obj, channel_index, i, int(round(F)))
         set_band_gain_db(obj, channel_index, i, G)
         set_band_q(obj, channel_index, i, Q_use, snap=False)
+        if i in blocked:
+            set_band_is_allpass(obj, channel_index, i, False)
         ratio = Q_use / Q_req
         if abs(ratio - 1.0) > 1e-6:
             snapped += 1
             if abs(ratio - 1.0) > abs(worst_ratio - 1.0):
                 worst_ratio = ratio
         written.append((F, Q_use, G))
+    kept = [i for i in range(len(prepared) + 1, N_PEQ_BANDS + 1)
+            if get_band_is_allpass(obj, channel_index, i)]
     if clear_remaining:
         for i in range(len(prepared) + 1, N_PEQ_BANDS + 1):
-            set_band_gain_db(obj, channel_index, i, 0.0)
-    return {'written': written, 'worst_q_snap_ratio': worst_ratio, 'snapped_count': snapped}
+            if i not in kept:
+                set_band_gain_db(obj, channel_index, i, 0.0)
+    return {'written': written, 'worst_q_snap_ratio': worst_ratio, 'snapped_count': snapped,
+            'all_pass_bands_kept': kept}
+
+
+def _band_mode(obj, channel_index, band):
+    return channel_block(obj, channel_index)[_band_offset(band) + 7]
 
 
 def get_band_is_allpass(obj, channel_index, band):
@@ -762,9 +794,9 @@ def set_band_is_allpass(obj, channel_index, band, all_pass):
 # of crossovers/levels/delay/roles, not 40 individual getter calls.
 def band_summary(obj, channel_index):
     """Every PEQ band on a channel: [{'band','freq_hz','gain_db','q','all_pass',
-    'active'}]. 'active' = |gain| >= 0.05 dB (Alpine keeps all 31 band records
-    present at all times, so a band is 'unused' by having no gain, not by being
-    absent). 'q' is None if the stored Q code isn't in the confirmed table --
+    'active'}]. 'active' = |gain| >= 0.05 dB, or a filter mode other than normal
+    PEQ (an all-pass works with no gain). Alpine keeps all 31 band records
+    present at all times, so a band is never 'unused' by being absent. 'q' is None if the stored Q code isn't in the confirmed table --
     that's a real unknown, not a zero."""
     out = []
     for b in range(1, N_PEQ_BANDS + 1):
@@ -774,7 +806,7 @@ def band_summary(obj, channel_index):
                    'gain_db': round(gain, 2),
                    'q': get_band_q(obj, channel_index, b),
                    'all_pass': get_band_is_allpass(obj, channel_index, b),
-                   'active': abs(gain) >= 0.05})
+                   'active': abs(gain) >= 0.05 or _band_mode(obj, channel_index, b) != 0})
     return out
 
 

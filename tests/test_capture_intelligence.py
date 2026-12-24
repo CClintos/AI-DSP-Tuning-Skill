@@ -364,12 +364,13 @@ class CaptureAudit(_Tmp):
         codes = lambda n: {f["code"] for f in by[n]["flags"]}
         self.assertIn("handling_noise", codes("Front Left Tweeter"))       # 67.3 below 22 vs 58.6
         self.assertIn("short_capture", codes("Front Left Tweeter"))        # 31 averages ~6 s
-        self.assertIn("infrasound", codes("Subwoofer"))
-        self.assertNotIn("handling_noise", codes("Subwoofer"))
+        # 70.9 dB below 22 Hz, but the tweeter alone read 67.3: the mic moved, not the sub
+        self.assertNotIn("infrasound", codes("Subwoofer"))
+        self.assertIn("handling_noise", codes("Subwoofer"))
         set_codes = {f["code"] for f in r["set"]["flags"]}
         self.assertIn("mixed_export_smoothing", set_codes)
         self.assertIn("twin_floor_mismatch", set_codes)                    # 14 dB apart
-        self.assertEqual(by["Subwoofer"]["usable_for"]["bass_decisions"], "no: infrasound")
+        self.assertEqual(by["Subwoofer"]["usable_for"]["bass_decisions"], True)
         self.assertIsNotNone(r["set"]["moving_floor"])
 
     def test_capture_length_from_averages(self):

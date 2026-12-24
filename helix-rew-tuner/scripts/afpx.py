@@ -101,6 +101,55 @@ CROSSOVER_FIELDS = ('T', 'F', 'Q', 'G', 'dF', 'FilBy')
 # includes FilBy so bypassing an ordinary PEQ counts as a real change.
 SLOT_FIELDS = ('T', 'F', 'Q', 'G', 'dF', 'I', 'FilBy')
 
+# FilBy is only in .pct6 files. PC-Tool 4.80b .afpx files store the bypass per
+# SECTION on the <OC> header instead: hpBy, lpBy and EqBy. HPi/LPi hold the
+# crossover characteristic. All of them are part of a crossover's state.
+# hpBy/lpBy are also "1" on a section whose slope is simply OFF (G=0).
+XOVER_HEADER_FIELDS = ('hpBy', 'lpBy', 'EqBy', 'HPi', 'LPi')
+
+
+def section_bypassed(oc_attrs, fil_attrs):
+    """True when this filter is switched off by its own FilBy (.pct6) or by its
+    section's flag on the <OC> header (.afpx)."""
+    code = fil_attrs.get('T')
+    flag = 'hpBy' if code == '16' else 'lpBy' if code in CROSSOVER_TYPES else 'EqBy'
+    return fil_attrs.get('FilBy') == '1' or oc_attrs.get(flag) == '1'
+
+
+def _header(block):
+    return attrs(re.match(r'<OC\b[^>]*>', block).group(0))
+
+
+def _xover_header_key(xml):
+    return tuple(tuple((k, _header(b).get(k)) for k in XOVER_HEADER_FIELDS)
+                 for b in channel_blocks(xml))
+
+
+def holds_graphic_gain(a):
+    """True when a T=1 slot stores gain (attrs dict of the slot).
+
+    Whole real tunes keep a graphic EQ in T=1 slots (ISO centres, Q 4.3,
+    0.25 dB steps), so such a slot is NOT free. Whether every one of them
+    plays is not confirmed in PC-Tool: report it, never overwrite it silently."""
+    if a.get('T') != '1':
+        return False
+    try:
+        return float(a.get('G') or 0) != 0
+    except ValueError:
+        return True  # unreadable gain is not evidence of an empty slot
+
+
+def graphic_note(summaries):
+    """One plain sentence naming the channels whose T=1 slots store gain, or None."""
+    held = ['ch%s %d' % (s.get('index', '?'), len(s['graphic_bands']))
+            for s in summaries if s.get('graphic_bands')]
+    if not held:
+        return None
+    return ('graphic-EQ bands with gain are stored in this tune (%s). They are not counted as free '
+            'slots, and they are not in the modelled EQ, because the file alone does not prove they '
+            'play. Check the EQ page in PC-Tool before changing EQ on these channels'
+            % ', '.join(held))
+
 
 def channel_summary(block):
     """Everything known about one output channel, incl. an INFERRED driver role."""
@@ -130,8 +179,10 @@ def channel_summary(block):
     # other value completely unchanged. So FilBy="1" means that filter section
     # is bypassed via its own header button, independent of what slope is
     # stored in G. A filter can hold a real slope value and still be bypassed.
-    hp_engaged = hp is not None and float(hp.get('G', 0)) != 0 and hp.get('FilBy') != '1'
-    lp_engaged = lp is not None and float(lp.get('G', 0)) != 0 and lp.get('FilBy') != '1'
+    # Real .afpx files have no FilBy: there the flag is hpBy/lpBy on <OC>.
+    oc_head = _header(block)
+    hp_engaged = hp is not None and float(hp.get('G', 0)) != 0 and not section_bypassed(oc_head, hp)
+    lp_engaged = lp is not None and float(lp.get('G', 0)) != 0 and not section_bypassed(oc_head, lp)
     hp_f = float(hp['F']) if hp_engaged else None
     lp_f = float(lp['F']) if lp_engaged else None
     role = infer_role(hp_f, lp_f)
@@ -153,7 +204,6 @@ def channel_summary(block):
     # until you have established the field is actually live.
     # HPi/LPi mapping is not fully known -- 31/30 == LR24 on the one file confirmed
     # against a UI. Treat other values as unidentified rather than assuming.
-    oc_head = attrs(re.match(r'<OC\b[^>]*>', block).group(0))
     hp_char_idx = oc_head.get('HPi')
     lp_char_idx = oc_head.get('LPi')
     peqs = [(float(a['F']), float(a['Q']), float(a['G']))
@@ -166,7 +216,8 @@ def channel_summary(block):
             for a in fils if a.get('T') in ('19', '20')]
     shelves = [(TYPE[a['T']], float(a['F']), float(a['Q']), float(a['G']))
                for a in fils if a.get('T') in ('3', '4') and float(a.get('G', 0)) != 0]
-    free_mid = sum(1 for a in fils if a.get('T') == '1' and a.get('dF') not in ('25', '32', '20000'))
+    free_mid = sum(1 for a in fils if a.get('T') == '1' and not holds_graphic_gain(a)
+                   and a.get('dF') not in ('25', '32', '20000'))
     oc = attrs(re.match(r'<OC\b[^>]*>', block).group(0))
     # Polarity: CINV on the <OC> tag -- VERIFIED 2026-07-07 by controlled diff
     # (flipping polarity in PC-Tool flipped CINV 1->0 and changed nothing else
@@ -196,11 +247,11 @@ def channel_summary(block):
             'apf_i_raw': a.get('I') if t in ('19', '20') else None,
             'fn': a.get('FN'),
             'type_code': t,
-            'type': TYPE.get(t, 'unknown:%s' % t),
+            'type': 'graphic EQ' if holds_graphic_gain(a) else TYPE.get(t, 'unknown:%s' % t),
             'F': num('F'), 'Q': num('Q'), 'G': num('G'), 'dF': a.get('dF'),
-            'bypassed': a.get('FilBy') == '1',
+            'bypassed': section_bypassed(oc_head, a),
             # 'free' means genuinely available to convert to a new PEQ
-            'free': t == '1',
+            'free': t == '1' and not holds_graphic_gain(a),
             # a T=17 with G==0 occupies a slot but does nothing audible
             'active': t != '1' and not (t == '17' and (num('G') or 0.0) == 0.0),
         })
@@ -220,9 +271,12 @@ def channel_summary(block):
         'lp_q_stored_not_live': float(lp['Q']) if lp is not None and 'Q' in lp else None,
         'active_filter_count': len(active),
         'peqs': peqs, 'all_passes': apfs, 'shelves': shelves,
+        # T=1 slots that store gain: reported, never offered as free
+        'graphic_bands': [{'slot_index': s['slot_index'], 'F': s['F'], 'Q': s['Q'], 'G': s['G'],
+                           'bypassed': s['bypassed']} for s in slots if s['type'] == 'graphic EQ'],
         'free_middle_slots': free_mid,
-        'low_shelf_slot_free': any(a.get('T') == '1' and a.get('dF') == '25' for a in fils),
-        'high_shelf_slot_free': any(a.get('T') == '1' and a.get('dF') == '20000' for a in fils),
+        'low_shelf_slot_free': any(a.get('T') == '1' and a.get('dF') == '25' and not holds_graphic_gain(a) for a in fils),
+        'high_shelf_slot_free': any(a.get('T') == '1' and a.get('dF') == '20000' and not holds_graphic_gain(a) for a in fils),
         'polarity': polarity, 'cinv_raw': oc.get('CINV'),
         'delay_samples': oc.get('__delay__'),  # filled in by channels()
     }
@@ -338,7 +392,7 @@ def semantic_xover_key(xml):
         for channel_index, block in enumerate(channel_blocks(xml))
         for slot_index, filter_tag in enumerate(filters(block))
         if attrs(filter_tag).get('T') in CROSSOVER_TYPES
-    )
+    ) + (_xover_header_key(xml),)
 
 
 # ---------------------------------------------------------------- delay write
@@ -564,7 +618,8 @@ def write_filter_slot(xml, channel_index, slot_index, F=None, Q=None, G=None,
     pass are changed; everything else on that tag (FN, dF, I, FilBy, ...) is
     left byte-identical, and no other slot or channel is touched.
 
-    Set type_code='1' to FREE a slot (removal). Refuses every crossover-slot
+    Set type_code='1' to FREE a slot (removal); its gain is always written as
+    0, so no old gain is left behind. Refuses every crossover-slot
     edit unconditionally, so neither a mis-indexed edit nor a caller override
     can silently retune or disable driver protection.
 
@@ -590,11 +645,30 @@ def write_filter_slot(xml, channel_index, slot_index, F=None, Q=None, G=None,
             'ch%d slot %d is a crossover (T=%s) -- refusing to edit. Crossovers '
             'cannot be written or changed by this tool.'
             % (channel_index, slot_index, a.get('T')))
+    if a.get('T') not in TYPE:
+        raise ValueError(
+            'ch%d slot %d holds a filter type this tool does not know (T=%s). It may be a '
+            'crossover, so it is left alone. Change it in PC-Tool instead.'
+            % (channel_index, slot_index, a.get('T')))
     requested_type = str(type_code) if type_code is not None else a.get('T')
+    if requested_type == '1':
+        if type_code is None:
+            raise ValueError("ch%d slot %d is not a PEQ (T=1): set type_code '17' to make it one, "
+                             "or type_code '1' to clear it" % (channel_index, slot_index))
+        if G is not None and float(G) != 0:
+            raise ValueError('ch%d slot %d: a freed slot must have 0 dB gain'
+                             % (channel_index, slot_index))
+        G = 0.0
+        if F is not None or Q is not None:
+            validate_peq_band_attrs(a.get('F') if F is None else F, a.get('Q') if Q is None else Q, G)
     if requested_type in CROSSOVER_TYPES:
         raise ValueError(
             'ch%d slot %d requested crossover type T=%s -- refusing to create '
             'or change a crossover.' % (channel_index, slot_index, requested_type))
+    if _header(block).get('EqBy') == '1':
+        raise ValueError(
+            'ch%d: the EQ section is bypassed (EqBy=1), so this edit would do nothing. '
+            'Switch the EQ back on in PC-Tool, save, and measure again first' % channel_index)
 
     updates = {}
     if type_code is not None:
@@ -851,14 +925,65 @@ def verify_output_trim_write(old_xml, new_xml, trims_db, tol_db=0.01):
     return {'pass': not errors, 'errors': errors}
 
 
+def _state_errors(old_xml, new_xml, allow_trim=None, allow_polarity=()):
+    """Everything a filter/delay lint does not look at: <OC> header attributes
+    (polarity, bypass, ...), output levels, and all settings outside the output
+    channels (inputs, routing, master volume). allow_trim {channel: dB} and
+    allow_polarity (channels to flip) must match what the new file holds."""
+    trims = {int(c): float(db) for c, db in (allow_trim or {}).items()}
+    flips = {int(c) for c in allow_polarity}
+    errors = []
+    ob, nb = channel_blocks(old_xml), channel_blocks(new_xml)
+    for ci in sorted(set(trims) | flips):
+        if not 0 <= ci < min(len(ob), len(nb)):
+            errors.append('ch%d: allowed change is for a channel that is not in the file' % ci)
+    for ci, (bo, bn) in enumerate(zip(ob, nb)):
+        ho, hn = _header(bo), _header(bn)
+        if ci in flips:
+            if {ho.pop('CINV', None), hn.pop('CINV', None)} != {'0', '1'}:
+                errors.append('ch%d: polarity was not flipped as confirmed' % ci)
+        for k in sorted(set(ho) | set(hn)):
+            if ho.get(k) != hn.get(k):
+                errors.append('ch%d: %s changed (%s %r -> %r)' % (
+                    ci, 'polarity' if k == 'CINV' else '<OC> header', k, ho.get(k), hn.get(k)))
+        vo, vn = ([attrs(t) for t in re.findall(r'<Vol\b[^>]*>', b)] for b in (bo, bn))
+        if ci in trims:
+            try:
+                want = float(vo[0].pop('L')) * 10.0 ** (trims[ci] / 20.0)
+                got = float(vn[0].pop('L'))
+                ok = math.isfinite(got) and abs(got - want) <= 1e-3 * want
+            except (IndexError, KeyError, ValueError):
+                ok = False
+            if not ok:
+                errors.append('ch%d: output level did not change by the confirmed %+.2f dB'
+                              % (ci, trims[ci]))
+        if vo != vn:
+            errors.append('ch%d: output level (<Vol>) changed (%r -> %r)' % (ci, vo, vn))
+
+    def outside(xml):
+        # Output delay tags can sit outside <OC>; the delay check covers those.
+        for m in reversed(_output_delay_matches(xml)):
+            xml = xml[:m.start()] + xml[m.end():]
+        rest = re.sub(r'<OC\b.*?</OC>', '', xml, flags=re.S)
+        return [(re.match(r'</?\w+', t).group(0), attrs(t))
+                for t in re.findall(r'</?[A-Za-z][^>]*>', rest) if not re.match(r'</?ATF\b', t)]
+    if outside(old_xml) != outside(new_xml):
+        errors.append('settings outside the output channels changed '
+                      '(inputs, routing or master volume)')
+    return errors
+
+
 def roundtrip_lint(old_xml, new_xml, expect_changed=None, allow_delay=False,
-                   allow_phase=False):
+                   allow_phase=False, allow_trim=None, allow_polarity=()):
     """Verify a write: crossovers are always preserved; delays are preserved
     unless the verified write is an explicitly confirmed delay; the Phase
     control (P on the delay tag) only when `allow_phase` -- which never
-    excuses a change to T or any other delay-tag attribute. Also checks a
-    valid header and only the intended slots changed. Returns a dict."""
-    errors = []
+    excuses a change to T or any other delay-tag attribute. Output levels,
+    polarity, <OC> headers, inputs and routing must also match, apart from
+    confirmed trims in `allow_trim` ({channel: dB}) and confirmed polarity
+    flips in `allow_polarity` (channel numbers). Also checks only the intended
+    slots changed. Returns a dict."""
+    errors = _state_errors(old_xml, new_xml, allow_trim, allow_polarity)
     if not allow_delay:
         def key(x):
             return [tuple(sorted((k, v) for k, v in attrs(t).items()
@@ -911,12 +1036,32 @@ def _semantic_xover_key_masked(xml, allowed_freq_slots):
                     fields = tuple(k for k in fields if k != 'F')
                 row.append((si,) + tuple((k, a.get(k)) for k in fields))
         key.append(tuple(row))
-    return tuple(key)
+    return tuple(key) + (_xover_header_key(xml),)
+
+
+# A tweeter high-pass is comfortable from here up; umik-audit uses the same figure.
+TWEETER_COMFORT_RATIO = 1.8
+
+
+def hpf_floor_ratio(slope_db_oct, tweeter=False):
+    """Lowest high-pass corner, as a multiple of driver Fs. None = no corner is
+    acceptable on Fs alone. A shallower slope leaves MORE drive at and below
+    resonance, so its floor is never lower than a steep slope's. The wider
+    shallow-slope floors are for tweeters: bass and midbass drivers are
+    routinely run close to Fs in a car and are limited by Xmax instead."""
+    slope = abs(float(slope_db_oct))
+    if slope >= 24.0 or not tweeter:
+        return 1.1
+    if slope >= 18.0:
+        return 1.5
+    if slope >= 12.0:
+        return 2.0
+    return None
 
 
 def write_crossover_freq(xml, channel_index, slot_index, F, driver_fs_hz=None):
     """Update ONLY the corner frequency (F) of an ALREADY-ENGAGED, non-bypassed
-    crossover slot (T in CROSSOVER_TYPES, G != 0, FilBy != '1').
+    crossover slot (T in CROSSOVER_TYPES, G != 0, not section_bypassed).
 
     Never creates, enables, disables, or changes slope/type/characteristic.
     Enforces high-pass driver protection (with driver_fs_hz if supplied, or
@@ -947,8 +1092,9 @@ def write_crossover_freq(xml, channel_index, slot_index, F, driver_fs_hz=None):
     if slope_raw == 0.0:
         raise ValueError('ch%d slot %d crossover is not engaged (G=0) -- refusing to enable'
                          % (channel_index, slot_index))
-    if a.get('FilBy') == '1':
-        raise ValueError('ch%d slot %d crossover is bypassed (FilBy=1) -- refusing to edit'
+    if section_bypassed(_header(block), a):
+        raise ValueError('ch%d slot %d crossover is bypassed -- refusing to edit. Switch it '
+                         'back on in PC-Tool, save, and check the tune again'
                          % (channel_index, slot_index))
     F = float(F)
     if not math.isfinite(F) or not (15.0 <= F <= 20480.0):
@@ -956,18 +1102,30 @@ def write_crossover_freq(xml, channel_index, slot_index, F, driver_fs_hz=None):
                          % (channel_index, slot_index, F))
     if a.get('T') == '16':
         slope = abs(slope_raw)
+        lp_hz = channel_summary(block)['lp_hz']
+        tweeter = old_F >= 1500.0 or (old_F >= 1000.0 and (lp_hz is None or lp_hz >= 8000.0))
+        if F < old_F and hpf_floor_ratio(
+                slope, tweeter or (driver_fs_hz is not None and float(driver_fs_hz) >= 400.0)) is None:
+            raise ValueError(
+                'ch%d slot %d: refusing to lower a tweeter HPF with a -%g dB/oct slope '
+                '(%.1f -> %.1f Hz). It protects the tweeter too little. Set a steeper '
+                'slope in PC-Tool first' % (channel_index, slot_index, slope, old_F, F))
         if driver_fs_hz is not None:
             fs_hz = float(driver_fs_hz)
             if not math.isfinite(fs_hz) or fs_hz <= 0.0:
                 raise ValueError('driver_fs_hz must be a finite positive number')
             floor_hz = 1.1 * fs_hz if slope >= 24.0 else fs_hz
+            if F < old_F:
+                # Raising the corner only ever reduces drive, so the wider
+                # shallow-slope floor applies to lowering it.
+                floor_hz = hpf_floor_ratio(slope, tweeter or fs_hz >= 400.0) * fs_hz
             if F < floor_hz:
                 raise ValueError(
                     'ch%d slot %d HPF %.1f Hz is below driver protection floor %.1f Hz '
                     '(Fs=%.1f Hz, slope=-%g dB/oct)'
                     % (channel_index, slot_index, F, floor_hz, fs_hz, slope))
         elif F < old_F:
-            if old_F >= 1500.0 and F < 1200.0:
+            if tweeter and F < 1200.0:
                 raise ValueError(
                     'ch%d slot %d lowering tweeter HPF below 1200 Hz (%.1f -> %.1f Hz) '
                     'requires driver_fs_hz' % (channel_index, slot_index, old_F, F))
@@ -980,6 +1138,100 @@ def write_crossover_freq(xml, channel_index, slot_index, F, driver_fs_hz=None):
     new_tag = re.sub(r'(?<![A-Za-z])F="[^"]*"', 'F="%.2f"' % F, old_tag, count=1)
     new_block = block[:m.start()] + new_tag + block[m.end():]
     return xml[:block_m.start()] + new_block + xml[block_m.end():]
+
+
+def _crossover_phase_deg(f, corner_hz, slope_db_oct, highpass):
+    """Phase of one crossover section (analogue; Linkwitz-Riley at 12/24/36/48
+    dB/oct, otherwise Butterworth). None for a slope or corner it cannot model."""
+    order = int(round(abs(slope_db_oct) / 6.0))
+    if corner_hz <= 0.0 or order < 1 or abs(order * 6.0 - abs(slope_db_oct)) > 0.01:
+        return None
+    n, repeats = (order // 2, 2) if order % 2 == 0 else (order, 1)
+    s = 1j * f / corner_hz
+    total = 90.0 * order if highpass else 0.0
+    for k in range(n):
+        ang = math.pi * (2 * k + n + 1) / (2.0 * n)
+        d = s - complex(math.cos(ang), math.sin(ang))
+        total -= repeats * math.degrees(math.atan2(d.imag, d.real))
+    return total
+
+
+def check_crossover_corners(old_xml, new_xml, slots, eq_in_plan=False, driver_fs=None):
+    """Check the finished corners on every channel with a crossover_freq edit.
+
+    slots: the edited (channel, slot) pairs. Raises ValueError when a channel's
+    corners cross or sit so close that the driver is nearly silenced, or when a
+    subwoofer low-pass is opened up. Returns warnings for the user. A missing or
+    disengaged corner counts as the edge of hearing (20 Hz or 20 kHz).
+    driver_fs: {(channel, slot): the driver_fs_hz given, or None when it was left out}."""
+    old_blocks, new_blocks = channel_blocks(old_xml), channel_blocks(new_xml)
+    warnings = []
+    for ci in sorted({c for c, _ in slots}):
+        old, new = channel_summary(old_blocks[ci]), channel_summary(new_blocks[ci])
+        ratio = (new['lp_hz'] or 20000.0) / (new['hp_hz'] or 20.0)
+        old_ratio = (old['lp_hz'] or 20000.0) / (old['hp_hz'] or 20.0)
+        corners = 'high-pass %s, low-pass %s' % tuple(
+            '%g Hz' % hz if hz else 'off' for hz in (new['hp_hz'], new['lp_hz']))
+        if ratio < math.sqrt(2.0) and ratio <= old_ratio:
+            raise ValueError(
+                'ch%d would be left with almost no output (%s). The high-pass must sit at least '
+                'half an octave below the low-pass. Check the corner for a typing mistake'
+                % (ci, corners))
+        if ratio < 2.0:
+            warnings.append('ch%d: the corners are less than one octave apart (%s), so this '
+                            'driver loses level. Check that is intended.' % (ci, corners))
+        # A low-pass up to 200 Hz with no real high-pass still counts, so the corner
+        # cannot be walked up in steps.
+        sub = old['inferred_role'] == 'sub' or (
+            old['lp_hz'] is not None and old['lp_hz'] <= 200.0 and (old['hp_hz'] or 0.0) <= 45.0)
+        if sub and new['lp_hz'] and new['lp_hz'] > 200.0 and new['lp_hz'] > old['lp_hz']:
+            raise ValueError(
+                'ch%d looks like a subwoofer (low-pass %g Hz). Refusing to raise its low-pass to '
+                '%g Hz: the limit here is 200 Hz. If it is not a subwoofer, change it in PC-Tool'
+                % (ci, old['lp_hz'], new['lp_hz']))
+    moves, unchecked, close = {}, [], {}
+    for ci, si in sorted(slots):
+        a = attrs(filters(old_blocks[ci])[si])
+        old_f, slope = float(a['F']), float(a['G'])
+        new_f = float(attrs(filters(new_blocks[ci])[si])['F'])
+        highpass = a.get('T') == '16'
+        moves.setdefault((highpass, old_f, new_f, slope), []).append('ch%d' % ci)
+        if highpass and new_f < old_f and (ci, si) in (driver_fs or {}):
+            fs_hz = driver_fs[ci, si]
+            if fs_hz is None:
+                unchecked.append('ch%d' % ci)
+            elif fs_hz >= 400.0 and new_f < TWEETER_COMFORT_RATIO * fs_hz:
+                close.setdefault((new_f, TWEETER_COMFORT_RATIO * fs_hz), []).append('ch%d' % ci)
+    if unchecked:
+        warnings.append(
+            '%s: the high-pass goes lower, but no driver resonance (Fs) was given, so driver protection '
+            'is not confirmed. Find Fs on the data sheet, add it as driver_fs_hz and apply again '
+            'before you play this.' % ', '.join(unchecked))
+    for (new_f, comfort), names in close.items():
+        warnings.append(
+            '%s: %g Hz is above the hard limit for this slope, but below %g x the tweeter\'s resonance '
+            '(%g Hz). Treat it as a low-volume trial, and go back up if the tweeter sounds strained.'
+            % (', '.join(names), new_f, TWEETER_COMFORT_RATIO, comfort))
+    # a left/right pair moved the same way gets one line
+    for (highpass, old_f, new_f, slope), names in moves.items():
+        before = _crossover_phase_deg(old_f, old_f, slope, highpass)
+        after = _crossover_phase_deg(old_f, new_f, slope, highpass)
+        turn = ('by an amount not worked out for this slope' if before is None else
+                'by about %.0f degrees at %g Hz (estimate)' % (abs(after - before), old_f))
+        partner = any(other[0] != highpass and abs(math.log2(other[1] / old_f)) < 0.5
+                      and abs(math.log2(other[2] / new_f)) < 0.5 for other in moves)
+        warnings.append(
+            '%s: moving the %s from %g to %g Hz also turns this driver\'s phase %s. '
+            '%s the crossover before any delay, phase or EQ change.'
+            % (', '.join(names), 'high-pass' if highpass else 'low-pass', old_f, new_f, turn,
+               'Re-measure' if partner else
+               'Move the matching corner on the driver it meets if needed, then re-measure'))
+    if eq_in_plan:
+        warnings.append(
+            'This plan moves a crossover and changes EQ together. EQ worked out before the move '
+            'may be wrong near the crossover. Safer: apply the crossover alone, re-measure, '
+            'then work out the EQ again.')
+    return warnings
 
 
 def verify_crossover_freq_write(old_xml, new_xml, channel_index, slot_index, expected_F):
@@ -1021,14 +1273,14 @@ def verify_crossover_freq_write(old_xml, new_xml, channel_index, slot_index, exp
 
 def roundtrip_lint_crossover_freq(old_xml, new_xml, allowed_freq_slots,
                                   expect_changed=None, allow_delay=False,
-                                  allow_phase=False):
+                                  allow_phase=False, allow_trim=None, allow_polarity=()):
     """Like roundtrip_lint, but permits F-only changes on the explicitly listed
     allowed_freq_slots (ch, slot) pairs. All other crossover fields/slots remain
     strictly locked."""
     allowed = {(int(c), int(s)) for c, s in allowed_freq_slots}
     if not allowed:
         raise ValueError('allowed_freq_slots must be non-empty')
-    errors = []
+    errors = _state_errors(old_xml, new_xml, allow_trim, allow_polarity)
     if not allow_delay:
         def key(x):
             return [tuple(sorted((k, v) for k, v in attrs(t).items()
@@ -1079,11 +1331,25 @@ def _fmt_ch(c):
                        ('%.0f' % c['lp_hz']) if c['lp_hz'] else 'open')
     line = ('ch%d  %-16s  band %-14s  %d active' %
             (c['index'], c['inferred_role'], xo, c['active_filter_count']))
-    extra = []
+    extra = ['%s %g dB/oct (slot %d)' % ('high-pass' if s['type_code'] == '16' else 'low-pass',
+                                         abs(s['G']), s['slot_index'])
+             for s in c['slots'] if s['type_code'] in CROSSOVER_TYPES and s['G'] and not s['bypassed']]
+    # A section with its slope OFF is also flagged as bypassed: only name the
+    # ones that look set but are switched off.
+    for s in c['slots']:
+        if s['bypassed'] and s['type_code'] in CROSSOVER_TYPES and s['G']:
+            extra.append('%s %.0f Hz BYPASSED: it is not filtering' % (s['type'], s['F']))
+    off = sum(1 for s in c['slots'] if s['bypassed'] and s['active']
+              and s['type_code'] not in CROSSOVER_TYPES)
+    if off:
+        extra.append('%d EQ band%s BYPASSED' % (off, '' if off == 1 else 's'))
     if c.get('all_passes'):
         extra.append('APF ' + ','.join('%s@%.0f' % (t, f) for t, f, q in c['all_passes']))
     if c.get('shelves'):
         extra.append('shelf ' + ','.join('%s@%.0f' % (t, f) for t, f, q, g in c['shelves']))
+    if c.get('graphic_bands'):
+        extra.append('%d graphic-EQ bands with gain, not free: check them in PC-Tool'
+                     % len(c['graphic_bands']))
     extra.append('%d free mid slots' % c['free_middle_slots'])
     return line + '   [' + ' | '.join(extra) + ']'
 
@@ -1339,7 +1605,8 @@ def main():
     print('%d output channels. Inferred driver roles (CONFIRM these with the user):\n' % len(chans))
     for c in chans:
         print(_fmt_ch(c))
-    print('\nDelays present:', len(delay_tags(xml)),
+    late = ['ch%d %s' % (c['index'], c['delay_samples']) for c in chans if float(c.get('delay_samples') or 0)]
+    print('\nDelays set (samples):', ', '.join(late) or 'none, every channel is at 0',
           '| Reminder: roles are inferred from crossover corners -- verify against the actual install.')
 
 

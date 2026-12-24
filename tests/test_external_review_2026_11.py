@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -187,9 +188,15 @@ class ParkedBoostTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             second = Path(tmp) / "System Sum run2.txt"
             second.write_text("\n".join(out) + "\n", encoding="utf-8")
-            report = pipeline.propose(parse(
-                "propose", "--positions", str(REAL / "System Sum.txt"), str(second),
-                "--capture", "mmm", "--target", "default", "--dsp-rate", "96000", "--max-bands", "8"))
+            # The bank is fixed: since 1.51 the cuts-only search no longer brings back
+            # the boost it refused, so the fitter itself does not return this one.
+            bank = [(633.4, 6.02, -8.25), (103.9, 1.35, -7.0), (12103.0, 1.2, -6.0),
+                    (5876.5, 5.37, -5.5), (324.1, 5.6, -5.5), (2025.3, 0.5, 3.0),
+                    (1335.2, 5.02, -4.5), (224.5, 2.38, -3.75)]
+            with mock.patch.object(tunelib, "fit_peq_robust", return_value=(bank, {})):
+                report = pipeline.propose(parse(
+                    "propose", "--positions", str(REAL / "System Sum.txt"), str(second),
+                    "--capture", "mmm", "--target", "default", "--dsp-rate", "96000", "--max-bands", "8"))
         prop = report["proposal"]
         self.assertTrue([b for b in prop["needs_trial"] if b["gain_db"] > 0], prop["needs_trial"])
         resized = [b for b in prop["bands"] if "fitted_gain_db" in b]
@@ -850,8 +857,8 @@ class ShelfBeforeTrimTest(unittest.TestCase):
         self.assertTrue(preview["proposal"]["preview_only"])
         self.assertEqual(preview["proposal"]["shelf"], preview["shelf_check"]["high_shelf"])
         self.assertEqual(preview["judging"]["apply_recommendation"], "shelf_then_remeasure")
-        # with the shelf in place first the PEQ ends closer to the target (1.39 -> about 1.0 dB)
-        self.assertLess(preview["prediction"]["score_after_db"], plain["prediction"]["score_after_db"] - 0.2)
+        # with the shelf in place first the PEQ ends closer to the target (about 1.16 -> 1.01 dB)
+        self.assertLess(preview["prediction"]["score_after_db"], plain["prediction"]["score_after_db"] - 0.1)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "preview.json"
             path.write_text(__import__("json").dumps(preview, default=pipeline._json_default))
@@ -1322,13 +1329,15 @@ class SlotsShelfVerifyAndEvalTest(unittest.TestCase):
         plain = pipeline.propose_cmd(parse(*self.REAL_SUM))["proposal"]["bands"]
         with tempfile.TemporaryDirectory() as tmp:
             roomy = self.propose_with(tmp, 8)
-            tight = self.propose_with(tmp, 2)
+            tight = self.propose_with(tmp, 1)
             full = self.propose_with(tmp, 0)
             tweeters_only = self.propose_with(tmp, 0, "--channels", "2", "3")
         # room for every band: the proposal is the one without --slots-from
         self.assertEqual(roomy["proposal"]["bands"], plain)
         self.assertEqual((roomy["slot_check"]["max_bands_used"], roomy["slot_check"]["writable"]), (5, True))
-        # two free slots on the midbass channels: fewer bands, each with a slot where it lands
+        # no --cancel-check: a boost the fit refused is not brought back, not even as a trial
+        self.assertFalse([b for b in plain + roomy["proposal"]["needs_trial"] if b["gain_db"] > 0])
+        # one free slot on the midbass channels: fewer bands, each with a slot where it lands
         check = tight["slot_check"]
         self.assertTrue(check["writable"])
         self.assertLess(check["max_bands_used"], 5)
@@ -1348,8 +1357,11 @@ class SlotsShelfVerifyAndEvalTest(unittest.TestCase):
             tune = write_tune(Path(tmp) / "car.afpx", self.TWO_WAY, free=8)
             filled = planner.next_steps([str(REAL)], afpx_path=tune, dsp_rate=96000.0)
             asked = planner.next_steps([str(REAL)], afpx_path=tune)
-        (propose,) = AutomaticFlowTest.commands(filled, "propose")
+        propose, sub_alone = AutomaticFlowTest.commands(filled, "propose")
         self.assertIn("--slots-from", propose)
+        self.assertNotIn("--fit-band", propose)
+        self.assertIn("--fit-band", sub_alone)      # the full-system fit stops at 60 Hz
+        self.assertIn("--slots-from", sub_alone)
         (refine,) = AutomaticFlowTest.commands(filled, "refine")
         self.assertIn("--dsp-rate 96000", refine)
         self.assertIn("<channels>", refine)

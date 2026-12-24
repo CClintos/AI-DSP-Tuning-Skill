@@ -2,6 +2,67 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.51.0
+
+A review release: more than 40 faults and gaps in 1.50.0 were reproduced, then fixed with a test for each.
+
+**Writing tune files**
+
+- Bypassed crossovers and bypassed EQ are now read from `.afpx` files (`hpBy`, `lpBy`, `EqBy`). Before, a tweeter with its high-pass bypassed in PC-Tool was shown as protected.
+- Graphic-EQ bands (`T="1"` slots that store gain) are no longer called free. They are listed, and replacing one needs `replace_graphic_band`.
+- A tweeter high-pass can no longer be walked down in small steps without the driver's Fs, and shallow slopes now need a higher corner than steep ones.
+- Corner moves that would silence a driver, cross a channel's own filters over, or open a sub above 200 Hz are refused. A corner move planned with EQ gives a warning that it also turns the phase.
+- Proposal edits carry an `expect` object, so an edit worked out on an older tune cannot replace a different filter in a newer one. The manifest shows before and after for every edit.
+- `apply` and `voice-variants` check total boost, the car's recorded no-boost zones, twin channels that drift apart, and unlikely delays before writing.
+- Lowering a high-pass without the driver's Fs gives a warning, and so does a tweeter corner below 1.8 times its Fs. Boosts that stack up below a high-pass are refused above +6 dB. A filter type the tool does not know is left alone.
+- `afpx.py inspect` shows each crossover's slope and slot, and the real channel delays.
+- `voice-variants` writes every variant or none, and refuses a step that goes past the shelf's limit instead of clipping it.
+- The round-trip check also compares levels, polarity, channel headers, inputs and routing. The `.pct6` reader warns on a PC-Tool version it has not been tested with.
+- Alpine PEQ writes refuse to turn an existing all-pass band into something else.
+- `peak-budget` counts cuts, shelves and crossovers, and a wrong channel number is an error instead of a healthy result.
+
+**`umik-audit`**
+
+- The crossover is read from the tune, and nothing assumes 2000 Hz, 96 kHz or one tweeter's Fs any more. Without `--dsp-rate`, delays in ms are not checked. Without `--tweeter-fs-hz`, high-pass safety is not checked. New `--mid-fs-hz`.
+- `--phase-before` judges a sub phase step by the change in the sub and midbass sum. A step that helps but is not enough reads `RIGHT_DIRECTION_NOT_ENOUGH`, where 1.50.0 called it the wrong direction. With `--phase-before-afpx` it also works out how far early or late the sub is.
+- The polarity check trusts the measured Normal and Inverted captures before a fitted delay, and says `undetermined` when the fit explains too little.
+- `--candidate` compares every output channel, separates louder from better, and gives each band a better, worse or tie verdict against normal capture repeatability. The target is set as loud as the loaded tune, so a better but quieter tune is not marked down. A left/right edit must help by at least 0.3 dB on every date.
+- New `--retune-from DIR AFPX` says whether a whole retune landed as predicted.
+- Sub delay trials say how to enter them in ms and samples, including when the sub has no delay left to take off. Missing captures are named.
+- On a 3-way front the midrange is never judged as the driver that meets the sub, and a retune is not predicted without the midranges.
+- The narrow treble cuts this skill proposes itself are no longer reported as a fault.
+- Crossover, offset-crossover and `--rehab` advice scores the present setting first and keeps a healthy one. `--rehab` no longer boosts beside a crossover, and EQ health is judged on the measured driver when there is a solo.
+- Mono and stereo captures are never paired, a mono `System Sum` is not scored as stereo noise (`--sum-noise`), noise is removed from solos before level correction, and 6 and 18 dB/oct crossovers, UTF-16 and decimal-comma exports no longer stop the report.
+
+**Choosing commands and captures**
+
+- `next` lists `umik-audit`, `emma-volume` and sub/midbass coherence when the captures suit, names every capture it did not use, skips stray files, and prints paths that work in PowerShell, cmd and Git Bash.
+- A capture of two drivers together is no longer used as a solo or a noise floor. Names such as `Front L (sub off)` are no longer read as background noise, and captures at one ear are no longer read as a left or right speaker.
+- Only true repeats are averaged: same folder, sitting, signal and tune version.
+- Movement noise is judged by what reaches the bass, so good bass captures are no longer blocked.
+- `next` lists `junction` for a mid and tweeter sweep pair and a `propose` for the sub on its own. `finish` compares one left and one right capture per driver from one session, and takes only real impulses for bass decay.
+- `next` names the right check after a write: `umik-audit --retune-from` for several channels or a level trim, `verify` for EQ on one channel.
+- `session check` points to the session saved for an earlier tune in the same folder.
+- `capture-plan` says which noise each capture needs and has a `polarity-flip` goal. `test-signal` can write uncorrelated stereo pink noise.
+
+**`propose`, `refine`, `lr-match` and `verify`**
+
+- `propose` no longer crashes when only the top octave is above target.
+- Real cuts are no longer shrunk or dropped when a boost is set aside: cuts are scored on shape, not on the level they remove.
+- Repeated moving-mic runs played at different volumes are aligned before they are compared.
+- A rejected boost no longer comes back through the cuts-only search. With `--cancel-check` or phase, the dips left after the cuts get one more look. `--cancel-check` also keeps that look away from cancellations, so a real dip is not missed because of one. Boost trials stay at Q 3.0 or below.
+- When the tweeters are simply too loud, `propose` holds the treble bands and asks for a level trim first. When separate treble peaks fit better, or a trim under 3 dB would gain little, it says to leave the level alone.
+- With three or more runs, a cut made shallower for the depth limit is listed as a trial instead of vanishing.
+- `verify` takes a volume or trim change out before it judges the EQ, and says when the old tune still seems to be playing.
+- `lr-match --mode image` warns when a cut lands where the two sides already match.
+
+**Guidance**
+
+- The non-negotiable rules now sit near the top, because Codex loads only the first 32 KiB of `AGENTS.md`. The build fails if they slip past that point.
+- One order for timing and EQ throughout: driver EQ, re-measure, phase, re-measure, then system tone.
+- The guides say which check to use after a write, which captures it needs and how to name repeats. They ask for the driver's Fs before a high-pass is lowered, and `methodology.md` has a complete `probe.json` example.
+- Polarity-flip captures have their own guide, `references/polarity_flip_audit.md`. One car's numbers and version-stamped sections were removed from the shared guidance.
+
 ## 1.50.0
 
 - Recognised correlated mono subwoofer and sub+midbass pair captures (`Subwoofer Mono`, `Front Midbass Mono`, `Front Midbass + Sub Mono`, `... Subwoofer Inverted`) in `umik-audit`, preferring correlated mono pairs for `Sub_Mids` polarity-flip analysis (`uncorrelated_sub_mode=False`), checking mono solo levels without mixing stereo/mono excitations, and always reporting `sub_phase_check` even on 3-capture verification passes without fresh solos.

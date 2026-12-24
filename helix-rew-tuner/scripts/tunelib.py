@@ -695,6 +695,9 @@ def local_cut_gain(freqs, before_db, after_db, new_band, sel, lens='erb', mask=N
             - float(np.sqrt(np.mean(np.maximum(a, 0.0) ** 2))))
 
 
+BOOST_LOOKS = 3        # dips tried when refused boosts are looked at again after the cuts
+
+
 def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
             g_lim=(-15.0, 3.0), q_lim=(0.5, 8.0), min_gain=1.0,
             improve_pct=6.0, boost_penalty=0.5, hf_q_penalty=0.4,
@@ -703,7 +706,7 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
             partner_band=(700.0, 5000.0), partner_conf=None, dip_weight=1.0,
             fit_smoothed=False, seed_retries=0, objective='symmetric',
             boost_mode='allowed', cut_seed_retry=False, verbose=False, boost_ceiling_db=None, fs=FS,
-            lens='erb', local_cut_gate_db=None):
+            lens='erb', local_cut_gate_db=None, boost_q_max=None, boost_retry=False):
     """Jointly fit up to n_bands_max peaking bands so that dev+EQ -> 0 over
     fit_band, minimizing the ERB/audibility-weighted residual.
 
@@ -792,6 +795,15 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
         seed_retries it never retries a boost. pipeline.py propose enables it
         for MMM captures, which are spatial averages; a single fixed sweep
         keeps the stricter default because its peaks may belong to the mic spot.
+
+    ``boost_q_max`` caps the Q of any boost, before the gates score it.
+
+    ``boost_retry`` looks at the largest remaining dips once more after new
+    cuts have been accepted (BOOST_LOOKS of them, through the same gates): a
+    broad dip can fail them only because the peaks around it are still there.
+    For callers that can check a boost for cancellation; without that check most
+    of these dips are nulls. Pass True, or a mask that is False where the captures
+    show a cancellation: a look spent on a null is one the real dip does not get.
 
     ``fs`` is the confirmed DSP processing rate, not the measurement rate.
     The default is the P SIX MK2's 96 kHz; another model's rate must be passed.
@@ -939,6 +951,19 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
     blocked = np.zeros(len(freqs), dtype=bool)
     failures = 0
     cuts_only = False
+    refused_at = None           # bands accepted when a boost was last refused
+    second_look = looked = False
+    fillable = np.broadcast_to(np.asarray(boost_retry, dtype=bool), (len(freqs),))
+
+    def look_again():
+        nonlocal blocked, failures, cuts_only, refused_at, second_look, looked
+        if (not np.any(fillable) or boost_mode != 'allowed' or second_look or refused_at is None
+                or len(params) // 3 <= refused_at):
+            return False
+        blocked = np.zeros(len(freqs), dtype=bool)
+        failures, cuts_only, refused_at, second_look, looked = 0, False, None, True, True
+        return True
+
     while len(params) // 3 < n_bands_max:
         # seed the next band at the biggest remaining weighted, smoothed bump.
         # Blends in partner mismatch (when active) so a channel that's
@@ -963,16 +988,27 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
         res_w = np.where(blocked, 0.0, res_w)
         if cuts_only:
             res_w = np.where(res_now > 0.0, res_w, 0.0)
+        elif second_look:
+            res_w = np.where((res_now < 0.0) & fillable, res_w, 0.0)
+        elif looked:                                 # nor does a later boost go back to a null
+            res_w = np.where((res_now > 0.0) | fillable, res_w, 0.0)
         i0 = int(np.argmax(res_w))
         if res_w[i0] <= 0:
+            if look_again():
+                continue
             break
         seed_F, seed_G = freqs[i0], float(np.clip(-res_now[i0], g_lim[0], g_lim[1]))
         trial = np.concatenate([params, [np.log10(seed_F), 1.5, seed_G]])
         nb = len(trial) // 3
         lb = np.tile([lo_f, q_lim[0], g_lim[0]], nb)
         ub = np.tile([hi_f, q_lim[1], g_lim[1]], nb)
+        if (cuts_only or second_look) and g_lim[0] < 0.0:
+            ub[2::3][trial[2::3] <= 0.0] = 0.0       # no cut, new or old, may slide into a boost
         fit = least_squares(resid, np.clip(trial, lb, ub), bounds=(lb, ub),
                             method='trf', max_nfev=400)
+        if boost_q_max is not None:
+            wide = fit.x[2::3] > 0.0
+            fit.x[1::3][wide] = np.minimum(fit.x[1::3][wide], boost_q_max)
         new_score = combined_score_of(fit.x)
         new_select_score = selection_score_of(fit.x)
         raw_gain_pct = 100.0 * (cur_score - new_score) / max(cur_score, 1e-9)
@@ -992,15 +1028,23 @@ def fit_peq(freqs, dev_db, fit_band, n_bands_max=5, mask=None, conf=None,
         if not passed:
             failures += 1                            # parsimony gate
             blocked |= np.abs(np.log2(freqs / seed_F)) <= 1.0 / 3.0
+            if second_look:
+                if failures < BOOST_LOOKS:
+                    continue                         # not this dip: the next one may be the real one
+                break
             if failures <= seed_retries:
                 continue
             if cut_seed_retry and res_now[i0] < 0.0:
                 cuts_only = True                     # a rejected dip seed never ends the fit
+                refused_at = len(params) // 3
                 continue
             if local_cut_gate_db is not None and failures <= n_bands_max + 3:
                 cuts_only = True                     # nor does one rejected cut: try the next peak
                 continue
+            if look_again():
+                continue
             break
+        second_look = False
         params, cur_score, cur_select_score = fit.x, new_score, new_select_score
 
     bands = []
@@ -1053,7 +1097,8 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
                    null_boost_penalty=0.8, tail_weight=0.75,
                    max_worst_loss_db=0.25, fit_smoothed=False, dig_weight=1.0,
                    max_dig_db=6.0, cut_seed_retry=True, verbose=False, boost_ceiling_db=None,
-                   partner_target_db=None, partner_weight=0.0, fs=FS, lens='erb', local_cut_gate_db=None):
+                   partner_target_db=None, partner_weight=0.0, fs=FS, lens='erb', local_cut_gate_db=None,
+                   boost_q_max=None, boost_retry=False):
     """Fit one quantized PEQ cascade across multiple measured positions.
 
     ``lens`` ('erb' or 'resolution') is the smoothing the fit, its seeds and
@@ -1090,8 +1135,9 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
     before the peak was tried: a +6 dB shared peak drew no band in two of
     three folds and was rejected as seat-specific. Now a rejected boost
     blocks its region (+/- 1/3 octave) and the search continues with CUT
-    seeds only; a rejected cut still ends the fit. Boosts are never retried,
-    which is why this differs from fit_peq's opt-in seed_retries.
+    seeds only; a rejected cut still ends the fit. Boosts are not retried,
+    which is why this differs from fit_peq's opt-in seed_retries, unless
+    ``boost_retry`` asks for one more look after new cuts (see fit_peq).
 
     That check is the backstop; the main defence is ``dig_weight``: every
     position's NEW depth below target (as eq_dig_depth measures it, per bin)
@@ -1265,18 +1311,40 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
     attempts = 0
     cuts_only = False
     boost_rejections = []
+    refused_at = None           # bands accepted when a boost was last refused
+    second_look = looked = False
+    looks = 0
+    fillable = np.broadcast_to(np.asarray(boost_retry, dtype=bool), (len(freqs),))
+
+    def look_again():
+        nonlocal attempts, cuts_only, refused_at, second_look, looks, looked
+        if (not np.any(fillable) or second_look or refused_at is None
+                or len(accepted) <= refused_at):
+            return False
+        blocked[:] = False
+        attempts, cuts_only, refused_at, second_look, looks, looked = 0, False, None, True, 0, True
+        return True
+
+    def next_dip(i0):
+        # In the second look a refused dip is passed over: the next one may be the real one.
+        nonlocal looks
+        looks += 1
+        blocked[np.abs(np.log2(freqs / freqs[i0])) <= 1.0 / 3.0] = True
+        return second_look and looks < BOOST_LOOKS
 
     def retry_with_cuts(i0, seed_is_boost, reason):
         # A rejected boost seed must not end the fit (see docstring).
-        nonlocal cuts_only
-        if not (cut_seed_retry and seed_is_boost):
+        nonlocal cuts_only, refused_at
+        if second_look or not (cut_seed_retry and seed_is_boost):
             return False
         boost_rejections.append({'seed_hz': round(float(freqs[i0]), 1), 'reason': reason})
         blocked[np.abs(np.log2(freqs / freqs[i0])) <= 1.0 / 3.0] = True
-        cuts_only = True
+        cuts_only, refused_at = True, len(accepted)
         return True
 
-    while len(accepted) < n_bands_max and attempts < n_bands_max + 3:
+    while len(accepted) < n_bands_max:
+        if attempts >= n_bands_max + 3 and not look_again():
+            break
         attempts += 1
         current_error = deviations + cascade_db(freqs, accepted, fs=fs)[None, :]
         median_error = lens_smooth(freqs, authoritative_median(current_error), lens)
@@ -1284,8 +1352,14 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
         seed_basis = np.where(blocked, 0.0, np.abs(median_error) * seed_weight)
         if cuts_only:
             seed_basis = np.where(median_error > 0.0, seed_basis, 0.0)
+        elif second_look:
+            seed_basis = np.where((median_error < 0.0) & fillable, seed_basis, 0.0)
+        elif looked:                                 # nor does a later boost go back to a null
+            seed_basis = np.where((median_error > 0.0) | fillable, seed_basis, 0.0)
         i0 = int(np.argmax(seed_basis))
         if seed_basis[i0] <= 0:
+            if look_again():
+                continue
             break
         seed = [np.log10(freqs[i0]), 1.5,
                 float(np.clip(-median_error[i0], g_lim[0], g_lim[1]))]
@@ -1293,10 +1367,17 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
         count = len(trial) // 3
         lower = np.tile([lo_f, q_lim[0], g_lim[0]], count)
         upper = np.tile([hi_f, q_lim[1], g_lim[1]], count)
+        if (cuts_only or second_look) and g_lim[0] < 0.0:
+            upper[2::3][trial[2::3] <= 0.0] = 0.0    # no cut, new or old, may slide into a boost
         fit = least_squares(resid, np.clip(trial, lower, upper),
                             bounds=(lower, upper), method='trf', max_nfev=400)
-        candidate = _quantize_peq_bands(raw_bands(fit.x), min_gain)
+        fitted = raw_bands(fit.x)
+        if boost_q_max is not None:
+            fitted = [(F, min(Q, boost_q_max) if G > 0 else Q, G) for F, Q, G in fitted]
+        candidate = _quantize_peq_bands(fitted, min_gain)
         if candidate == accepted:
+            if look_again() or next_dip(i0):
+                continue
             break
         candidate_scores = position_scores(candidate)
         candidate_score = robust_score(candidate_scores)
@@ -1312,7 +1393,7 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
         if worst_loss > max_worst_loss_db + 1e-12:
             rejected_worst = True
             rejected_candidate_loss = worst_loss
-            if retry_with_cuts(i0, median_error[i0] < 0.0, 'worst_position'):
+            if retry_with_cuts(i0, median_error[i0] < 0.0, 'worst_position') or look_again() or next_dip(i0):
                 continue
             break
         if max_dig_db is not None:
@@ -1344,7 +1425,10 @@ def fit_peq_robust(freqs, deviations_db, fit_band, n_bands_max=5,
                     blocked[np.abs(np.log2(freqs / freqs[i0])) <= 1.0 / 3.0] = True
                     cuts_only = True                 # one rejected cut does not end the fit
                     continue
+                if look_again() or next_dip(i0):
+                    continue
                 break
+        second_look = False
         accepted = candidate
         current_score = candidate_score
         current_selection = candidate_selection
@@ -3036,21 +3120,19 @@ def samples_to_ms(samples, sample_rate_hz):
 # actually supplies Fs -- never invent a driver spec.
 def hpf_excursion_risk(hpf_hz, slope_db_oct, driver_fs_hz, safe_ratio=1.1):
     """Returns dict: risk=True if hpf_hz sits at/below safe_ratio * driver_fs_hz
-    while the slope is steep (>=24 dB/oct, i.e. 4th-order+). Gentler slopes
-    (12-18 dB/oct) are more forgiving because they still let some mechanical
-    rolloff assist below the corner -- only flagged if hpf_hz < driver_fs_hz
-    outright for those. This is a heuristic advisory, not a hard limit."""
+    at any slope. A gentler slope leaves MORE drive at resonance, not less, so
+    a tweeter (Fs 400 Hz or higher) needs a higher corner with one: see
+    afpx.hpf_floor_ratio. This is a heuristic advisory, not a hard limit."""
+    import afpx
     ratio = hpf_hz / float(driver_fs_hz)
-    if slope_db_oct >= 24.0:
-        risk = ratio < safe_ratio
-    else:
-        risk = ratio < 1.0
+    floor = afpx.hpf_floor_ratio(slope_db_oct, tweeter=driver_fs_hz >= 400.0)
+    risk = floor is None or ratio < max(safe_ratio, floor)
     # Fs-only data may raise a caution but can never clear a driver: real
     # excursion depends on Xmax, enclosure, drive voltage and listening level.
     return {'hpf_hz': hpf_hz, 'driver_fs_hz': driver_fs_hz, 'slope_db_oct': slope_db_oct,
             'ratio': round(ratio, 2), 'excursion_risk': True if risk else None,
             'cleared': False,
-            'note': ('HPF is close to/below Fs at a steep slope -- confirm the driver can '
+            'note': ('HPF is too close to Fs for this slope -- confirm the driver can '
                      'handle unrestrained excursion near resonance before using this crossover'
                      if risk else
                      'no Fs-based caution -- NOT a safety clearance; that needs Xmax, '
@@ -3324,6 +3406,32 @@ def spatial_consistency(freqs, position_traces, consistent_db=1.5,
 VERIFY_VERDICTS = ('confirmed', 'diverged', 'reverted_recommended', 'inconclusive')
 
 
+def _playback_shift(freqs, before_db, after_db, transfer_db, live, anchor_max_db, conf=None):
+    """(dB the whole trace moved, or None when that cannot be told; the bins that count).
+
+    A driver's solo outside its own range is cabin noise, which does not follow an
+    output trim or the volume knob, so only bins within 20 dB of the strongest count.
+    There are two stories, the change landed or the old tune is still playing. When one
+    fits well and clearly better, its level over the whole range is used. Otherwise the
+    level is read where the change leaves the trace alone."""
+    level = masked_erb_smooth(freqs, before_db, live)
+    plays = live & (level >= (np.max(level[live]) if np.any(live) else 0.0) - 20.0)
+    fits = []
+    if np.count_nonzero(plays) >= 12:
+        for expected in (before_db + transfer_db, before_db):
+            shift = float(np.median((after_db - expected)[plays]))
+            miss = masked_erb_smooth(freqs, after_db - expected - shift, plays)[plays]
+            fits.append((float(np.sqrt(np.mean(miss ** 2))), shift))
+        fits.sort()
+        if fits[0][0] <= 0.75 and fits[0][0] <= 0.67 * fits[1][0]:
+            return fits[0][1], plays
+    untouched = (np.abs(transfer_db) <= anchor_max_db) & plays
+    if np.count_nonzero(untouched) >= 12:
+        return target_anchor_offset(freqs[untouched], after_db[untouched], (before_db + transfer_db)[untouched],
+                                    confidence=(conf[untouched] if conf is not None else None)), plays
+    return None, plays
+
+
 def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
                           conf=None, region_oct=0.3, consistent_db=2.0,
                           min_predicted_db=0.5, old_bands=None, noise_db=0.3,
@@ -3361,8 +3469,8 @@ def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
 
     Returns {'level_offset_db', 'level_anchored', 'trace_changed',
     'resolution_db', 'bands': [...], 'notes'}. level_offset_db is the
-    broadband correction applied before comparing (a large value usually
-    just means a different playback volume). Each band entry carries
+    broadband correction applied before comparing (playback volume, or an
+    output trim written with the bands). Each band entry carries
     change ('added' or 'removed'), predicted_change_db, actual_change_db,
     error_db, error_if_unchanged_db, confidence, and verdict in
     VERIFY_VERDICTS. 'reverted_recommended' is the actionable one -- actual
@@ -3397,25 +3505,24 @@ def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
     notes = []
 
     live = np.ones(len(freqs), bool) if support is None else np.asarray(support, bool)
-    untouched = (np.abs(transfer_db) <= anchor_max_db) & live
-    level_anchored = bool(np.count_nonzero(untouched) >= 12)
-    if level_anchored:
-        level_offset_db = target_anchor_offset(
-            freqs[untouched], remeasured_after_db[untouched],
-            predicted_after_db[untouched],
-            confidence=(conf[untouched] if conf is not None else None))
-    else:
-        level_offset_db = 0.0
+    shift, plays = _playback_shift(freqs, before_db, remeasured_after_db, transfer_db, live, anchor_max_db, conf)
+    level_anchored, level_offset_db = shift is not None, shift or 0.0
+    if not level_anchored:
         notes.append('the change touches nearly the whole spectrum, so no region is '
                      'untouched to align playback level on -- level NOT aligned; '
                      'compare at a carefully matched playback level')
+    elif abs(level_offset_db) >= 1.0:
+        notes.append('the whole trace moved by %+.1f dB, taken out before judging the bands. That is the volume '
+                     'knob, the mic, or an output trim in the same file: this check cannot tell which. '
+                     'umik-audit --retune-from checks a trim' % level_offset_db)
     aligned_after_db = remeasured_after_db - level_offset_db
 
     pred_delta = masked_erb_smooth(freqs, transfer_db, live)
     act_delta = masked_erb_smooth(freqs, aligned_after_db - before_db, live)
     resolution = max(float(min_predicted_db), 2.0 * float(
         repeatability['noise_db'] if repeatability is not None else noise_db))
-    trace_changed = bool(np.any(live) and np.max(np.abs(act_delta[live])) > resolution)
+    # one bin always strays past the resolution on two captures of one tune: judge the whole trace
+    trace_changed = bool(np.any(plays) and np.sqrt(np.mean(act_delta[plays] ** 2)) > resolution)
 
     changed = ([('peq', b, b in new_set) for b in new_set if b not in old_set] +
                [('peq', b, False) for b in old_set if b not in new_set] +
@@ -3442,9 +3549,6 @@ def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
                        if repeatability is not None else float(noise_db))
         local_resolution = (max(float(min_predicted_db), 2.0 * local_noise)
                             if local_noise is not None else None)
-        if region_conf >= .3 and local_resolution is not None and abs(actual_change) > local_resolution:
-            trace_changed = True
-
         if (region_conf < 0.3 or local_resolution is None
                 or abs(predicted_change) < local_resolution):
             verdict = 'inconclusive'
@@ -3455,6 +3559,10 @@ def predicted_vs_measured(freqs, before_db, remeasured_after_db, bands,
             verdict = 'reverted_recommended'
         else:
             verdict = 'diverged'
+        # several regions are read, so one strays now and then: a band that did not land has to move well clear
+        clear = 2.0 if verdict == 'reverted_recommended' else 1.0
+        if region_conf >= .3 and local_resolution is not None and abs(actual_change) > clear * local_resolution:
+            trace_changed = True
 
         reports.append({'F': F, 'Q': Q, 'G': G, 'filter': kind,
                         'change': 'added' if added else 'removed',
@@ -5060,7 +5168,7 @@ def mmm_power_pool(runs_db):
     return peak + 10.0 * np.log10(np.mean(10.0 ** ((runs - peak) / 10.0), axis=0))
 
 
-def capture_repeatability(freqs, runs_db, band=(20.0, 16000.0), support=None):
+def capture_repeatability(freqs, runs_db, band=(20.0, 16000.0), support=None, level_band=None):
     """Same-tune uncertainty after one broadband level alignment per run.
 
     Keep the frequency profile and bass/mid/treble summaries: a quiet
@@ -5068,11 +5176,17 @@ def capture_repeatability(freqs, runs_db, band=(20.0, 16000.0), support=None):
     fallback (maximum supported regional RMS SD); use repeatability_noise
     for a particular filter. Missing bins are JSON null, never extrapolated.
     These small-sample estimates are not statistical confidence intervals.
+    ``level_band`` limits the level alignment to a solo's own passband: the
+    noise outside it does not follow the volume knob.
     """
     f, runs, live, sel = _mmm_inputs(freqs, runs_db, band, support)
     if len(runs) < 2:
         raise ValueError('repeatability needs at least two captures of the same tune')
-    offsets = [weighted_median((r - runs[0])[sel]) for r in runs]
+    lev = sel
+    if level_band is not None:
+        inside = sel & (f >= level_band[0]) & (f <= level_band[1])
+        lev = inside if np.count_nonzero(inside) >= 8 else sel
+    offsets = [weighted_median((r - runs[0])[lev]) for r in runs]
     aligned = np.vstack([masked_erb_smooth(f, r - o, sel) for r, o in zip(runs, offsets)])
     sd = np.std(aligned, axis=0, ddof=1)
     med = float(np.median(sd[sel]))
@@ -5085,6 +5199,7 @@ def capture_repeatability(freqs, runs_db, band=(20.0, 16000.0), support=None):
     fallback = max([0.1] + [r['noise_db'] for r in regions if r['noise_db'] is not None])
     return {'runs': len(runs),
             'level_spread_db': round(float(max(offsets) - min(offsets)), 2),
+            'level_offsets_db': [round(float(o), 3) for o in offsets],
             'median_db': round(med, 2), 'p90_db': round(float(np.percentile(sd[sel], 90)), 2),
             'noise_db': max(fallback, _mmm_rms(f, sd, sel)), 'bands': regions,
             'frequency_hz': f.tolist(),
@@ -5688,6 +5803,12 @@ def high_shelf_check(freqs, dev_db, band=(60.0, 16000.0), mask=None, conf=None, 
         out['score_db']['with_level_trim'] = round(float(min(trim[1][0], base)), 3)
         out['score_db']['level_trim_of_1db'] = round(float(audibility_score(
             f, d + high_shelf_db(f, trim[0], q, -1.0, fs), band=band, mask=mask, conf=conf)), 3)
+    else:
+        # only the very top is high: no corner that could stand in for a trim qualified
+        out['level_trim'] = {'gain_db': 0.0, 'helps': False, 'qualifies': False,
+                             'modelled_as': 'a high shelf at %g Hz' % SHELF_TRIM_MAX_HZ}
+        out['score_db']['level_trim_of_1db'] = round(float(audibility_score(
+            f, d + high_shelf_db(f, SHELF_TRIM_MAX_HZ, q, -1.0, fs), band=band, mask=mask, conf=conf)), 3)
     if shelf:
         out['high_shelf'] = {'f_hz': shelf[0], 'q': q, 'gain_db': shelf[1][1]}
         out['score_db']['with_shelf'] = round(float(shelf[1][0]), 3)
@@ -5802,7 +5923,7 @@ def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, m
                   max_cut_db=-6.0, tone_cost_db=0.25, target_db=None, fs=FS, confirm_db=None):
     """One-sided cuts that even out the left/right balance from band to band.
 
-    Cuts only, on the LOUDER side, shaped like that side's own peak and as
+    Cuts only, on the side that is louder around the cut, shaped like that side's own peak and as
     deep as the smaller of the peak and the mismatch across it (less
     IMAGE_DEADBAND_DB) -- so a side is never cut below its own trend, and
     never cut to copy the other side's dip (there the louder side has no
@@ -5818,7 +5939,9 @@ def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, m
 
     Left over mismatch is classed, never forced: 'quiet_side_dip' (a dip on
     the quieter side: look for a cancellation or reflection there),
-    'loud_side_peak' (a peak remains: its cut was limited or refused) or
+    'loud_side_peak' (a peak remains: its cut was limited or refused),
+    'made_by_cut' (one of these cuts bridges two louder regions and leaves the
+    other side louder between them; that cut also carries a caution) or
     'broad_balance' (a broad level difference: aiming, placement or level).
     With target_db the sum's target error is reported, not gated. Predicted
     from magnitude only: re-capture both sides and listen to a mono vocal."""
@@ -5914,6 +6037,11 @@ def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, m
                 row['reason'] = why
                 rejected.append(row)
             else:
+                after = float(sign * diff(trial)[i])
+                if float(sign * diff(current)[i]) < 1.0 and after <= -flag_db:
+                    row['caution'] = ('the sides already matched at this frequency: this cut helps the '
+                                      'regions either side of it and leaves the %s side %.1f dB louder '
+                                      'here' % (other, -after))
                 current[side] = trial[side]
                 cuts.append(row)
     left_over = []
@@ -5924,7 +6052,14 @@ def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, m
         i, delta = at(region['peak_hz']), abs(region['peak_delta_db'])
         p_loud = float(prominence(current, loud)[i])
         p_quiet = float(prominence(current, quiet)[i])
-        if p_quiet <= -max(1.0, 0.5 * delta):
+        made = [c for c in cuts if c.get('caution') and c['side'] == quiet
+                and region['f_lo'] / 1.03 <= c['f_hz'] <= region['f_hi'] * 1.03]
+        if made:
+            cause = 'made_by_cut'
+            advice = ('the %s cut at %.0f Hz made this: do not cut the %s side. Leave that cut out, or '
+                      'run again with --confirm captures so two narrower cuts can replace it'
+                      % (quiet, made[0]['f_hz'], loud))
+        elif p_quiet <= -max(1.0, 0.5 * delta):
             cause = 'quiet_side_dip'
             advice = ('the %s side has a dip here (%.1f dB below its own trend): it is not cut onto the '
                       'good side -- look for a cancellation or reflection on the %s side'
@@ -5938,7 +6073,8 @@ def lr_image_cuts(freqs, left_db, right_db, band=(300.0, 6000.0), flag_db=1.5, m
             advice = ('a broad level difference between the sides, not a peak or a dip: aiming, '
                       'placement or level -- judge with a mono vocal before any filter')
         left_over.append(dict(region, cause=cause, advice=advice))
-    notes = ['image mode: cuts only, on the louder side, only where that side has a peak of its own',
+    notes = ['image mode: cuts only, on the side that is louder around the cut, only where that side has '
+             'a peak of its own',
              ('cuts narrower than Q %g were kept only where a confirming capture shows the same peak'
               % IMAGE_BROAD_Q) if confirm else
              ('filters are kept broad (Q <= %g): one capture per side cannot show a narrower feature is '

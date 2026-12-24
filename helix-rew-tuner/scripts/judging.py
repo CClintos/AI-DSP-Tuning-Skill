@@ -145,7 +145,8 @@ def scorecard(freqs, before_dev, after_dev, support, tolerance_db=0.5):
             fine_a = tunelib.audibility_score(f, after, band=(lo, hi), mask=sel, lens='resolution')
             row.update(before_db=round(b, 4), after_db=round(a, 4),
                        improvement_db=round(b - a, 4),
-                       status='regressed' if a - b > tolerance else 'within_margin',
+                       status=('regressed' if a - b > tolerance else 'improved' if b - a > tolerance
+                               else 'within_margin'),
                        resolution_improvement_db=round(fine_b - fine_a, 4))
         rows.append(row)
     live = np.asarray(support, bool) & (f >= 20) & (f <= 16000)

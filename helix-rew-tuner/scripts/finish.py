@@ -384,6 +384,10 @@ def _load_ir(spec):
         if not ir:
             raise ValueError('%s has no impulse response (sweeps only)' % spec)
         return np.asarray(ir['samples'], dtype=float), float(ir['sample_rate_hz'])
+    if spec.lower().endswith('.wav'):
+        import frames
+        x, fs = frames.read_wav(spec)           # REW can write 32-bit float, which `wave` cannot read
+        return x[:, 0], fs
     import decay
     return decay._load_any(spec)
 

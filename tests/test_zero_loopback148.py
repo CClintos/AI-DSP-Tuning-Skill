@@ -299,12 +299,14 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], "1.50.0")
+            self.assertEqual(data["version"], "1.51.0")
             self.assertIn("uncorrelated_noise_bias", data["sections"])
             for key in ("vol_up_strain", "road_noise_voicing", "duplex_lr", "polarity_flip_phase", "upfront_bass", "stage_height"):
                 self.assertIn(key, data["sections"], proc.stdout + proc.stderr)
             self.assertIn("Sub_Mids", data["sections"]["polarity_flip_phase"])
-            self.assertFalse(data["sections"]["polarity_flip_phase"]["Sub_Mids"]["uncorrelated_sub_mode"])
+            # The pair is named without "Mono", so every part of the report calls it stereo noise
+            self.assertTrue(data["sections"]["polarity_flip_phase"]["Sub_Mids"]["uncorrelated_sub_mode"])
+            self.assertEqual(data["sections"]["sub_phase_check"]["mode"], "stereo_uncorrelated")
 
     def test_road_noise_dba_calibration_and_partial_loudness(self):
         # Construct an A-weighted flat noise spectrum integrating to 68.0 dBA across 20-20k Hz
@@ -346,8 +348,8 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
         xo_a = res_a["recommended_offset_xo"]
         for k in ("predicted_iso_120hz_db", "predicted_iso_100hz_db", "predicted_bass_rms_db", "peak_cycles"):
             self.assertIn(k, xo_a)
-        # Moving LP_sub lower than 80 Hz improves predicted HF isolation
-        self.assertLessEqual(xo_a["sub_lp_hz"], 75)
+        # A matched LR24 pair at 80 Hz only has its normal slope, so it keeps its crossover
+        self.assertEqual((xo_a["sub_lp_hz"], xo_a["mid_hp_hz"]), (80.0, 80.0))
 
         # Case B: sub has a +6 dB peak at 65 Hz -> optimizer should respond differently
         sub_b = sub_a + 20.0 * np.log10(np.abs(tunelib.peaking_H(self.freqs, 65.0, 3.0, 6.0)))

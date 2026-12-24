@@ -98,6 +98,40 @@ def _sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def slot_state(slot):
+    """What a filter slot holds now, for an edit's 'expect' field."""
+    return {'T': slot['type_code'], 'F': slot['F'], 'Q': slot['Q'], 'G': slot['G']}
+
+
+def _slot_text(state):
+    if state['T'] == '1':
+        return 'a free slot'
+    name = afpx.TYPE.get(state['T'], 'type %s' % state['T'])
+    return '%s %s' % (name, ' '.join('%s %g' % (k, state[k]) for k in ('F', 'Q', 'G')
+                                     if state.get(k) is not None))
+
+
+def _check_expect(edit_id, channel, slot, expect, found):
+    """Refuse an edit worked out on a tune whose slot held something else."""
+    if (not isinstance(expect, dict) or set(expect) != {'T', 'F', 'Q', 'G'}
+            or not isinstance(expect['T'], str)
+            or any(v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))
+                                      or not math.isfinite(v))
+                   for v in (expect['F'], expect['Q'], expect['G']))):
+        raise ValueError('%s: expect must hold T (string), F, Q and G as the report gave them'
+                         % edit_id)
+    same = expect['T'] == found['T']
+    if same and found['T'] != '1':              # a free slot's stored numbers do nothing
+        for key, tol in (('F', 0.011), ('Q', 0.0011), ('G', 0.0011)):
+            a, b = expect[key], found[key]
+            same = same and (a is None) == (b is None) and (a is None or abs(a - b) <= tol)
+    if not same:
+        raise ValueError('%s: ch%d slot%d now holds %s, but this edit was worked out when it held '
+                         '%s. The tune has changed since the proposal. Run the proposal again on '
+                         'this file.' % (edit_id, channel, slot, _slot_text(found),
+                                         _slot_text(expect)))
+
+
 def validate_plan(plan, source_path, source_bytes=None):
     """Validate and normalize an AFPX tune plan without writing files."""
     if not isinstance(plan, dict):
@@ -144,7 +178,8 @@ def validate_plan(plan, source_path, source_bytes=None):
         source_bytes = bytes(source_bytes)
     actual_hash = _sha256_bytes(source_bytes)
     if supplied_hash.lower() != actual_hash:
-        raise ValueError('source_sha256 does not match source file')
+        raise ValueError('source_sha256 does not match source file: the tune has changed since this '
+                         'plan was made. Make a new plan from the current file')
 
     output_path = os.path.abspath(plan['output_path'])
     if os.path.splitext(output_path)[1].lower() != '.afpx':
@@ -194,7 +229,8 @@ def validate_plan(plan, source_path, source_bytes=None):
                              'slope/type/bypass writes are not supported' % (edit_id, kind))
 
         allowed = {
-            'filter_slot': {'id', 'kind', 'channel', 'slot', 'F', 'Q', 'G', 'type_code'},
+            'filter_slot': {'id', 'kind', 'channel', 'slot', 'F', 'Q', 'G', 'type_code',
+                            'replace_graphic_band', 'expect'},
             'crossover_freq': {'id', 'kind', 'channel', 'slot', 'F', 'driver_fs_hz'},
             'delay_samples': {'id', 'kind', 'channel', 'samples'},
             'output_trim': {'id', 'kind', 'channel', 'trim_db'},
@@ -235,6 +271,22 @@ def validate_plan(plan, source_path, source_bytes=None):
                 raise ValueError('%s: low shelf requires the dF 25 end slot' % edit_id)
             if target_type == '4' and old_attrs.get('dF') != '20000':
                 raise ValueError('%s: high shelf requires the dF 20000 end slot' % edit_id)
+            graphic = afpx.holds_graphic_gain(old_attrs)
+            if type(raw_edit.get('replace_graphic_band', False)) is not bool:
+                raise ValueError('%s: replace_graphic_band must be true or false' % edit_id)
+            if graphic and 'type_code' in raw_edit:
+                if raw_edit.get('replace_graphic_band') is not True:
+                    raise ValueError(
+                        '%s: ch%d slot %d holds a graphic-EQ band (%s Hz, %s dB), not a free slot. '
+                        'Check it in PC-Tool. To overwrite or clear it, add '
+                        '"replace_graphic_band": true to this edit'
+                        % (edit_id, channel, slot, old_attrs.get('F'), old_attrs.get('G')))
+                normalized_edit['replace_graphic_band'] = True
+            if 'expect' in raw_edit:
+                _check_expect(edit_id, channel, slot, raw_edit['expect'],
+                              slot_state(afpx.channel_summary(
+                                  afpx.channel_blocks(working_xml)[channel])['slots'][slot]))
+                normalized_edit['expect'] = dict(raw_edit['expect'])
             kwargs = {}
             for field in ('F', 'Q', 'G'):
                 if field in raw_edit:
@@ -243,6 +295,9 @@ def validate_plan(plan, source_path, source_bytes=None):
             if 'type_code' in raw_edit:
                 kwargs['type_code'] = target_type
                 normalized_edit['type_code'] = target_type
+                if target_type == '1':  # a freed slot never keeps its old gain
+                    kwargs.setdefault('G', 0.0)
+                    normalized_edit['G'] = kwargs['G']
             candidate_xml = afpx.write_filter_slot(
                 working_xml, channel, slot, **kwargs)
             if candidate_xml == working_xml:
@@ -253,7 +308,7 @@ def validate_plan(plan, source_path, source_bytes=None):
             domain_types = {old_type, target_type}
             if domain_types & {'19', '20'}:
                 phase_edit_ids.add(edit_id)
-            if domain_types & {'3', '4', '17'}:
+            if domain_types & {'3', '4', '17'} or graphic:
                 eq_edit_ids.add(edit_id)
         elif kind == 'crossover_freq':
             slot = integer_field(raw_edit, 'slot')
@@ -369,6 +424,14 @@ def validate_plan(plan, source_path, source_bytes=None):
             'on the same channel) cannot share one plan; apply the '
             'phase change, remeasure, then create a fresh EQ plan (phase=%s, EQ=%s)'
             % (sorted(phase_edit_ids), sorted(eq_edit_ids)))
+    xover_slots = {(edit['channel'], edit['slot']) for edit in normalized_edits
+                   if edit['kind'] == 'crossover_freq'}
+    warnings = (afpx.check_crossover_corners(
+        source_xml, working_xml, xover_slots,
+        eq_in_plan=any(edit['kind'] == 'filter_slot' for edit in normalized_edits),
+        driver_fs={(edit['channel'], edit['slot']): edit.get('driver_fs_hz') for edit in normalized_edits
+                   if edit['kind'] == 'crossover_freq'})
+        if xover_slots else [])
 
     return {
         'version': 1,
@@ -378,6 +441,7 @@ def validate_plan(plan, source_path, source_bytes=None):
         'output_path': output_path,
         'edits': normalized_edits,
         'confirmations': dict(confirmations),
+        'warnings': warnings,
     }
 
 
@@ -435,7 +499,232 @@ def _apply_edits(source_xml, edits):
     return working_xml, results
 
 
-def apply_plan(plan_path):
+def _edit_changes(source_xml, result_xml, edits):
+    """Before and after values of every edit, and a warning per filter replaced."""
+    before, after = afpx.channels(source_xml), afpx.channels(result_xml)
+    levels = afpx.read_output_levels(source_xml), afpx.read_output_levels(result_xml)
+    rows, warnings = [], []
+    for edit in edits:
+        c = edit['channel']
+        row = {'id': edit['id'], 'kind': edit['kind'], 'channel': c}
+        if edit['kind'] in ('filter_slot', 'crossover_freq'):
+            old = before[c]['slots'][edit['slot']]
+            row.update(slot=edit['slot'], before=slot_state(old),
+                       after=slot_state(after[c]['slots'][edit['slot']]))
+            # type_code is how a NEW filter is written; a planned change of one omits it,
+            # and type_code 1 is a removal the user asked for
+            if (edit.get('type_code', '1') != '1' and old['active']
+                    and (old['G'] or old['type_code'] in ('19', '20'))):
+                row['replaces_active_filter'] = True
+                warnings.append('%s replaces an active filter: ch%d slot%d held %s. Check that you '
+                                'meant to remove it.' % (edit['id'], c, edit['slot'],
+                                                         _slot_text(row['before'])))
+        elif edit['kind'] == 'output_trim':
+            row.update(before={'level_db': round(levels[0][c]['db'], 3)},
+                       after={'level_db': round(levels[1][c]['db'], 3)})
+        else:
+            key = 'delay_samples' if edit['kind'] == 'delay_samples' else 'phase_deg'
+            row.update(before={key: before[c].get(key)}, after={key: after[c].get(key)})
+        rows.append(row)
+    return rows, warnings
+
+
+# One legal boost is at most +6 dB (tunelib.validate_peq_band), so a channel whose EQ
+# plus output level peaks above +6 dBFS can only get there with stacked boosts.
+REVIEW_PEAK_LIMIT_DBFS = 6.0
+REVIEW_BELOW_HP_BOOST_DB = 3.0   # twice the power into the range a high-pass keeps out
+REVIEW_DELAY_LIMIT_MS = 30.0     # about 10 m of path: longer than any car
+REVIEW_RATES_HZ = (48000.0, 96000.0)
+
+
+def _slot_bands(slot):
+    """(peaking bands, shelves) this slot contributes to the channel's EQ."""
+    if slot['type_code'] not in ('3', '4', '17') or not slot['G'] or slot['bypassed']:
+        return [], []
+    band = (slot['F'], slot['Q'], slot['G'])
+    if slot['type_code'] == '17':
+        return [band], []
+    return [], [('low' if slot['type_code'] == '3' else 'high',) + band]
+
+
+def _slots_db(freqs, slots, fs):
+    peqs, shelves = [], []
+    for slot in slots:
+        p, s = _slot_bands(slot)
+        peqs += p
+        shelves += s
+    total = tunelib.cascade_db(freqs, peqs, fs=fs)
+    for kind, F, Q, G in shelves:
+        shelf = tunelib.low_shelf_db if kind == 'low' else tunelib.high_shelf_db
+        total = total + shelf(freqs, F, Q, G, fs=fs)
+    return total
+
+
+def plan_review(source_xml, result_xml, source_path, fs=None):
+    """Last look at the whole tune before a file is written.
+
+    Raises ValueError for what is clearly unsafe: stacked boosts, a boost into
+    a zone recorded as off limits for this car, an impossible delay. The rest
+    is returned under 'warnings'. Only what this edit changes is judged."""
+    fs = float(fs or tunelib.FS)
+    before, after = afpx.channels(source_xml), afpx.channels(result_xml)
+    levels = afpx.read_output_levels(source_xml), afpx.read_output_levels(result_xml)
+    grid = measure.common_grid(20.0, 20000.0, 96)
+    warnings, peaks, delays = [], [], []
+    guards = load_guards(source_path, warnings)
+
+    for c, (old, new) in enumerate(zip(before, after)):
+        moved = [(a, b) for a, b in zip(old['slots'], new['slots']) if a != b]
+        old_level, new_level = (lv.get(c, {}).get('db') for lv in levels)
+        if moved or old_level != new_level:
+            # include every filter centre, so a narrow band is not missed between grid points
+            f = np.unique(np.concatenate([grid, [s['F'] for s in old['slots'] + new['slots']
+                                                 if s['F'] and 20.0 <= s['F'] <= 20000.0]]))
+            old_db, new_db = _slots_db(f, old['slots'], fs), _slots_db(f, new['slots'], fs)
+            # from just below the high-pass, where _review_below_high_pass stops looking
+            sel = (f >= 0.8 * (new['hp_hz'] or 25.0)) & (f <= (new['lp_hz'] or 20000.0))
+            if not np.any(sel):
+                sel[:] = True
+            row = {'channel': c, 'eq_peak_db': round(float(np.max(new_db[sel])), 2),
+                   'peak_hz': round(float(f[sel][np.argmax(new_db[sel])]), 1),
+                   'output_level_db': None if new_level is None else round(new_level, 2)}
+            peaks.append(row)
+            if new_level is None:
+                warnings.append('ch%d: output level not found, so headroom was not checked.' % c)
+            elif math.isfinite(new_level):
+                net = float(np.max(new_db[sel])) + new_level
+                was = (float(np.max(old_db[sel])) + old_level
+                       if old_level is not None and math.isfinite(old_level) else float('-inf'))
+                row['net_peak_dbfs'] = round(net, 2)
+                if net > was + 0.05:
+                    if net > REVIEW_PEAK_LIMIT_DBFS + 0.05:
+                        raise ValueError(
+                            'ch%d: EQ plus output level would peak at %+.1f dBFS near %.0f Hz (it was '
+                            '%+.1f). That will clip. Use fewer or smaller boosts, or add an output '
+                            'trim to the plan.' % (c, net, row['peak_hz'], was))
+                    if net > 0.05:
+                        warnings.append(
+                            'ch%d: EQ plus output level now peaks at %+.1f dBFS near %.0f Hz (it was '
+                            '%+.1f). Loud music may clip there. Trim the channel by %.1f dB, or '
+                            'check the input level leaves that much room.'
+                            % (c, net, row['peak_hz'], was, net))
+            graphic = [(b['F'], b['Q'], b['G']) for b in new['graphic_bands'] if not b['bypassed']]
+            if graphic:
+                # not proven to play, so never a refusal, but never left out silently either
+                with_graphic = float(np.max((new_db + tunelib.cascade_db(f, graphic, fs=fs))[sel]))
+                level = new_level if new_level is not None and math.isfinite(new_level) else None
+                row['net_peak_with_graphic_eq_dbfs'] = (
+                    None if level is None else round(with_graphic + level, 2))
+                warnings.append(
+                    'ch%d: the headroom figure leaves out %d graphic-EQ band%s with gain.%s Check the '
+                    'EQ page in PC-Tool before loading this.'
+                    % (c, len(graphic), '' if len(graphic) == 1 else 's',
+                       '' if level is None else ' If they play, the peak is %+.1f dBFS.'
+                       % (with_graphic + level)))
+            if moved and new['hp_hz']:
+                _review_below_high_pass(c, new['hp_hz'], f, old_db, new_db, warnings)
+            if guards and moved:
+                _review_guards(guards, c, moved, f, new_db - old_db, fs, warnings)
+
+        old_t, new_t = old.get('delay_samples'), new.get('delay_samples')
+        if old_t != new_t:
+            samples = int(new_t)
+            ms = {'%d' % r: round(samples / r * 1000.0, 3) for r in REVIEW_RATES_HZ}
+            delays.append({'channel': c, 'samples': samples, 'ms_at_hz': ms})
+            low, high = (samples / r * 1000.0 for r in REVIEW_RATES_HZ)
+            if high > REVIEW_DELAY_LIMIT_MS:
+                raise ValueError(
+                    'ch%d: a delay of %d samples is %.1f ms at 96 kHz and %.1f ms at 48 kHz. No car '
+                    'needs that. Check the unit: this field is samples, not ms or microseconds.'
+                    % (c, samples, high, low))
+            if low > REVIEW_DELAY_LIMIT_MS:
+                warnings.append('ch%d: %d samples is %.1f ms at 96 kHz but %.1f ms at 48 kHz. Confirm '
+                                'the DSP sample rate before loading this.' % (c, samples, high, low))
+
+    _review_twin_subs(before, after, levels, grid, fs, warnings)
+    return {'peaks': peaks, 'delays': delays,
+            'guards': 'checked' if guards else 'none recorded for this tune file',
+            'model_rate_hz': fs, 'warnings': warnings}
+
+
+def _review_below_high_pass(channel, hp_hz, freqs, old_db, new_db, warnings):
+    """Boosts well below the high-pass undo the driver's protection, and the
+    in-band headroom check cannot see them. Only a boost this plan raises counts.
+    A sub's rumble filter (corner up to 45 Hz) sits inside a bass shelf's reach, so
+    there only the part above what the sub gets just over the corner counts."""
+    sel = (freqs <= 0.8 * hp_hz) & (new_db > old_db + 0.05)
+    if not np.any(sel):
+        return
+    k = int(np.argmax(np.where(sel, new_db, -np.inf)))
+    shared = 0.0
+    if hp_hz <= 45.0:
+        above = (freqs >= hp_hz) & (freqs <= 1.5 * hp_hz)
+        shared = max(0.0, float(np.min(new_db[above])))
+    if new_db[k] - shared > REVIEW_PEAK_LIMIT_DBFS + 0.05:
+        raise ValueError(
+            'ch%d: stacked boosts add %+.1f dB at %.0f Hz (it was %+.1f), below the %.0f Hz '
+            'high-pass that protects this driver. Take out or lower the boosts there.'
+            % (channel, new_db[k], freqs[k], old_db[k], hp_hz))
+    if new_db[k] - shared > REVIEW_BELOW_HP_BOOST_DB:
+        warnings.append(
+            'ch%d: the EQ now boosts %.0f Hz by %.1f dB, below the %.0f Hz high-pass. That works '
+            'against the driver\'s protection. Leave it out unless you are sure.'
+            % (channel, freqs[k], new_db[k], hp_hz))
+
+
+def _review_guards(guards, channel, moved, freqs, rise, fs, warnings):
+    """Refuse a slot change that lifts a no-boost zone, unless the rest of the
+    plan cancels it; several small skirts that add up are warned about."""
+    advice = (' This limit was recorded for this car. Leave it alone, or update the guards with '
+              'session save if they no longer apply.')
+    qmax = guards.get('max_boost_q')
+    for a, b in moved:
+        (old, _), (new, _) = _slot_bands(a), _slot_bands(b)
+        why = guard_move_check({'max_boost_q': qmax}, [channel], freqs, fs)(
+            old[0] if old else None, new[0] if new else None)
+        if why:
+            raise ValueError('ch%d slot%d: %s.%s' % (channel, b['slot_index'], why, advice))
+    for z in guards.get('no_boost') or []:
+        if z.get('channels') is not None and channel not in z['channels']:
+            continue
+        sel = (freqs >= z['lo_hz']) & (freqs <= z['hi_hz'])
+        lift = float(np.max(rise[sel])) if np.any(sel) else 0.0
+        if lift <= GUARD_TOLERANCE_DB:
+            continue
+        single = max(float(np.max((_slots_db(freqs, [b], fs) - _slots_db(freqs, [a], fs))[sel]))
+                     for a, b in moved)
+        text = 'ch%d: raises %.0f-%.0f Hz by %.2f dB: %s.' % (channel, z['lo_hz'], z['hi_hz'], lift,
+                                                             z['reason'].rstrip('.'))
+        # small skirts each passed the proposal's own check; together they may reach twice it
+        if single > GUARD_TOLERANCE_DB or lift > 2 * GUARD_TOLERANCE_DB:
+            raise ValueError(text + advice)
+        warnings.append(text + ' Each edit is small, but together they add up.')
+
+
+def _review_twin_subs(before, after, levels, grid, fs, warnings):
+    """Warn when sub outputs that were identical no longer are."""
+    def state(ch, level):
+        return (sorted((s['type_code'], s['F'], s['Q'], s['G'], s['bypassed'])
+                       for s in ch['slots'] if s['active']),
+                level.get(ch['index'], {}).get('L'), ch.get('delay_samples'),
+                ch.get('phase_deg'), ch['polarity'])
+    subs = [c for c, ch in enumerate(before) if ch['inferred_role'] == 'sub']
+    for i, a in enumerate(subs):
+        for b in subs[i + 1:]:
+            if (state(before[a], levels[0]) != state(before[b], levels[0])
+                    or state(after[a], levels[1]) == state(after[b], levels[1])):
+                continue
+            gap = _slots_db(grid, after[a]['slots'], fs) - _slots_db(grid, after[b]['slots'], fs)
+            sel = grid <= (before[a]['lp_hz'] or 120.0)
+            k = int(np.argmax(np.abs(gap[sel])))
+            detail = (' Their EQ now differs by %.1f dB at %.0f Hz.' % (abs(gap[sel][k]), grid[sel][k])
+                      if abs(gap[sel][k]) >= 0.05 else '')
+            warnings.append('ch%d and ch%d are sub outputs that were set the same. This plan makes them '
+                            'different.%s If they drive the same sub or a matched pair, make the same '
+                            'change on both.' % (a, b, detail))
+
+
+def apply_plan(plan_path, dsp_rate=None):
     """Apply a validated plan to a new AFPX and return its verification manifest."""
     plan_path = os.path.abspath(os.fspath(plan_path))
     with open(plan_path, encoding='utf-8') as fh:
@@ -454,6 +743,8 @@ def apply_plan(plan_path):
     normalized = validate_plan(plan, source_path, source_bytes=source_bytes)
     source_xml = afpx.decode_bytes(source_bytes, normalized['source_path'])
     intended_xml, _ = _apply_edits(source_xml, normalized['edits'])
+    changes, warnings = _edit_changes(source_xml, intended_xml, normalized['edits'])
+    review = plan_review(source_xml, intended_xml, normalized['source_path'], fs=dsp_rate)
 
     output_dir = os.path.dirname(normalized['output_path']) or os.curdir
     temp_path = None
@@ -473,14 +764,16 @@ def apply_plan(plan_path):
                           for edit in normalized['edits'])
         allow_phase = any(edit['kind'] == 'phase_rotation'
                           for edit in normalized['edits'])
+        allow_trim = {edit['channel']: edit['trim_db'] for edit in normalized['edits']
+                      if edit['kind'] == 'output_trim'}
         if xover_slots:
             lint = afpx.roundtrip_lint_crossover_freq(
                 source_xml, emitted_xml, xover_slots, expect_changed=filter_count,
-                allow_delay=allow_delay, allow_phase=allow_phase)
+                allow_delay=allow_delay, allow_phase=allow_phase, allow_trim=allow_trim)
         else:
             lint = afpx.roundtrip_lint(
                 source_xml, emitted_xml, expect_changed=filter_count,
-                allow_delay=allow_delay, allow_phase=allow_phase)
+                allow_delay=allow_delay, allow_phase=allow_phase, allow_trim=allow_trim)
         if not lint['pass']:
             raise ValueError('roundtrip_lint failed: %s' % '; '.join(lint['errors']))
         if _sha256_file(normalized['source_path']) != normalized['source_sha256']:
@@ -504,6 +797,9 @@ def apply_plan(plan_path):
         'source_sha256': normalized['source_sha256'],
         'output_sha256': _sha256_file(normalized['output_path']),
         'normalized_edits': normalized['edits'],
+        'changes': changes,
+        'warnings': list(normalized.get('warnings', [])) + warnings + review.pop('warnings'),
+        'review': review,
         'verification': {'edits': edit_results, 'roundtrip_lint': lint},
         'predicted_not_measured': True,
     }
@@ -559,7 +855,12 @@ def session_check(tune_path):
               'current_sha256': current, 'hash_matches': None,
               'answers': None, 'stale_fields': []}
     if not report['exists']:
-        report['guidance'] = 'no prior session: run intake, then session save'
+        folder, tail = os.path.dirname(tune_path) or '.', session_path('')
+        others = sorted(n[:-len(tail)] for n in os.listdir(folder) if n.endswith(tail))
+        report['guidance'] = ('no prior session: run intake, then session save' if not others else
+                              'no session for this file, but there is one for %s in the same folder. If this file '
+                              'was made from that tune, confirm the answers still hold, then run session save for '
+                              'this file with them. If not, run intake' % ' and '.join(others[:3]))
         return report
     try:
         with open(path, encoding='utf-8') as fh:
@@ -655,8 +956,12 @@ def load_guards(tune_path, notes):
     path = session_path(tune_path)
     if not os.path.isfile(path):
         return None
-    with open(path, encoding='utf-8') as fh:
-        stored = json.load(fh)
+    try:
+        with open(path, encoding='utf-8') as fh:
+            stored = json.load(fh)
+    except ValueError as exc:
+        raise ValueError('cannot read session file %s (%s). It may hold limits for this car. Restore it, '
+                         'or move it away and run session save again' % (path, exc)) from exc
     guards = stored.get('guards') if isinstance(stored, dict) else None
     if not guards:
         return None
@@ -831,7 +1136,7 @@ def _independent_capture_paths(paths):
                          'for repeatability or one robust/mean export for a single run')
 
 
-def _load_session(args, freqs):
+def _load_session(args, freqs, level_band=None):
     """Load measurement/positions/target the same way for analyze and propose.
 
     Tonal deviation comes from the level-aligned mean when two or more
@@ -964,13 +1269,25 @@ def _load_session(args, freqs):
     repeatability = None
     if len(positions_db) >= 2:
         sc = tunelib.spatial_consistency(freqs, positions_db, min_positions=2)
-        aligned = (np.vstack(positions_db) if capture == 'mmm' else
-                   np.vstack(positions_db) - np.asarray(sc['level_offsets_db'])[:, None])
-        basis_db = tunelib.mmm_power_pool(positions_db) if capture == 'mmm' else sc['mean_db']
+        if capture == 'mmm':
+            # The volume knob is not tone: line the runs up before they are fitted,
+            # validated and pooled, and keep their mean level.
+            repeatability = tunelib.capture_repeatability(
+                freqs, positions_db, support=support,
+                level_band=level_band or getattr(args, 'fit_band', None))
+            offsets = np.asarray(repeatability['level_offsets_db'])
+            aligned = np.vstack(positions_db) - (offsets - np.mean(offsets))[:, None]
+            basis_db = tunelib.mmm_power_pool(aligned)
+            if repeatability['level_spread_db'] > MMM_RUN_LEVEL_NOTE_DB:
+                notes.append('The runs were played at levels %.1f dB apart. They were lined up so only '
+                             'their shape is compared. Do not read playback level from this pool. '
+                             'Next time, leave the volume alone between runs.'
+                             % repeatability['level_spread_db'])
+        else:
+            aligned = np.vstack(positions_db) - np.asarray(sc['level_offsets_db'])[:, None]
+            basis_db = sc['mean_db']
         source = ('power mean of %d MMM runs' if capture == 'mmm' else
                   'mean of %d positions') % len(positions_db)
-        if capture == 'mmm':
-            repeatability = tunelib.capture_repeatability(freqs, positions_db, support=support)
     else:
         basis_db = primary_db
         source = 'MMM average (one run)' if capture == 'mmm' else 'single position'
@@ -1161,6 +1478,18 @@ def _cancel_checks(args, freqs):
     return checks
 
 
+def _fillable_bins(args, freqs):
+    """Where a dip may still be filled: not inside or right beside a dip a cancel-check
+    pair makes together. False without such a pair, because nothing can tell them apart."""
+    checks = _cancel_checks(args, freqs)
+    if not checks:
+        return False
+    near = np.zeros(len(freqs), dtype=bool)
+    for i in np.flatnonzero(np.any([c['flagged'] for c in checks], axis=0)):
+        near |= np.abs(np.log2(freqs / freqs[i])) <= NULL_MARGIN_OCT
+    return ~near
+
+
 def _triple_coherence(files, args):
     """Summation coherence per third-octave from a cancel-check triple, gated
     by the parts' shared passband and the session's noise floor."""
@@ -1197,6 +1526,9 @@ MMM_SINGLE_RUN_Q_MAX = 4.0
 # A cut that fails the whole-band percentage gate is still proposed from a moving-mic
 # capture when it lowers what sits above target around it by this much (tunelib.local_cut_gain).
 MMM_LOCAL_CUT_GATE_DB = 1.0
+BOOST_Q_MAX = 3.0               # hardware_inspect flags a narrower boost
+NULL_MARGIN_OCT = 1.0 / 6.0     # a dip this close to a cancellation is its skirt, not a dip of its own
+MMM_RUN_LEVEL_NOTE_DB = 0.75    # same limit stereo_refine holds repeat runs to
 
 
 SESSION_ANCHOR_BAND = (300.0, 3000.0)    # tunelib.target_anchor_offset's first choice
@@ -1276,7 +1608,10 @@ def _shelf_note(check, then=None):
     trim = check.get('level_trim') or {}
     if check['verdict'] == 'shelf_first':
         hs = check['high_shelf']
-        versus = ('no tweeter level trim helps (1 dB of trim: %.2f dB)' % s['level_trim_of_1db']
+        versus = ('no level trim qualifies: the range above %g Hz as a whole is not high (1 dB of trim: '
+                  '%.2f dB)' % (tunelib.SHELF_TRIM_MAX_HZ, s['level_trim_of_1db'])
+                  if trim.get('qualifies') is False else
+                  'no tweeter level trim helps (1 dB of trim: %.2f dB)' % s['level_trim_of_1db']
                   if not trim.get('helps') else
                   'the best level trim, about %+.1f dB, reaches %.2f dB' % (trim['gain_db'], s['with_level_trim']))
         found = ('top end: one high shelf does more than a level trim -- %+.1f dB at %g Hz (Q %g) on the '
@@ -1303,11 +1638,86 @@ def _shelf_note(check, then=None):
                         'preview, not for writing)'
                         % (e['shelf_then_peq'], e['peq_alone'], then['gain_over_peq_alone_db'],
                            then['margin_db']))
+    if check.get('route') == 'peq_alone' and abs(trim['gain_db']) < TRIM_MIN_DB:
+        return ('top end: the range above about %s reads only a little high. A tweeter level trim of about '
+                '%+.1f dB is not worth its own capture session: the bands below do the job (predicted error '
+                '%.2f against %.2f dB with bands added after the trim). Leave the tweeter level alone and use '
+                'the bands. Never do both'
+                % (trim.get('modelled_as', 'the crossover').replace('a high shelf at ', ''), trim['gain_db'],
+                   s['bands_alone'], s['trim_then_bands']))
+    if check.get('route') == 'peq_alone':
+        return ('top end: the range above about %s is high in parts, not as a whole. The bands below fit it '
+                'better than a tweeter level trim of about %+.1f dB would (predicted error %.2f against '
+                '%.2f dB with bands added after the trim). Leave the tweeter level alone and use the bands. '
+                'Never do both'
+                % (trim.get('modelled_as', 'the crossover').replace('a high shelf at ', ''), trim['gain_db'],
+                   s['bands_alone'], s['trim_then_bands']))
     return ('top end: the whole range above about %s is high, so a tweeter LEVEL trim of about %+.1f dB '
             '(modelled) takes the target error from %.2f to %.2f dB and a shelf does no better: lower '
-            'both tweeter channels equally (output trim), re-capture, then fit bells to what is left'
+            'both tweeter channels equally (output trim), re-capture, then fit bells to what is left. '
+            'Do not load any bands below as well as the trim: they were fitted without it. Bands that act '
+            'on the tweeters are held in needs_trial'
             % (trim.get('modelled_as', 'the crossover').replace('a high shelf at ', ''), trim['gain_db'],
                s['now'], s['with_level_trim']))
+
+
+TRIM_FILTER_COST_DB = 0.05      # as high_shelf_check's simpler_db: what one more filter must earn
+TRIM_KEEP_DB = 0.1              # the bands must beat the trim by this much, or the trim stands
+# A smaller trim costs a capture session and gains nothing over the bands, unless it is predicted clearly
+# better (a tweeter that is only too loud). On 41 synthetic cars played to the end both ways, 3 dB kept
+# the whole gain where the tweeters really were too loud.
+TRIM_MIN_DB = 3.0
+TRIM_CLEAR_DB = 0.2
+
+
+def _trim_corner_hz(check):
+    return float(check['level_trim']['modelled_as'].split(' at ')[1].split()[0])
+
+
+def _trim_db(freqs, check, fs):
+    """The tweeter trim as high_shelf_check modelled it."""
+    return tunelib.high_shelf_db(freqs, _trim_corner_hz(check), 0.7, check['level_trim']['gain_db'], fs)
+
+
+def _route_level_trim(freqs, dev_db, check, band, mask, conf, fs, max_bands, lens):
+    """Set check['route']: trim the tweeters first, or use the bands alone.
+
+    high_shelf_check only compares a trim with a shelf. Two or three true
+    treble peaks also read 'level_trim', though a trim leaves holes between
+    them. So fit cuts with and without the trim in place and compare."""
+    cost, scores = [], []
+    for dev in (dev_db, dev_db + _trim_db(freqs, check, fs)):
+        bands, _report = tunelib.fit_peq(
+            freqs, dev, band, n_bands_max=max_bands, mask=mask, conf=conf, fit_smoothed=True,
+            cut_seed_retry=True, boost_mode='off', local_cut_gate_db=MMM_LOCAL_CUT_GATE_DB,
+            q_lim=(0.5, MMM_SINGLE_RUN_Q_MAX), fs=fs, lens=lens)
+        scores.append(_lens_score(freqs, bands, dev, band, mask, fs, 'erb'))
+        cost.append(scores[-1] + TRIM_FILTER_COST_DB * len(bands))
+    check['score_db']['bands_alone'] = round(float(scores[0]), 3)
+    check['score_db']['trim_then_bands'] = round(float(scores[1]), 3)
+    gain = cost[0] - cost[1]                # what trimming first is predicted to win
+    needed = (TRIM_FILTER_COST_DB - TRIM_KEEP_DB if abs(check['level_trim']['gain_db']) >= TRIM_MIN_DB
+              else TRIM_CLEAR_DB)
+    check['route'] = 'level_trim_first' if gain >= needed else 'peq_alone'
+
+
+def _hold_for_trim(freqs, kept, needs_trial, corner_hz, fs):
+    """Take every band that acts on the tweeters' range out of the list to load.
+
+    The trim lowers that range by itself, so loading both would cut it twice."""
+    top = freqs >= 1.4 * corner_hz          # where the modelled trim acts in full
+    for row in list(kept) + list(needs_trial):
+        reach = np.max(np.abs(tunelib.peaking_db(freqs[top], row['f_hz'], row['q'], row['gain_db'], fs=fs)))
+        if row['f_hz'] < corner_hz and reach < 0.5 * abs(row['gain_db']):
+            continue                        # a midrange band: still right with the trim in
+        row['hold'] = 'level_trim_first'
+        row['reason'] = ('fitted without the tweeter level trim: with the trim it would act twice. Trim both '
+                         'tweeters, re-capture, then run propose again. What is still needed comes back')
+        if 'action' in row:
+            row['action'] = 'HOLD'
+        if row in kept:
+            kept.remove(row)
+            needs_trial.append(row)
 
 
 def _tilt_note(vs):
@@ -1606,8 +2016,19 @@ PROPOSE_FIT_BAND = (60.0, 16000.0)
 
 
 def _lens_score(freqs, bands, dev_db, band, mask, fs, lens):
-    return tunelib.audibility_score(freqs, dev_db + tunelib.cascade_db(freqs, bands, fs=fs),
-                                    band=band, mask=mask, lens=lens)
+    """The score of dev_db with `bands` on it, about its own weighted mean level.
+
+    Shape only: a cut that takes out a real peak also lowers the average, and
+    against the level from before the cuts it was charged for that -- three
+    true 6-7 dB peaks on a mid solo were written as 2-3 dB cuts. Level is a
+    channel-trim decision."""
+    y = dev_db + tunelib.cascade_db(freqs, bands, fs=fs)
+    sel = (freqs >= band[0]) & (freqs <= band[1])
+    if mask is not None:
+        sel &= np.asarray(mask, dtype=bool)
+    if np.any(sel):
+        y = y - np.average(y[sel], weights=tunelib.audibility_weight(freqs[sel]) ** 2)
+    return tunelib.audibility_score(freqs, y, band=band, mask=mask, lens=lens)
 
 
 def _erb_exempt(b):
@@ -1792,6 +2213,9 @@ def propose(args):
     if not solo_band:
         shelf_check = tunelib.high_shelf_check(freqs, sess['dev_db'], band=band, mask=sess['mask'],
                                                conf=sess['conf'], fs=fs)
+        if shelf_check['verdict'] == 'level_trim':
+            _route_level_trim(freqs, sess['dev_db'], shelf_check, band, sess['mask'], sess['conf'], fs,
+                              args.max_bands, getattr(args, 'lens', 'resolution'))
         note = _shelf_note(shelf_check)
         if note:
             notes.append(note)
@@ -1823,7 +2247,10 @@ def propose(args):
     mmm = sess['capture'] == 'mmm'
     unit = 'run' if mmm else 'position'
     lens = getattr(args, 'lens', 'resolution')
-    qkw = {'lens': lens}
+    # A boost refused early is looked at again after the cuts only where the captures
+    # can tell a fillable dip from a cancellation (the boost gate further down).
+    qkw = {'lens': lens, 'boost_q_max': BOOST_Q_MAX,
+           'boost_retry': sess['measurement_phase'] is not None or _fillable_bins(args, freqs)}
     if mmm and sess['repeatability'] is None:
         qkw['q_lim'] = (0.5, MMM_SINGLE_RUN_Q_MAX)
         notes.append('one MMM run: filters are kept broad (Q <= %g) -- a narrower feature '
@@ -1885,11 +2312,14 @@ def propose(args):
                          'same response within %.2f dB in one slot, and judged as the one change it is'
                          % (' and '.join('%.1f Hz Q%.2f %+.2f dB' % tuple(b) for b in m['from']),
                             m['to'][0], m['to'][1], m['to'][2], m['max_difference_db']))
-    bounded = bound_proposal_cuts(freqs, bands, fs)
+    bounded, too_deep = bound_proposal_cuts(freqs, bands, fs), []
     if list(map(tuple,bands)) != bounded:
         notes.append('Reduced cuts to respect combined depth limits.')
         if band_validation:
-            # Never transfer held-out evidence to an untested edit.
+            # Never transfer held-out evidence to an untested edit, and never
+            # lose the cut without a word: it is usually the biggest peak.
+            too_deep = [(b, next((x for x in bounded if tuple(x[:2]) == tuple(b[:2])), None))
+                        for b in bands if b not in bounded]
             bands = [b for b in bands if b in bounded]
         elif deviations is None:
             bands = refit_bounded_cuts(freqs, bounded, dev_db, band, mask, fs)
@@ -1989,19 +2419,36 @@ def propose(args):
                 needs_trial.append(row)
                 continue
         kept.append(row)
+    for (F, Q, G), limited_cut in too_deep:
+        row = {'f_hz': F, 'q': Q, 'gain_db': G, 'kind': 'cut', 'boost_gate': None}
+        why = 'too deep together with the other cuts here'
+        if limited_cut:
+            why = (gcheck(*limited_cut) if gcheck else None) or _unstable_move(
+                freqs, sess['low_authority'], None, limited_cut, fs)
+        if why:
+            rejected.append(dict(row, reason=why))
+            continue
+        needs_trial.append(dict(row, gain_db=limited_cut[2], fitted_gain_db=G, reason=(
+            'a real peak, but the fitted %+.2f dB goes past the combined depth limit. This shallower cut was '
+            'not checked against the %ss left out: write it alone, re-capture, and keep it if pipeline.py '
+            'verify confirms it' % (G, unit))))
     for F, Q, G in stacked:
         rejected.append({'f_hz': F, 'q': Q, 'gain_db': G, 'kind': 'boost', 'boost_gate': None,
                          'reason': 'stacks on another boost past the +3 dB boost limit: the fit '
                                    'was filling one dip with several bands'})
     for F, Q, G in limited:
         rejected.append({'f_hz': F, 'q': Q, 'gain_db': G, 'reason': 'exceeds measured additional-gain ceiling'})
+    written_dev = dev_db
+    if shelf_check and shelf_check.get('route') == 'level_trim_first':
+        _hold_for_trim(freqs, kept, needs_trial, _trim_corner_hz(shelf_check), fs)
+        written_dev = dev_db + _trim_db(freqs, shelf_check, fs)      # the trim goes in first
     if kept and any((r.get('gain_db') or 0.0) > 0.0 for r in needs_trial + rejected):
-        _retrim_cuts(freqs, kept, rejected, dev_db, band, mask, fs, notes, lens)
+        _retrim_cuts(freqs, kept, rejected, written_dev, band, mask, fs, notes, lens)
     if lens == 'resolution' and kept:
         # What would actually be WRITTEN is judged as a set: a boost parked for a
         # trial is not part of it, and its partner cut was never judged alone.
         agreed, dropped = _kept_set_agrees(freqs, [(r['f_hz'], r['q'], r['gain_db']) for r in kept],
-                                           dev_db, band, mask, fs, notes)
+                                           written_dev, band, mask, fs, notes)
         for (F, Q, G), why in dropped:
             rejected.append({'f_hz': F, 'q': Q, 'gain_db': G, 'kind': 'cut' if G < 0 else 'boost',
                              'boost_gate': None, 'reason': why})
@@ -2063,7 +2510,7 @@ def propose(args):
             round(tunelib.audibility_score(freqs, d, band=band), 3) for d in deviations]
         prediction['position_scores_after_db'] = [
             round(tunelib.audibility_score(freqs, d + eq, band=band), 3) for d in deviations]
-    if not final:
+    if not final and not any(r.get('hold') for r in needs_trial):
         notes.append('no band earned its place: nothing here is both fixable and '
                      'worth a filter -- stopping is a valid outcome')
     support = sess['support']
@@ -2095,8 +2542,26 @@ def propose(args):
             freqs[support], sess['basis_db'][support], (sess['basis_db'] + eq)[support]), 2)
 
     margin = max(0.5, 2 * (sess['repeatability'] or {}).get('noise_db', 0.0))
-    judgement = judging.scorecard(freqs, dev_db, dev_db + eq,
-                                 sess['support'] & (freqs >= band[0]) & (freqs <= band[1]), margin)
+    judged = sess['support'] & (freqs >= band[0]) & (freqs <= band[1])
+    # Shape is judged, as in _lens_score: the after-curve is moved back by what
+    # the bands did to the anchor band's level (one driver: the fit band's).
+    level = judged if solo_band else (judged & (freqs >= SESSION_ANCHOR_BAND[0])
+                                      & (freqs <= SESSION_ANCHOR_BAND[1]))
+    level = level if np.any(level) else judged
+    level_move = (float(np.median((written_dev + eq)[level]) - np.median(written_dev[level]))
+                  if np.any(level) else 0.0)
+    judgement = judging.scorecard(freqs, written_dev, written_dev + eq - level_move, judged, margin)
+    if judgement['verdict'] == 'regressed' and judgement['shape_review']['worst_change'] < 0.0:
+        # Taking peaks out of the anchor band also moves the anchor, and an untouched
+        # treble or bass error then reads bigger than it was. The level is the user's
+        # to set, so a set with a better shape is only 'regressed' if it is at every
+        # level between the two.
+        for part in (0.5, 0.0):
+            again = judging.scorecard(freqs, written_dev, written_dev + eq - part * level_move, judged, margin)
+            if again['verdict'] != 'regressed':
+                judgement, level_move = again, part * level_move
+                break
+    judgement['level_change_removed_db'] = round(level_move, 2)
     if partner_db is not None:
         judgement['partner_balance'] = audible.partner_guard(freqs, dev_db, partner_db, eq, sess['support'])
         if judgement['partner_balance']['status'] == 'regressed':
@@ -2111,6 +2576,8 @@ def propose(args):
     judgement['apply_recommendation'] = ('hold_for_review' if judgement['verdict'] == 'regressed' else 'review_bands')
     if shelf_preview and judgement['verdict'] != 'regressed':
         judgement['apply_recommendation'] = 'shelf_then_remeasure'
+    elif (shelf_check or {}).get('route') == 'level_trim_first' and judgement['verdict'] != 'regressed':
+        judgement['apply_recommendation'] = 'level_trim_then_remeasure'
     if judgement['verdict'] == 'regressed':
         notes.append('judging regression veto: hold this proposal; a regional or score-component loss exceeds the margin')
     return {
@@ -2184,7 +2651,7 @@ def _fit_to_free_slots(args, report):
         args = argparse.Namespace(**dict(vars(args), max_bands=len(bands) - 1))
         report = propose(args)
     report['slot_check'] = {
-        'tune': args.slots_from,
+        'tune': args.slots_from, 'afpx_sha256': _sha256_file(args.slots_from),
         'rule': 'a band goes on every channel whose crossover passes its frequency',
         'channels_counted': 'given' if args.channels else 'all channels of the tune',
         'max_bands_asked': asked, 'max_bands_used': args.max_bands,
@@ -2193,6 +2660,9 @@ def _fit_to_free_slots(args, report):
                       'passband_hz': [chans[c]['hp_hz'], chans[c]['lp_hz']],
                       'free_middle_slots': free[c], 'bands_here': need[c]} for c in channels],
     }
+    graphic = afpx.graphic_note([chans[c] for c in channels])
+    if graphic:
+        report['notes'].append(graphic)
     tight = ', '.join('ch%d %d free' % (c, free[c]) for c in channels
                       if free[c] < asked and any(_slots_needed(chans, [c], [b])[c] for b in bands))
     if short:
@@ -2502,8 +2972,9 @@ def probe(args):
         per_position.append(tunelib.probe_variants(freqs, drivers, junctions, variants,
                                                    fs=float(fs), pairs=pairs))
     if any('crossover' in change for v in variants for change in v.get('changes', {}).values()):
-        notes.append('crossover changes are ADVISORY: this skill never writes crossovers. A '
-                     'candidate you like is set by hand in PC-Tool, then re-measured; '
+        notes.append('crossover changes are ADVISORY: probe writes nothing. A corner you like can go '
+                     'through a confirmed crossover_freq edit in a file of its own. Slope and type are set '
+                     'by hand in PC-Tool. Re-measure after either; '
                      'crossover_lift_db above ~6 dB means the prediction leans on stopband '
                      'data below the measured corner -- treat it as a direction, not a number. '
                      'Lowering a high-pass raises that driver\'s excursion: check it before '
@@ -2556,13 +3027,18 @@ def refine(args):
     if getattr(args,'signal_path','unknown')=='dynamic':
         raise ValueError('active dynamic processing invalidates linear PEQ projections')
     fs = float(args.dsp_rate)
-    sess = _load_session(args, freqs)
-    notes.extend(sess['notes'])
     xml = afpx.decode(args.afpx)
     chans = afpx.channels(xml)
     for c in args.channels:
         if not 0 <= c < len(chans):
             raise ValueError('channel %d does not exist (0..%d)' % (c, len(chans) - 1))
+    hp = max((chans[c]['hp_hz'] or 0.0) for c in args.channels)
+    lp = min((chans[c]['lp_hz'] or 1e9) for c in args.channels)
+    sess = _load_session(args, freqs, level_band=args.fit_band or (hp, lp))
+    notes.extend(sess['notes'])
+    graphic = afpx.graphic_note([chans[c] for c in args.channels])
+    if graphic:
+        notes.append(graphic)
     banks = {c: _peq_bank(chans[c]) for c in args.channels}
     ref = sorted((F, Q, G) for _s, F, Q, G in banks[args.channels[0]])
     for c in args.channels[1:]:
@@ -2582,8 +3058,6 @@ def refine(args):
                      % ', '.join(retained))
 
     covered = freqs[sess['support']]
-    hp = max((chans[c]['hp_hz'] or 0.0) for c in args.channels)
-    lp = min((chans[c]['lp_hz'] or 1e9) for c in args.channels)
     if args.fit_band:
         band = tuple(args.fit_band)
     elif lp < REFINE_SUB_LP_HZ:
@@ -2782,7 +3256,7 @@ def refine(args):
             slot = next_free[c].pop(0) if e['index'] is None else order[c][e['index']][0]
             slots[c] = slot
             edit = {'id': 'refine-%d-ch%d-s%d' % (k + 1, c, slot), 'kind': 'filter_slot',
-                    'channel': c, 'slot': slot}
+                    'channel': c, 'slot': slot, 'expect': slot_state(chans[c]['slots'][slot])}
             if e['action'] == 'remove':
                 edit['G'] = 0.0
             else:
@@ -2855,7 +3329,8 @@ def refine(args):
                 edits, old_db, transfer, args.max_edits, finalist_score)
     return {
         'judging': judgement,
-        'meta': {'afpx': args.afpx, 'channels': args.channels, 'dsp_sample_rate_hz': fs,
+        'meta': {'afpx': args.afpx, 'afpx_sha256': _sha256_file(args.afpx),
+                 'channels': args.channels, 'dsp_sample_rate_hz': fs,
                  'judged_band_hz': [round(band[0], 1), round(band[1], 1)],
                  'positions_used': len(sess['positions_db']) or 1,
                  'deviation_source': sess['deviation_source']},
@@ -3167,8 +3642,16 @@ def verify(args):
                                            repeatability=prof, noise_db=args.noise_db,
                                            fs=float(args.dsp_rate), support=live,
                                            shelves=shelves, old_shelves=old_shelves)
+    resolved = [row for row in result['bands'] if row['verdict'] != 'inconclusive']
+    nothing_landed = bool(resolved) and all(row['verdict'] == 'reverted_recommended' for row in resolved)
     for row in result['bands']:
         row['advice'] = VERIFY_ADVICE.get(row['verdict'])
+        if nothing_landed and row in resolved:
+            row['advice'] = ('check first that the new tune was loaded and the right preset selected, then '
+                             're-capture. Remove or rethink this band only if it was')
+        elif row['verdict'] == 'confirmed' and abs(row['error_db']) > row['resolution_db']:
+            row['advice'] = ('keep: the change is there, but it measured %+.1f dB where %+.1f dB was predicted'
+                             % (row['actual_change_db'], row['predicted_change_db']))
     target_path = ASSETS_DEFAULT_TARGET if args.target == 'default' else args.target
     target = measure.load_target(target_path, freqs)
     covered = freqs[live]
@@ -3200,7 +3683,9 @@ def verify(args):
             'candidate_judging': decision,
             'counts': counts, 'bands': result['bands'],
             'notes': notes + result['notes'],
-            'next_step': ('keep confirmed bands; act on reverted ones; settle inconclusive '
+            'next_step': ('nothing that was written shows in this capture: check that the new tune was loaded, '
+                          'then re-capture before you change any band' if nothing_landed else
+                          'keep confirmed bands; act on reverted ones; settle inconclusive '
                           'ones by the blind A/B (ab-make with the measured level offset)')}
 
 
@@ -3230,6 +3715,25 @@ def voice_variants(args):
     freqs = measure.common_grid(20.0, 20000.0, 96)
     program = measure.load_target(ASSETS_DEFAULT_TARGET, freqs)
     out_dir = os.path.abspath(args.out_dir)
+    if args.confirm:
+        # check every variant first, so a refusal never leaves half a set written
+        dry = voice_variants(argparse.Namespace(**dict(vars(args), confirm=False)))
+        paths = [row['file'] for row in dry['variants']]
+        for path in paths:
+            if os.path.exists(path):
+                raise ValueError('%s already exists -- use a fresh --out-dir' % path)
+            if paths.count(path) > 1:
+                raise ValueError('two of the steps you gave round to the same variant (%s). Steps are '
+                                 '0.25 dB: give each one once' % os.path.basename(path))
+    manifest = os.path.join(out_dir, 'voice_variants.json')
+    known = {'version': 1, 'variants': []}
+    if args.confirm and os.path.exists(manifest):
+        try:
+            with open(manifest, encoding='utf-8') as fh:
+                known = json.load(fh)
+            known['variants'].extend([])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise ValueError('%s cannot be read as a list of variants -- use a fresh --out-dir' % manifest)
     os.makedirs(out_dir, exist_ok=True)
     rows = []
     for kind, delta in variants:
@@ -3285,14 +3789,22 @@ def voice_variants(args):
             edit = {'id': 'voice-%s%+.2f-ch%d' % (kind, step, c), 'kind': 'filter_slot',
                     'channel': c, 'slot': slot['slot_index']}
             if end is not None and slot['type_code'] == code and slot['G']:
-                G = float(np.clip(slot['G'] + step, -15.0, 6.0))
+                G = float(slot['G'] + step)
+                if not -15.0 <= G <= 6.0:
+                    # a clipped step would write a file whose name says more than it does
+                    limit = 6.0 if step > 0 else -15.0
+                    raise ValueError('channel %d %s shelf is at %+g dB and its limit is %+g dB, so a %+g dB '
+                                     'step does not fit. Leave that step out or give a smaller one'
+                                     % (c, kind, slot['G'], limit, step))
                 edit['G'] = G
                 spec = (slot['F'], slot['Q'], G - slot['G'])
             elif slot['free'] or slot['type_code'] == code:
                 edit.update({'type_code': code, 'F': float(hz), 'Q': float(q), 'G': step})
                 spec = (float(hz), float(q), step)
             else:
-                raise ValueError('channel %d %s slot holds a %s filter' % (c, kind, slot['type']))
+                raise ValueError('channel %d %s slot holds a %s filter%s' % (
+                    c, kind, slot['type'], '. Add --allow-peq-shelf-fallback to use a free PEQ slot instead'
+                    if kind == 'bass' else ''))
             if curve_spec is not None and abs(curve_spec[2]-spec[2]) > .001:
                 raise ValueError('variant channels receive different effective changes; use separate variants')
             curve_spec = curve_spec or spec
@@ -3308,14 +3820,21 @@ def voice_variants(args):
         loud = loudness.equal_loudness_change_db(freqs, program, program + shelf)
         name = '%s%+.2fdB' % (kind, step)
         path = os.path.join(out_dir, name + '.afpx')
+        graphic = afpx.graphic_note([chans[c] for c in channels])
         row = {'variant': name, 'file': path, 'edits': edits, 'knobs': {kind: G},
                'preview_rate_hz': rate or tunelib.FS, 'rate_confirmed': rate is not None,
                'loudness_status': 'provisional: use voice-match on actual candidate system captures',
                'predicted_loudness_change_db': round(loud, 2),
                'ab_make': ('pipeline.py ab-make --a %s --b %s --loudness-db %.2f --out-dir '
                            '<dir> --confirm-trim' % (args.afpx, path, loud))}
+        if graphic:
+            row['graphic_eq_note'] = graphic
         if use_peq_fallback:
             row['peq_shelf_fallback'] = fallback_approx
+        try:
+            row['review'] = plan_review(xml, _apply_edits(xml, edits)[0], args.afpx, fs=rate)
+        except ValueError as exc:
+            raise ValueError('%s: %s' % (name, exc)) from exc
         if args.confirm:
             if os.path.exists(path):
                 raise ValueError('%s already exists -- use a fresh --out-dir' % path)
@@ -3326,15 +3845,11 @@ def voice_variants(args):
                 plan_path = os.path.join(tmp, 'voice_plan.json')
                 with open(plan_path, 'w', encoding='utf-8') as fh:
                     json.dump(plan, fh)
-                row['manifest_output_sha256'] = apply_plan(plan_path)['output_sha256']
+                row['manifest_output_sha256'] = apply_plan(
+                    plan_path, dsp_rate=rate)['output_sha256']
         rows.append(row)
     if args.confirm:
         # The knob values let `prefs` learn from the blind A/Bs these files go into.
-        manifest = os.path.join(out_dir, 'voice_variants.json')
-        known = {'version': 1, 'variants': []}
-        if os.path.exists(manifest):
-            with open(manifest, encoding='utf-8') as fh:
-                known = json.load(fh)
         known['variants'].extend({'file': r['file'], 'base': os.path.abspath(args.afpx),
                                  'base_sha256': _sha256_file(args.afpx), 'file_sha256': _sha256_file(r['file']),
                                   'knobs': r['knobs']} for r in rows)
@@ -3632,9 +4147,12 @@ def peak_budget_cmd(args):
         spec = json.load(fh)
     if args.afpx and (args.dsp_rate is None or not 40000 < args.dsp_rate <= 384000):
         raise ValueError('peak-budget --afpx requires a confirmed --dsp-rate in Hz')
-    margins = budget.channel_margins(args.afpx, fs=args.dsp_rate) if args.afpx else None
+    tune_notes = []
+    margins = (budget.channel_margins(args.afpx, fs=args.dsp_rate, notes=tune_notes)
+               if args.afpx else None)
     rep = budget.peak_budget(spec, margins=margins, listening_db=args.listening_db,
                              crest_db=args.crest_db, step_db=args.emma_step_db)
+    rep['notes'].extend(tune_notes)
     if getattr(args,'routing',None):
         if not args.afpx or not args.dsp_rate:
             raise ValueError('--routing needs --afpx and confirmed --dsp-rate')
@@ -3675,7 +4193,7 @@ def check_doc_refs(core_path=None, methodology_path=None):
         if os.path.isfile(api):
             with open(api, encoding='utf-8') as fh:
                 core_text += '\n' + fh.read()
-    refs = sorted(set(_re.findall(r'§([^|,\n]+)', core_text)))
+    refs = sorted(set(_re.findall(r'§((?:[^|,()\n]|\([^()\n]*\))+)', core_text)))
     linked_anchors = sorted(set(_re.findall(
         r'\]\((?:[^)\s]*/)?methodology\.md#([^)]+)\)', core_text,
         flags=_re.IGNORECASE)))
@@ -4035,13 +4553,18 @@ def build_parser():
     ua = sub.add_parser('umik-audit', help='run zero-loopback UMIK-1 MMM & psychoacoustic audits (read-only)')
     ua.add_argument('--afpx', help='Helix .afpx preset for EQ health audit')
     ua.add_argument('--dir', help='folder containing exported REW .txt MMM captures')
-    ua.add_argument('--fc-hz', type=float, default=2000.0, help='target front crossover frequency (Hz)')
-    ua.add_argument('--tweeter-fs-hz', type=float, default=1205.0, help='tweeter Fs (Hz) for HPF safety check')
+    ua.add_argument('--fc-hz', type=float, help='tweeter/mid crossover (Hz); default: read from --afpx')
+    ua.add_argument('--tweeter-fs-hz', type=float, help='tweeter Fs (Hz) from its data sheet; without it the HPF safety check is not run')
+    ua.add_argument('--mid-fs-hz', type=float,
+                    help='front midbass Fs (Hz) from its data sheet: without it no lower mid high-pass is suggested')
     ua.add_argument('--road-noise', help='explicit path to Road Noise.txt capture')
     ua.add_argument('--cruise-spl-dba', type=float, default=78.0, help='typical cruising music level in dBA')
     ua.add_argument('--target', help='optional target curve .txt (defaults to bundled in-car target)')
-    ua.add_argument('--dsp-rate', type=float, default=96000.0, help='DSP sample rate in Hz (default 96000)')
+    ua.add_argument('--dsp-rate', type=float, help='CONFIRMED DSP rate in Hz; without it delays in ms are not checked')
     ua.add_argument('--mono-sum', help='System Sum of the same session played with correlated (mono) noise')
+    ua.add_argument('--sum-noise', choices=('uncorrelated', 'mono'),
+                    help='noise System Sum.txt was played with: uncorrelated (independent noise left and right) '
+                         'or mono (the same noise both sides, as test-signal writes)')
     ua.add_argument('--mono-ref', nargs=3, metavar=('MONO', 'UNCORRELATED', 'AFPX'),
                     help='an earlier mono and uncorrelated System Sum pair and the tune loaded then')
     ua.add_argument('--solos', nargs=2, metavar=('DIR', 'AFPX'),
@@ -4050,8 +4573,12 @@ def build_parser():
                     help='tune to score against --afpx: noise tone, mono tone and L/R evidence (repeatable)')
     ua.add_argument('--lr-session', nargs=2, action='append', metavar=('DIR', 'AFPX'),
                     help='captures from another date and the tune loaded then, as L/R evidence (repeatable)')
+    ua.add_argument('--retune-from', nargs=2, metavar=('DIR', 'AFPX'),
+                    help='session measured before a retune and its tune: checks that --afpx landed as predicted in --dir')
     ua.add_argument('--phase-before', metavar='DIR',
                     help='folder with earlier sub+midbass Normal/Inverted captures before a single phase-only step')
+    ua.add_argument('--phase-before-afpx', metavar='AFPX',
+                    help='tune loaded for --phase-before: with --afpx it also reads whether the sub is early or late')
     ua.add_argument('--rehab', action='store_true', help='propose clean-slate health-checked PEQ banks')
     ua.add_argument('--out', help='optional JSON output path')
     rear = sub.add_parser('rear-fill', help='screen differential rear fill')
@@ -4324,7 +4851,7 @@ def build_parser():
 
     cp = sub.add_parser('capture-plan', help='what to capture, named, with REW settings and limits')
     cp.add_argument('--goal', nargs='+', default=['tone', 'lr', 'bass'],
-                    help='tone lr bass xo stability repeat frames validate, binaural (by name), or all (default: tone lr bass); bass3 (by name only): the sweeps bass-optimize needs')
+                    help='tone lr bass xo stability repeat frames validate, binaural (by name), polarity-flip (by name: the Normal/Inverted set umik-audit reads), or all (default: tone lr bass); bass3 (by name only): the sweeps bass-optimize needs')
     cp.add_argument('--afpx', help='the tune: bass junctions and per-driver crossover checks from it')
     cp.add_argument('--sample-rate', type=float, default=48000.0, help='REW input rate')
     cp.add_argument('--fft', type=int, default=65536)
@@ -4532,7 +5059,7 @@ def build_parser():
     fr.add_argument('--out')
 
     ts = sub.add_parser('test-signal', help='EXPERIMENTAL: write a periodic test-signal WAV')
-    ts.add_argument('--kind', choices=('pink-periodic', 'multitone-empty', 'lr-interleaved', 'quadrature', 'vocal-load', 'anti-phase'),
+    ts.add_argument('--kind', choices=('pink-periodic', 'pink-stereo-uncorrelated', 'multitone-empty', 'lr-interleaved', 'quadrature', 'vocal-load', 'anti-phase'),
                     required=True)
     ts.add_argument('--wav-out', required=True, help='new .wav path (a .json description goes beside it)')
     ts.add_argument('--rate', type=int, default=48000)
