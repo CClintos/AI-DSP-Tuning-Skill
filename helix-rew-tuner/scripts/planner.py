@@ -703,8 +703,7 @@ def _sub_midbass_triples(caps, sittings):
 
 # The single captures umik-audit takes from its folder, by file name (its pairs come from zero_loopback)
 _UMIK_SINGLES = (
-    'Ambient', 'Front Left Tweeter|Front L Tweeter', 'Front Right Tweeter|Front R Tweeter',
-    'Front Left Midbass|Front L Mid', 'Front Right Midbass|Front R Mid',
+    'Ambient',
     'Front Midbass Mono|Front Mids Mono|Front Mids', 'Front Stage|Front Tweeters + Mids', 'System Sum',
     'System Sum Volume Up|System Sum Vol Up|System Sum Louder', 'Road Noise', 'Subwoofer|Sub',
     'Subwoofer Mono|Sub Mono', 'Rear Left|Rear L Mid|Rear L', 'Rear Right|Rear R Mid|Rear R',
@@ -713,7 +712,7 @@ _UMIK_SINGLES = (
 
 def _umik_reads(folder, with_tune):
     """The file names umik-audit --dir takes from this folder."""
-    names = [[n + '.txt' for n in row.split('|')] for row in _UMIK_SINGLES]
+    names = [[n + '.txt' for n in row.split('|')] for row in _UMIK_SINGLES] + list(zero_loopback._SOLO_NAMES.values())
     sides = [zero_loopback._pair_names(s) for s in 'LR']
     mono, stereo = zero_loopback._sub_mids_pair_names(mono=True), zero_loopback._sub_mids_pair_names(mono=False)
     names += [n for pair in sides + [mono, stereo] for n in pair]

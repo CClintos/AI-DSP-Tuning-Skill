@@ -299,7 +299,7 @@ class ZeroLoopbackSuiteTests(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(data["version"], "1.51.0")
+            self.assertEqual(data["version"], "1.51.2")
             self.assertIn("uncorrelated_noise_bias", data["sections"])
             for key in ("vol_up_strain", "road_noise_voicing", "duplex_lr", "polarity_flip_phase", "upfront_bass", "stage_height"):
                 self.assertIn(key, data["sections"], proc.stdout + proc.stderr)

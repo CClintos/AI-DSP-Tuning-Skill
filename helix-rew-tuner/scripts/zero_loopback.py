@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-loopback UMIK-1 MMM & psychoacoustic audit suite (v1.51.0).
+"""Zero-loopback UMIK-1 MMM & psychoacoustic audit suite (v1.51.2).
 
 Implements nine advisory modules for car-audio DSP tuning without requiring
 a loopback cable or acoustic timing reference:
@@ -2146,6 +2146,10 @@ def _qualifiers(name):
             bool(_MONO.search(n.replace('uncorrelated', ''))), '+' in re.sub(r'\+\s*\d+\s*db', '', n))
 
 
+# Read only as the whole file name: "Front L High Volume" is not a tweeter
+_WHOLE_NAMES = ('Front Left High.txt', 'Front L High.txt', 'Front Right High.txt', 'Front R High.txt')
+
+
 def _find_trace(folder, candidates, used=None):
     if not folder or not os.path.isdir(folder):
         return None
@@ -2160,6 +2164,8 @@ def _find_trace(folder, candidates, used=None):
         if cand.lower() in low:
             return take(low[cand.lower()])
     for cand in candidates:
+        if cand in _WHOLE_NAMES:
+            continue
         cl = cand.lower().replace('.txt', '')
         for fn_l, path in low.items():
             if re.search(r'(?<![a-z0-9])' + re.escape(cl) + r'(?![a-z0-9])', fn_l) and _qualifiers(fn_l) == _qualifiers(cl):
@@ -2590,10 +2596,10 @@ def _linked_edit(mag_from, mag_to, tol_db=0.1):
 
 
 _SOLO_NAMES = {
-    'fl_tw': ['Front Left Tweeter.txt', 'Front L Tweeter.txt'],
-    'fr_tw': ['Front Right Tweeter.txt', 'Front R Tweeter.txt'],
-    'fl_mid': ['Front Left Midbass.txt', 'Front L Mid.txt'],
-    'fr_mid': ['Front Right Midbass.txt', 'Front R Mid.txt'],
+    'fl_tw': ['Front Left Tweeter.txt', 'Front L Tweeter.txt', 'Front Left High.txt', 'Front L High.txt'],
+    'fr_tw': ['Front Right Tweeter.txt', 'Front R Tweeter.txt', 'Front Right High.txt', 'Front R High.txt'],
+    'fl_mid': ['Front Left Midbass.txt', 'Front L Mid.txt', 'Front Left Mid.txt'],
+    'fr_mid': ['Front Right Midbass.txt', 'Front R Mid.txt', 'Front Right Mid.txt'],
 }
 _ALL_ROLES = ('fl_tw', 'fr_tw', 'fl_mid', 'fr_mid', 'rl', 'rr', 'sub')
 _SIDES = (('L', ('fl_tw', 'fl_mid')), ('R', ('fr_tw', 'fr_mid')))
@@ -2919,7 +2925,7 @@ def _session_evidence(args, grid, target_db, fs, load, find, sys_sum, amb, solos
     if not ref:
         return out
     mag_ref, chan_ref = _tune_mag2(grid, ref, fs)
-    power = _role_power(solos, amb, offsets, mag_ref)
+    power = measured = _role_power(solos, amb, offsets, mag_ref)
     borrowed = getattr(args, 'solos', None)
     if borrowed and not hold and any(m in chan_ref and m not in power for m in _ALL_ROLES):
         if not os.path.isdir(borrowed[0]):
@@ -2934,36 +2940,44 @@ def _session_evidence(args, grid, target_db, fs, load, find, sys_sum, amb, solos
 
     sessions, notes = [], []
 
-    def add(label, path, pair, own, mag_own):
-        halves = []
-        for (_side, members), arr in zip(_SIDES, pair):
-            if arr is None and all(m in own for m in members):
+    def add(label, look, own, shares, mag_own):
+        """own: driver powers measured in this session. shares: how the drivers split the work, which may come
+        from another session. Only what was measured here can say what left and right did on this date."""
+        halves, used = [], []
+        for side, members in _SIDES:
+            path = look(_half_names(side))
+            arr = load(path)
+            if arr is not None:
+                used.append(path)
+            elif all(m in own for m in members):
                 arr = 10.0 * np.log10(sum(own[m] for m in members))
-            change = _retune_db(own, mag_own, mag_ref, members)
-            if arr is None or change is None:
-                notes.append(f'{label}: skipped, left and right halves or their solos are missing')
+                used += [look(_SOLO_NAMES[m]) for m in members]
+            else:
+                notes.append(f'{label}: not used, it has no usable {"left" if side == "L" else "right"} side. Name the '
+                             f'captures "Front {side} Normal", or "Front {side} Tweeter" and "Front {side} Mid".')
+                return
+            change = _retune_db(shares, mag_own, mag_ref, members)
+            if change is None:
+                notes.append(f'{label}: not used, how the front drivers share the work is not known. Add their solos, or --solos.')
                 return
             halves.append(arr + change)
-        date = session_checks.capture_date(path) if path else None
+        date = next((d for d in map(session_checks.capture_date, filter(None, used)) if d), None)
         if not date:
             notes.append(f'{label}: no REW date in the file header, so it does not count as a separate date')
         sessions.append({'date': date, 'left_db': halves[0], 'right_db': halves[1]})
 
     if not hold:
-        half_paths = [find(_half_names(side)) for side, _m in _SIDES]
-        add('this session', half_paths[0] or find(_SOLO_NAMES['fl_mid']), [load(p) for p in half_paths], power, mag_ref)
+        add('this session', find, measured, power, mag_ref)
     for d, tune in getattr(args, 'lr_session', None) or []:
         if not os.path.isdir(d):
             raise ValueError(f'--lr-session folder not found: {d}')
         mag_s, _chan = _tune_mag2(grid, tune, fs)
-        paths = [_find_trace(d, _half_names(side)) for side, _m in _SIDES]
-        pair = [load(p) for p in paths]
-        own = _folder_power(d, load, mag_s)
+        own = shares = _folder_power(d, load, mag_s)
         if not all(m in own for _side, ms in _SIDES for m in ms):
             # driver shares from the solos in use, moved to that session's tune
-            own = {m: power[m] * mag_s[m] / np.maximum(mag_ref[m], 1e-20)
+            shares = {m: power[m] * mag_s[m] / np.maximum(mag_ref[m], 1e-20)
                    for _side, ms in _SIDES for m in ms if m in power and m in mag_s and m in mag_ref}
-        add(os.path.basename(os.path.normpath(d)), paths[0] or _find_trace(d, _SOLO_NAMES['fl_mid']), pair, own, mag_s)
+        add(os.path.basename(os.path.normpath(d)), lambda names, d=d: _find_trace(d, names), own, shares, mag_s)
     lr = session_checks.lr_consensus(grid, sessions)
     if notes:
         lr['notes'] = notes
@@ -3067,7 +3081,7 @@ def command(args):
         raise ValueError('--mid-fs-hz must be the midbass resonance in Hz, between 10 and 1000')
     if tw_fs_hz is not None and not tw_fs_hz > 0:
         raise ValueError('--tweeter-fs-hz is the tweeter resonance in Hz from its data sheet: give a number above 0, or leave it out')
-    report = {'version': '1.51.0', 'dsp_rate_hz': dsp_rate, 'sections': {}}
+    report = {'version': '1.51.2', 'dsp_rate_hz': dsp_rate, 'sections': {}}
     grid = f_grid()
     target_db, target_used = _load_default_target(grid, getattr(args, 'target', None))
     if target_used:
@@ -3145,10 +3159,10 @@ def command(args):
             f'not in this folder: taken from the "{os.path.basename(amb_dir)}" folder beside it. If that is another car or '
             'day, capture Ambient.txt here with the generator off and run it again')}
         amb = load_interp(amb_path)
-        fl_tw = load_interp(find(['Front Left Tweeter.txt', 'Front L Tweeter.txt']))
-        fr_tw = load_interp(find(['Front Right Tweeter.txt', 'Front R Tweeter.txt']))
-        fl_mid = load_interp(find(['Front Left Midbass.txt', 'Front L Mid.txt']))
-        fr_mid = load_interp(find(['Front Right Midbass.txt', 'Front R Mid.txt']))
+        fl_tw = load_interp(find(_SOLO_NAMES['fl_tw']))
+        fr_tw = load_interp(find(_SOLO_NAMES['fr_tw']))
+        fl_mid = load_interp(find(_SOLO_NAMES['fl_mid']))
+        fr_mid = load_interp(find(_SOLO_NAMES['fr_mid']))
         mids_mono = load_interp(find(['Front Midbass Mono.txt', 'Front Mids Mono.txt', 'Front Mids.txt']))
         front = load_interp(find(['Front Stage.txt', 'Front Tweeters + Mids.txt']))
         sys_sum = load_interp(find(['System Sum.txt']))

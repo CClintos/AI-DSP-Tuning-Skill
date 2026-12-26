@@ -2,6 +2,20 @@
 
 Newest first. Version numbers match `metadata.version` in `helix-rew-tuner/SKILL.md`.
 
+## 1.51.2
+
+- `umik-audit --candidate` with `--lr-session`: a small left/right edit is now judged and listed on its own, by the same rule as a big one. Before, an edit smaller than a quarter of the biggest one was skipped, so a big good cut could carry a small bad one and `lr_edit` still said `SUPPORTED`. A tune with a small one-sided edit that would be held alone, even one that only helps a little, is now held. A small edit that sits on the skirt of a big one can still be missed.
+- `--lr-session`: a folder now counts as a date only if its own captures show both left and right. Before, a folder with missing or unrecognised captures was filled in from the current session, so one day could count as two and `lr_edit` could wrongly say `SUPPORTED`. The current session follows the same rule. `lr_consensus.notes` names a session that was not used.
+- Dates are now read from text exports made by `mdat.py` and from UTF-16 exports.
+- `Front Left Mid`, `Front L High` and the same names for the right are now read as solos. `Front L High Volume` is not.
+
+## 1.51.1
+
+Two small fixes to 1.51.0.
+
+- `umik-audit --candidate` with `--lr-session`: left/right edits that run together are now also judged half an octave at a time. Before, they were judged only as one range, so a good edit could hide a bad one beside it and `lr_edit` said `SUPPORTED`. If any half octave gets more than 0.5 dB worse on any date, the edit is now held, usually as `PART_WORSE`, and `worst_part` says where. Broad one-sided edits, such as shelves, will be held more often.
+- The guide gave the wrong Q limit for `eq_health`. Above 2 kHz it lists boosts over Q 2.5 and cuts over Q 4.
+
 ## 1.51.0
 
 A review release: more than 40 faults and gaps in 1.50.0 were reproduced, then fixed with a test for each.

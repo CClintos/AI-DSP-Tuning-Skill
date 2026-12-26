@@ -16,6 +16,7 @@ import re
 import numpy as np
 
 import loudness
+import measure
 import tunelib
 
 # A repeat MMM pass of an unchanged system moves broadband level by well under
@@ -28,6 +29,13 @@ SCORE_BANDS = {'all_30_16000': (30.0, 16000.0), 'bass_30_120': (30.0, 120.0),
 # Smallest score change (dB) worth acting on, from ONE pass per tune. Typical single-pass
 # repeatability, not a measurement of the car in hand: pass resolution_db when it is known.
 SCORE_RESOLUTION_DB = {'all_30_16000': 0.15, 'bass_30_120': 0.35, 'low_mid_120_300': 0.20, 'mid_300_3000': 0.15}
+# Neighbouring left/right edits with one sign read as one region, and a single figure for all of it can
+# hide a stretch that gets worse. So a longer region is also judged this much at a time.
+PART_OCTAVES = 0.5
+# A left/right change (dB) smaller than this is not treated as an edit. A small edit beside a big one
+# must also stand this far clear of the big one's skirt, or the two cannot be told apart.
+MIN_EDIT_DB = 0.3
+MIN_RISE_DB = 0.2
 
 
 def _pw(db):
@@ -47,8 +55,10 @@ def _rms(x):
 
 
 def capture_date(path):
-    """ISO date from a REW export's own '* Dated:' header, or None."""
-    with open(path, 'r', encoding='utf-8', errors='ignore') as fh:
+    """ISO date from the '* Dated:' header of a REW text export, or of one mdat.py wrote; else None."""
+    with open(path, 'rb') as raw:
+        utf16 = raw.read(2) in (b'\xff\xfe', b'\xfe\xff')
+    with open(path, 'r', encoding='utf-16' if utf16 else 'utf-8', errors='ignore') as fh:
         for i, line in enumerate(fh):
             m = re.match(r'\*\s*Dated:\s*([A-Za-z]{3})\w*\s+(\d{1,2}),\s+(\d{4})', line)
             if m:
@@ -56,6 +66,10 @@ def capture_date(path):
                     return datetime.strptime(' '.join(m.groups()), '%b %d %Y').date().isoformat()
                 except ValueError:
                     return None
+            m = re.match(r'\*\s*Dated:\s*(.+)', line)
+            iso = measure.parse_rew_date(m.group(1)) if m else None
+            if iso:
+                return iso[:10]
             if i > 40:
                 break
     return None
@@ -310,11 +324,91 @@ def lr_consensus(freqs, sessions, min_db=1.2, band_hz=(90.0, 10000.0)):
                      'cut the loud side only if the system tone allows it.')
 
 
-def lr_edit_verdict(freqs, sessions, left_change_db, right_change_db, min_gain_db=0.3, linked=None):
+def _lr_error_change(by_date, diff, z):
+    """Change in rms left/right error over bins z, per date. Below 0 is better."""
+    return {d: round(_rms(c[z] + diff[z]) - _rms(c[z]), 2) for d, c in by_date.items()}
+
+
+def _worst_part(f, by_date, diff, i, k):
+    """(bins, change per date) of the PART_OCTAVES stretch inside bins i..k that the edit hurts
+    most on any one date. None when the region is no longer than that, or nothing is dated."""
+    worst = None
+    end = f[k + 1] if k + 1 < len(f) else f[k]      # so that the last stretch reaches bin k, often the worst one
+    for a in range(i, k + 1):
+        top = f[a] * 2.0 ** PART_OCTAVES
+        if top >= end or not by_date:
+            break
+        z = slice(a, int(np.searchsorted(f, top, side='right')))
+        chg = _lr_error_change(by_date, diff, z)
+        if worst is None or max(chg.values()) > max(worst[1].values()):
+            worst = z, chg
+    return worst
+
+
+def _runs(d, m):
+    """(first, last) bin of every run of True in m where d keeps one sign."""
+    runs, i = [], 0
+    while i < len(d):
+        if not m[i]:
+            i += 1
+            continue
+        k = i
+        while k + 1 < len(d) and m[k + 1] and np.sign(d[k + 1]) == np.sign(d[i]):
+            k += 1
+        runs.append((i, k))
+        i = k + 1
+    return runs
+
+
+def _small_edits(d, taken, band):
+    """(first, last) bin of each separate small edit outside the bins already taken.
+
+    d is the left/right change. Beside a big edit, a small one is a peak of its own; the skirts of
+    the big one only fall away. So a peak counts when it is MIN_EDIT_DB from the level the curve mostly
+    rests at, which is where nothing was changed, and MIN_RISE_DB above both its sides. A small shelf
+    has no peak but levels off at an end of the band, so the ends count as peaks too."""
+    lo, hi = np.flatnonzero(band)[[0, -1]]
+    rest = d[lo:hi + 1]
+    rest = float(rest[np.argmax([np.sum(np.abs(rest - v) < 0.1) for v in rest])])
+    out = []
+    for x, away in ((d, d - rest), (-d, rest - d)):
+        for p in range(lo, hi + 1):
+            if (taken[p] or min(x[p], away[p]) < MIN_EDIT_DB
+                    or (p > lo and x[p] <= x[p - 1]) or (p < hi and x[p] < x[p + 1])):
+                continue
+            a, b = p, p     # as far as this is the highest point
+            while a > lo and x[a - 1] <= x[p]:
+                a -= 1
+            while b < hi and x[b + 1] < x[p]:
+                b += 1
+            foot = [a + int(np.argmin(x[a:p + 1])), p + int(np.argmin(x[p:b + 1]))]
+            sides = [x[j] for j, at_end in zip(foot, (p == lo, p == hi)) if not at_end]
+            if x[p] - max(sides) < MIN_RISE_DB:
+                continue
+            keep = max(0.25, 0.25 * x[p])
+            i, k = p, p
+            while i > foot[0] and not taken[i - 1] and x[i - 1] >= keep:
+                i -= 1
+            while k < foot[1] and not taken[k + 1] and x[k + 1] >= keep:
+                k += 1
+            out.append((i, k))
+    return out
+
+
+def lr_edit_verdict(freqs, sessions, left_change_db, right_change_db, min_gain_db=0.3, linked=None,
+                    max_part_loss_db=0.5):
     """Does the left/right-only part of an edit help on every separate date?
 
     It must help by min_gain_db on each date: a smaller gain is within what a repeat
     capture moves by itself, and often turns into a loss on the next date.
+
+    No half octave inside a region may get worse by more than max_part_loss_db on any
+    date, or a bad edit could hide behind the good one next to it. The margin is there
+    because the skirts of one ordinary bell always over-correct a little.
+
+    A small edit is judged by the same rule as a big one, wherever it sits: an edit that
+    would not pass alone must not pass because a bigger one elsewhere does. One lost in a
+    big edit's skirt (see MIN_RISE_DB) is still not judged.
 
     linked: True where the tune changes every left/right driver pair equally. The two
     sides can still move by different amounts there, because the car splits the work
@@ -335,32 +429,38 @@ def lr_edit_verdict(freqs, sessions, left_change_db, right_change_db, min_gain_d
     broad = {'broadband_balance_change_db': round(trim, 2)} if abs(trim) >= 0.3 else {}
     broad.update(shared)
     peak = float(np.max(np.abs(diff)))
-    if peak < 0.3:
+    if peak < MIN_EDIT_DB:
         return dict(broad, status='CHECK_BALANCE_BY_EAR' if abs(trim) >= 0.3 else 'NO_SIDE_SPECIFIC_CHANGE')
     by_date = _by_date(f, sessions)
     # Judge every side-specific region on its own: a good edit must not carry a bad one.
     m = np.abs(diff) >= max(0.25, 0.25 * peak)
-    regions, i = [], 0
-    while i < len(f):
-        if not m[i]:
-            i += 1
-            continue
-        k = i
-        while k + 1 < len(f) and m[k + 1] and np.sign(diff[k + 1]) == np.sign(diff[i]):
-            k += 1
+    regions = []
+    for i, k in sorted(_runs(diff, m) + _small_edits(diff, m, _band(f, (80.0, 16000.0)))):
         z = slice(i, k + 1)
         p = i + int(np.argmax(np.abs(diff[z])))
-        chg = {d: round(_rms((c + diff)[z]) - _rms(c[z]), 2) for d, c in by_date.items()}
+        chg = _lr_error_change(by_date, diff, z)
+        part = _worst_part(f, by_date, diff, i, k)
+        hurt = part is not None and max(part[1].values()) > max_part_loss_db
         verdict = ('NEEDS_ANOTHER_DATE' if len(by_date) < 2 else
                    'NOT_REPEATED' if max(chg.values()) >= 0 else
+                   'PART_WORSE' if hurt else
                    'SUPPORTED' if max(chg.values()) <= -min_gain_db else 'TOO_SMALL')
         regions.append({'peak_hz': round(float(f[p]), 0), 'side_specific_db': round(float(diff[p]), 2),
                         'lr_error_change_db': chg, 'verdict': verdict})
-        i = k + 1
+        if hurt:
+            regions[-1]['worst_part'] = {
+                'band_hz': [round(float(f[part[0]][0]), 0), round(float(f[part[0]][-1]), 0)],
+                'lr_error_change_db': part[1]}
     vs = {r['verdict'] for r in regions}
     status = 'SUPPORTED' if vs == {'SUPPORTED'} else (
         'NEEDS_ANOTHER_DATE' if len(by_date) < 2 else 'HOLD')
-    note = {'note': f'TOO_SMALL: the edit helps on every date, but by less than {min_gain_db:g} dB on at least one. '
-                    'Captures vary by about that much. Hold the edit and keep the current tune there.'
-            } if 'TOO_SMALL' in vs else {}
+    notes = []
+    if any('worst_part' in r for r in regions):
+        notes.append(f'worst_part: the left/right match gets more than {max_part_loss_db:g} dB worse there on at least one '
+                     'date, even if the region as a whole improves. Drop, soften or narrow the filter that acts there, '
+                     'then score the tune again. Another date will not clear it.')
+    if 'TOO_SMALL' in vs:
+        notes.append(f'TOO_SMALL: the edit helps on every date, but by less than {min_gain_db:g} dB on at least one. '
+                     'Captures vary by about that much. Hold the edit and keep the current tune there.')
+    note = {'note': ' '.join(notes)} if notes else {}
     return dict(broad, status=status, dates=list(by_date), regions=regions, **note)

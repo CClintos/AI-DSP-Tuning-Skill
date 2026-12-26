@@ -117,19 +117,28 @@ bass handoff, add the four mono sub and midbass rows above.
    figure `ab-make` needs.
 6. `lr_consensus` / `lr_edit` (`--lr-session DIR TUNE`, repeatable): only
    `SUPPORTED` clears a left/right-only edit. It needs the same error on two
-   dates; passes from one evening are one date. `TOO_SMALL`: hold the edit and
-   keep the current tune there. If `linked_edit_note` appears, check the image
-   by ear. A repeatable gap may still be a
-   physical dip: never boost the quiet side.
+   dates; passes from one evening are one date. Each folder needs its own left
+   and right: `Front L Normal` and `Front R Normal`, or the four front solos.
+   Read `lr_consensus.notes` for any that was not used. `TOO_SMALL`: hold the edit and
+   keep the current tune there. Small edits are judged by the same rule as big
+   ones, so take out a small one that is held and score the tune again. A change
+   under about 0.3 dB, or a small edit on the skirt of a big one, may not be
+   listed: check those yourself. `worst_part` names a half octave that gets more
+   than 0.5 dB worse on at least one date, often where two neighbouring edits
+   run together. `PART_WORSE` means it does so although the region as a whole
+   improves. Drop, soften or narrow the filter that acts there and score the
+   tune again: another date will not clear it. If `linked_edit_note` appears,
+   check the image by ear. A repeatable gap may still be a physical dip: never
+   boost the quiet side.
 
 ## Other sections of the report
 
 - `eq_health`: `INFO_LARGE_CORRECTION` is not a fault. "Electrical only, not
   judged against the driver" needs a solo before any EQ is removed. Take solos
   with the `--afpx` tune loaded. `Q_LIMIT_VIOLATIONS` is a prompt to check, not
-  a fault: its limit above 2 kHz (Q 2.5) is tighter than the Q 4 that `propose`,
-  `refine` and `acoustic-xo` may use. Keep a cut that sits on a peak the solo
-  shows.
+  a fault. Above 2 kHz it lists boosts over Q 2.5 and cuts over Q 4. `propose`
+  and `refine` can cut narrower than that, except from a single MMM run. Keep a
+  cut that sits on a peak the solo shows.
 - `acoustic_xo`: `keep_current` means leave the crossover alone. For
   `change_lpf`, read `assumes_peqs`: with `removed`, never enter the low-pass
   over the present EQ; `not_checked` means the EQ was not supplied. Make one

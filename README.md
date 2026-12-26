@@ -2,7 +2,7 @@
 
 Turn your REW measurements into a more informed car audio tune. Give the skill to an AI assistant, tell it what you hear and what you want to improve, and it can work through the measurements with you.
 
-[Download the skill](helix-rew-tuner.skill) (currently `1.51.0`). Older versions and release notes are on the [releases page](https://github.com/CClintos/AI-DSP-Tuning-Skill/releases).
+[Download the skill](helix-rew-tuner.skill) (currently `1.51.2`). Older versions and release notes are on the [releases page](https://github.com/CClintos/AI-DSP-Tuning-Skill/releases).
 
 ## How it helps
 
